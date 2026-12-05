@@ -1,8 +1,8 @@
-//! The main window's behaviour: startup, profile selection and creation, saving
-//! and loading settings, and the menu (C++ `MainWindow`). Optimization Runs are
-//! in [`run`].
+//! The main window's behaviour: startup, Profile selection and creation, saving
+//! and loading settings, and the menu. Optimization Runs are coordinated by
+//! [`run_controller`].
 
-mod run;
+mod run_controller;
 
 use std::cell::{OnceCell, RefCell};
 use std::path::Path;
@@ -10,6 +10,7 @@ use std::rc::{Rc, Weak};
 
 use cao_core::admission::Admission;
 use cao_core::routing::ProfileCapabilities;
+use cao_core::run::OptimizationRunService;
 use cao_gui_ui::{AboutSlintDialog, ChoiceDialog, MainWindow, TabInfo, TextInputDialog};
 use cao_gui_ui::{FormatItem, FormatsDialog, TexturesTab};
 use cao_optimizers::application_log::ApplicationLog;
@@ -94,11 +95,8 @@ pub struct App {
     profiles: Profiles,
     desktop: Rc<dyn Desktop>,
     loaded: RefCell<Loaded>,
-    /// While a run holds the controls (C++ `_bLockVariables`), the options are
-    /// not saved. Set from a run's start to its end (#510).
-    locked: std::cell::Cell<bool>,
-    /// Optimization Runs started from the window (#510).
-    runs: run::Runs,
+    /// Optimization Run lifecycle, event dispatch, and presentation sync.
+    runs: run_controller::RunController,
     profile_names: Rc<VecModel<SharedString>>,
     tabs: Rc<VecModel<TabInfo>>,
     name_dialog: ModalSlot<TextInputDialog>,
@@ -112,18 +110,21 @@ pub struct App {
 }
 
 impl App {
-    /// Creates the main window over the CAO install in `app_dir`, the directory
-    /// holding the exe (deviation 1: only `main` derives it, from the exe; the
-    /// working directory is never consulted). The window is not shown yet.
+    /// Creates the main window over the CAO install in `app_dir`, using
+    /// `service` for Optimization Runs. The window is not shown yet.
     ///
-    /// As C++ did at startup, this loads `common.ini`, selects its profile (or
-    /// SSE when that profile is gone), shows the profile's settings and, on the
-    /// very first start, a welcome message.
+    /// Loads `common.ini`, selects its Profile (or SSE when that Profile is
+    /// missing), shows the Profile's settings and, on the very first start, a
+    /// welcome message.
     ///
     /// # Errors
     /// [`StartupError`] when `profiles/` has no profile, `common.ini` cannot be
     /// read, or the window cannot be created.
-    pub fn new(app_dir: &Path, desktop: Rc<dyn Desktop>) -> Result<Rc<Self>, StartupError> {
+    pub fn new(
+        app_dir: &Path,
+        desktop: Rc<dyn Desktop>,
+        service: OptimizationRunService,
+    ) -> Result<Rc<Self>, StartupError> {
         let profiles = Profiles::new(app_dir);
         let names = profiles.list();
         if names.is_empty() {
@@ -152,8 +153,7 @@ impl App {
             }),
             profiles,
             desktop,
-            locked: Default::default(),
-            runs: run::Runs::new(app_dir),
+            runs: run_controller::RunController::new(service),
             profile_names: Rc::new(VecModel::from(
                 names.iter().map(SharedString::from).collect::<Vec<_>>(),
             )),
@@ -233,7 +233,7 @@ impl App {
                 Box::new(|| {}),
             );
         }));
-        // C++ saves the window when debug logging is toggled.
+        // Persist the updated debug-log preference before applying it.
         ui.on_debug_log_toggled(self.with_arg(|app, debug| {
             app.save();
             app.debug_log_toggled(debug);
@@ -412,15 +412,14 @@ impl App {
         self.window.set_current_tab(tabs[at].id.clone());
     }
 
-    /// C++ `saveUi`: saves the common settings, then, unless a run holds the
-    /// controls, the options into `settings.ini` and the settings into
-    /// `profile.ini` of the current profile. A failure is shown and logged,
-    /// not raised.
+    /// Saves the common settings, then, unless an Optimization Run is active,
+    /// the options into `settings.ini` and the settings into `profile.ini` of
+    /// the current Profile. Failures are shown and logged, not raised.
     ///
     /// Returns `false` when the window's settings could not be written to
     /// `profile.ini`, which then differs from what the window shows. The other
     /// failures are only shown: a run reads its settings from `profile.ini` but
-    /// takes its options from memory (#545).
+    /// takes its options from memory.
     pub fn save(&self) -> bool {
         let failures = self.write_window();
         for message in &failures.messages {
@@ -443,9 +442,11 @@ impl App {
                 .messages
                 .push(format!("The common settings could not be saved: {error}"));
         }
-        // A run holds the controls, so the window still shows the settings
-        // saved when it started.
-        if self.locked.get() {
+        // While an Optimization Run is active, the window's locked controls
+        // still hold the settings saved when it started; wait until the run
+        // finishes (including during a deferred close, where `is_active()` is
+        // false) before writing profile options and settings.
+        if self.runs.is_active() {
             return failures;
         }
 
@@ -907,7 +908,7 @@ impl App {
         let path = log.stamp_path(profile);
         // The profile session's runs log to this file even when it cannot be
         // opened now: each run start retries it, and refuses to start without it.
-        self.remember_run_log(path.clone());
+        log.remember_run_log(path.clone());
         if let Err(error) = log.stamp(&path, debug) {
             self.error(
                 "Profile",
@@ -916,12 +917,12 @@ impl App {
         }
     }
 
-    /// Tools → Enable debug log: the level and layout switch at once, in the
-    /// same file, so logging carries on either way (deviation 23). While a run
-    /// holds the controls the running log is left alone, as C++ left it; the
-    /// next run start applies the choice.
+    /// Tools → Enable debug log: switches the level and layout in the current
+    /// file so logging carries on uninterrupted. While an Optimization Run is
+    /// active, the running log is left alone and the next run start applies
+    /// the new choice.
     fn debug_log_toggled(&self, debug: bool) {
-        if self.locked.get() {
+        if self.runs.is_active() {
             return;
         }
         if let Some(log) = self.log.get()

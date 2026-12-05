@@ -1,82 +1,47 @@
-//! The window's presentation of one Optimization Run, ported from the C++
-//! `tests/GuiRunTests.cpp` scenarios (#510).
+//! The window's presentation of real Optimization Runs (#510, #554, #587, #643,
+//! #645), driven headlessly through [`cao_gui::App`] with an injected
+//! [`OptimizationRunService`] over scripted Run Toolsets.
 //!
-//! Each scenario feeds [`RunView`] the Run Events a run publishes, built with
-//! the real lifecycle types, and checks what the window would show: the
-//! progress label and counts, the terminal label, the run-detail rows, and
-//! whether a close or a new run may proceed. Terminal results come from the
-//! real [`RunExecutor`] driven by scripted Run Toolsets over temporary Mod
-//! Roots, so the view is only tested against results a real run can produce
-//! (#554). Their Archive extraction and Archive Finalization are core's real
-//! work over the fake Archive reader and writer (#587).
-//!
-//! `tests/GuiRunDispatchTests.cpp` is dropped with Qt's dispatch (spec Testing
-//! Decisions); its `closeWaitsForCleanupAndTerminalDelivery` intent is
-//! `run_close.rs`.
+//! Each scenario inspects the real `MainWindow` properties (`status_text`,
+//! `progress_text`, `progress`, `progress_indeterminate`, `running`,
+//! `cancelling`), the Log tab's run-detail rows, and `FakeDesktop` outcome
+//! message boxes. Slint's event-loop test backend initializes once per process,
+//! so one test walks through the scenarios in sequence.
+
+mod common;
 
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use cao_archive_rules::{ArchiveRules, Game};
+use cao_core::CompletedMutation;
 use cao_core::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
-use cao_core::routing::{ExecutionMode, RequestedWork};
-use cao_core::run::{
-    ArchiveFinalizationFailure, ArchivePrecedence, ByteSize, CancellationToken, ModSelection,
-    OptimizationRunResult, PhaseSkipReason, RunDiagnostic, RunDiagnosticCode, RunEvent,
-    RunEventPayload, RunFailure, RunFailureCode, RunOutcome, RunPhase, RunPhaseRecord, RunProgress,
-    RunRequest,
-};
+use cao_core::run::OptimizationRunService;
 use cao_core::test_support::{
-    CountingCleanup, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
-    RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, write_archive,
+    CountingInlineScheduler, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe,
+    ScriptedToolset, ToolsetConfiguration, entry, write_archive,
 };
-use cao_gui::RunView;
+use cao_gui::MessageLevel;
+use cao_gui::ui::{BsaTab, MainWindow, TexturesTab};
+use common::*;
+use slint::ComponentHandle;
 
-// ---- Real runs over scripted Run Toolsets, to build real terminal results
-
-/// A fresh, empty directory under the target directory for one scenario.
-fn scratch_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("cao-gui")
-        .join("gui_run")
-        .join(name);
-    // A missing directory is the expected case; anything else surfaces below.
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// An SSE app directory with tutorials off and a Mod Root named `mod_name`.
+fn sse_app(app_name: &str, mod_name: &str) -> (PathBuf, PathBuf) {
+    let app_dir = app_dir(app_name);
+    edit_ini(&app_dir, "common.ini", "profile", "SSE");
+    edit_ini(&app_dir, "common.ini", "showTutorial", "false");
+    let mod_root = app_dir.join(mod_name);
+    std::fs::create_dir_all(&mod_root).unwrap();
+    (app_dir, mod_root)
 }
 
-/// Executes `request` through the real Run Executor under an SSE-like profile
-/// that supports every kind of work, its work done by a fresh Run Toolset
-/// over `toolset`. Live facts reach `sink`, whose hook may cancel through
-/// `stop`, and Safety Cleanup reports `cleanup`.
-fn execute(
-    request: &RunRequest,
-    toolset: &Arc<ScriptedToolset>,
-    sink: &RecordingSink,
-    cleanup: Vec<RunFailure>,
-    stop: &CancellationToken,
-) -> Arc<OptimizationRunResult> {
-    let provider = ToolsetConfiguration::sse(Arc::clone(toolset));
-    let mut cleanup = CountingCleanup {
-        failures: cleanup,
-        ..CountingCleanup::default()
-    };
-    Arc::new(execute_run(
-        request,
-        &mut cleanup,
-        Some(sink),
-        Some(&provider),
-        stop,
-    ))
-}
-
-/// Writes `count` loose Textures, `textures/asset-0.dds` onwards, into
-/// `root`: beneath a directory, since files directly in a Mod Root are never
-/// packed.
+/// Writes `count` loose Textures, `textures/asset-0.dds` onwards, into `root`:
+/// beneath a directory, since files directly in a Mod Root are never packed.
 fn write_textures(root: &Path, count: usize) {
     std::fs::create_dir_all(root.join("textures")).unwrap();
     for index in 0..count {
@@ -85,7 +50,7 @@ fn write_textures(root: &Path, count: usize) {
 }
 
 /// A scripted Run Toolset running core's real Archive extraction and Archive
-/// Finalization over `reader` and `writer` (#587).
+/// Finalization over `reader` and `writer`.
 fn real_archive_work(reader: FakeArchiveReader, writer: FakeArchiveWriter) -> ScriptedToolset {
     ScriptedToolset {
         reader: Arc::new(reader),
@@ -94,345 +59,61 @@ fn real_archive_work(reader: FakeArchiveReader, writer: FakeArchiveWriter) -> Sc
     }
 }
 
-/// How the classified run turns out (C++ `ClassificationScenario`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scenario {
-    AllSuccessful,
-    ContainedFailure,
-    Cancelled,
-    FailingFinalizer,
+/// Builds an Optimization Run Service backed by `CountingInlineScheduler` over
+/// `toolset` for non-interactive runs.
+fn inline_service(toolset: ScriptedToolset) -> OptimizationRunService {
+    OptimizationRunService::with_scheduler(
+        Arc::new(CountingInlineScheduler::default()),
+        Some(Arc::new(ToolsetConfiguration::sse(Arc::new(toolset)))),
+    )
 }
 
-/// The terminal result of an Apply run over three loose Textures that turns
-/// out as `scenario` says:
-/// - all successful: every Asset attempt succeeds, and Archive Finalization
-///   packs the three Textures into its one planned output Archive;
-/// - contained failure: as all successful, but the `asset-2.dds` attempt
-///   fails safely;
-/// - cancelled: the run covers eight Textures and is cancelled once the
-///   Processing Assets record counts three attempts, leaving five unattempted;
-/// - failing finalizer: Archive Finalization plans three outputs, one
-///   Texture each, packs the first, then the writer panics writing the
-///   second: an unsafe Unexpected Exception that stops the third.
-///
-/// Each is an Apply run because a completed Dry Run ends at a planned Archive
-/// Finalization, which has no counts for the terminal view to show.
-fn classified_run(scenario: Scenario) -> Arc<OptimizationRunResult> {
-    let root = scratch_dir(&format!("{scenario:?}"));
-    let textures = match scenario {
-        Scenario::Cancelled => 8,
-        _ => 3,
-    };
-    write_textures(&root, textures);
-    let mut writer = FakeArchiveWriter::default();
-    if scenario == Scenario::FailingFinalizer {
-        let writes = AtomicUsize::new(0);
-        writer.after_write = Some(Box::new(move |_| {
-            if writes.fetch_add(1, Ordering::SeqCst) == 1 {
-                panic!("the writer is gone");
-            }
-        }));
-    }
-    let mut toolset = real_archive_work(FakeArchiveReader::default(), writer);
-    if scenario == Scenario::FailingFinalizer {
-        // Room for one seven-byte Texture per Archive.
-        toolset.archive_rules = ArchiveRules::for_profile(Game::Sse, Some(10));
-    }
-    let toolset = if scenario == Scenario::ContainedFailure {
-        toolset.with_assets(|asset, _, _| {
-            Ok(if asset.execution_path().ends_with("asset-2.dds") {
-                AssetExecutionResult::failed(
-                    AssetExecutionFailure::SaveFailed,
-                    "third attempt failed",
-                )
-            } else {
-                AssetExecutionResult::success(cao_core::CompletedMutation::None)
-            })
+/// Builds an Optimization Run Service backed by the standard worker-thread
+/// scheduler over `toolset`, for scenarios that interact with the window
+/// mid-run.
+fn threaded_service(toolset: ScriptedToolset) -> OptimizationRunService {
+    OptimizationRunService::new(Some(Arc::new(ToolsetConfiguration::sse(Arc::new(toolset)))))
+}
+
+/// Configures the window's Mod Root, execution mode, and requested work groups.
+fn configure_window(
+    ui: &MainWindow,
+    mod_root: &Path,
+    dry_run: bool,
+    extract: bool,
+    create: bool,
+    textures: bool,
+) {
+    ui.set_user_path(mod_root.display().to_string().into());
+    ui.set_dry_run(dry_run);
+    let bsa = ui.global::<BsaTab>();
+    bsa.set_extract(extract);
+    bsa.set_create(create);
+    let textures_tab = ui.global::<TexturesTab>();
+    textures_tab.set_process(textures);
+    textures_tab.set_necessary(textures);
+}
+
+/// The last message box shown, as `(level, title, text)`.
+fn last_message(desktop: &FakeDesktop) -> Option<(MessageLevel, String, String)> {
+    desktop
+        .shown
+        .borrow()
+        .iter()
+        .rev()
+        .find_map(|shown| match shown {
+            Shown::Message { level, title, text } => Some((*level, title.clone(), text.clone())),
+            _ => None,
         })
-    } else {
-        toolset
-    };
-    let stop = CancellationToken::new();
-    let token = stop.clone();
-    // Every attempt re-fires the Processing Assets record with its counts, so
-    // the third attempt's record is where the user cancels.
-    let sink = RecordingSink::with_hook(move |observation| {
-        if scenario == Scenario::Cancelled
-            && let Observed::Phase(record) = observation
-            && record.phase() == RunPhase::ProcessingAssets
-            && record
-                .progress()
-                .is_some_and(|progress| progress.completed() == 3)
-        {
-            token.cancel();
-        }
-    });
-    let request = RunRequest::new(
-        "SkyrimSE",
-        ExecutionMode::Apply,
-        ModSelection::SingleModRoot(root),
-        vec![
-            RequestedWork::NativeTextureOptimization,
-            RequestedWork::ArchiveCreation,
-        ],
-    );
-    execute(&request, &Arc::new(toolset), &sink, Vec::new(), &stop)
 }
 
-/// A Run Event of run `run_id` at `sequence`.
-fn event(run_id: &str, sequence: u64, payload: RunEventPayload) -> RunEvent {
-    RunEvent {
-        run_id: run_id.to_owned(),
-        sequence,
-        payload,
-    }
-}
-
-/// A Phase event for an executed phase.
-fn executed(phase: RunPhase, progress: Option<RunProgress>) -> RunEventPayload {
-    RunEventPayload::Phase(RunPhaseRecord::executed(phase, progress))
-}
-
-/// Origin: GuiRunTests::rejectsStaleObservations. An old run's events and
-/// repeated or out-of-order events never overwrite the current run's view.
-#[test]
-fn stale_and_foreign_events_never_overwrite_the_current_run() {
-    let mut view = RunView::default();
-    view.begin("new");
-    assert_eq!(view.state().label, "Preparing");
-
-    assert!(!view.consume(&event("old", 9, executed(RunPhase::SafetyCleanup, None))));
-    assert!(view.consume(&event("new", 2, executed(RunPhase::ProcessingAssets, None))));
-    assert!(!view.consume(&event("new", 1, executed(RunPhase::Preparing, None))));
-    assert!(!view.consume(&event("new", 2, executed(RunPhase::Preparing, None))));
-    assert_eq!(view.state().label, "Processing Assets");
-}
-
-/// Origin: GuiRunTests::presentsAuthoritativeProgress. Failed attempts count as
-/// completed; skipped and Safety Cleanup phases have no counts.
-#[test]
-fn progress_shows_the_phase_and_its_attempt_counts() {
-    let mut view = RunView::default();
-    view.begin("run");
-
-    assert!(view.consume(&event(
-        "run",
-        1,
-        executed(
-            RunPhase::ProcessingAssets,
-            Some(RunProgress::determinate(9, 2, 1))
-        ),
-    )));
-    assert_eq!(view.state().label, "Processing Assets");
-    let progress = view.state().progress.unwrap();
-    assert_eq!((progress.completed(), progress.total()), (3, 9));
-    assert_eq!(
-        view.text(),
-        "Processing Assets - 3 / 9 attempts (2 succeeded, 1 failed)"
-    );
-
-    assert!(view.consume(&event(
-        "run",
-        2,
-        RunEventPayload::Phase(RunPhaseRecord::skipped(
-            RunPhase::ArchiveFinalization,
-            PhaseSkipReason::NoRequestedWork
-        )),
-    )));
-    assert!(view.state().progress.is_none());
-    assert_eq!(
-        view.state().label,
-        "Archive Finalization - Skipped (No Requested Work)"
-    );
-    assert!(view.consume(&event(
-        "run",
-        3,
-        RunEventPayload::Phase(RunPhaseRecord::skipped(
-            RunPhase::ExtractingArchives,
-            PhaseSkipReason::NoRequestedWork
-        )),
-    )));
-    assert_eq!(
-        view.state().label,
-        "Extracting Archives - Skipped (No Requested Work)"
-    );
-
-    assert!(view.consume(&event("run", 4, executed(RunPhase::SafetyCleanup, None))));
-    assert_eq!(view.state().label, "Safety Cleanup");
-    assert_eq!(view.text(), "Safety Cleanup");
-    assert!(view.state().active);
-    assert!(view.state().outcome.is_none());
-}
-
-/// A Dry Run's Planned Archive phase reads as planned, not skipped, and
-/// shows no attempt counter: a Planned phase attempted nothing.
-#[test]
-fn a_planned_archive_phase_shows_as_planned_without_attempt_counts() {
-    let mut view = RunView::default();
-    view.begin("run");
-
-    for (sequence, (phase, label)) in [
-        (
-            RunPhase::ExtractingArchives,
-            "Extracting Archives - Planned (Dry Run)",
-        ),
-        (
-            RunPhase::ArchiveFinalization,
-            "Archive Finalization - Planned (Dry Run)",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert!(view.consume(&event(
-            "run",
-            sequence as u64 + 1,
-            RunEventPayload::Phase(RunPhaseRecord::planned(phase)),
-        )));
-        assert_eq!(view.state().label, label);
-        assert!(view.state().progress.is_none(), "{phase:?}");
-        assert_eq!(view.text(), label);
-    }
-}
-
-/// Origin: GuiRunTests::preservesUnicodePaths. A path the ANSI code page
-/// cannot encode reaches the detail rows intact.
-#[test]
-fn detail_rows_keep_unicode_paths() {
-    let mut view = RunView::default();
-    view.begin("run");
-    let path = std::path::PathBuf::from("mods/\u{65e5}\u{672c}/file.bsa");
-
-    assert!(
-        view.consume(&event(
-            "run",
-            1,
-            RunEventPayload::Failure(
-                RunFailure::new(
-                    RunFailureCode::RunWorkEscaped,
-                    RunPhase::ExtractingArchives,
-                    "archive failure",
-                )
-                .with_path(&path)
-            ),
-        ))
-    );
-    assert_eq!(
-        view.state().details,
-        ["Failure: archive failure | mods/\u{65e5}\u{672c}/file.bsa"]
-    );
-}
-
-/// Origin: GuiRunTests::presentsTerminalClassification. Cancellation is only
-/// intent until the terminal result arrives, only success reads as Done, and
-/// cancelling twice, or after the end, changes nothing. The terminal counts
-/// are the final work phase's: Archive Finalization's outputs, or Processing
-/// Assets' attempts for the run cancelled there.
-#[test]
-fn the_terminal_result_names_the_outcome_and_cancelling_is_only_intent() {
-    for (scenario, outcome, label, (completed, total)) in [
-        (
-            Scenario::AllSuccessful,
-            RunOutcome::Succeeded,
-            "Done",
-            (1, 1),
-        ),
-        (
-            Scenario::ContainedFailure,
-            RunOutcome::CompletedWithFailures,
-            "Completed With Failures",
-            (1, 1),
-        ),
-        (
-            Scenario::Cancelled,
-            RunOutcome::Cancelled,
-            "Cancelled",
-            (3, 8),
-        ),
-        (
-            Scenario::FailingFinalizer,
-            RunOutcome::Failed,
-            "Failed",
-            (2, 3),
-        ),
-    ] {
-        let result = classified_run(scenario);
-        assert_eq!(result.outcome(), outcome, "{scenario:?}");
-
-        let mut view = RunView::default();
-        view.begin("run");
-        assert!(view.consume(&event(
-            "run",
-            1,
-            executed(
-                RunPhase::ProcessingAssets,
-                Some(RunProgress::determinate(total, 0, 0))
-            ),
-        )));
-        view.request_cancellation();
-        view.request_cancellation();
-        assert!(view.state().active && view.state().cancellation_requested);
-        assert_eq!(view.state().label, "Cancelling - Processing Assets");
-        assert!(view.state().outcome.is_none());
-        assert_eq!(view.state().progress.unwrap().completed(), 0);
-
-        assert!(view.consume(&event("run", 2, RunEventPayload::Terminal(result))));
-        assert_eq!(view.state().label, label, "{scenario:?}");
-        assert_eq!(view.state().outcome, Some(outcome));
-        assert!(!view.state().active);
-        // The final work phase's counts, not Safety Cleanup's (it has none).
-        let progress = view.state().progress.unwrap();
-        assert_eq!(
-            (progress.completed(), progress.total()),
-            (completed, total),
-            "{scenario:?}"
-        );
-
-        view.request_cancellation();
-        assert_eq!(view.state().label, label);
-    }
-}
-
-/// Origin: GuiRunTests::defersCloseUntilTerminal. A close during a run keeps
-/// the window open through Safety Cleanup until the terminal result arrives,
-/// and no new run may start before the window closes.
-#[test]
-fn a_close_during_a_run_waits_for_its_terminal_result() {
-    let mut view = RunView::default();
-    assert!(view.request_close(), "no run: close at once");
-    assert!(view.can_start());
-
-    view.begin("run");
-    assert!(!view.can_start());
-    assert!(!view.request_close());
-    assert!(view.state().close_requested && view.state().cancellation_requested);
-    assert!(view.state().active);
-
-    assert!(view.consume(&event("run", 1, executed(RunPhase::SafetyCleanup, None))));
-    assert!(!view.request_close(), "Safety Cleanup has not finished");
-
-    let result = classified_run(Scenario::Cancelled);
-    assert!(view.consume(&event("run", 2, RunEventPayload::Terminal(result))));
-    assert!(view.request_close());
-    assert!(view.state().close_requested);
-    assert!(!view.can_start());
-}
-
-/// A close the user withdraws, by keeping the window open when its settings
-/// could not be saved, no longer holds back the next run (GUI-4).
-#[test]
-fn a_withdrawn_close_lets_a_run_start_again() {
-    let mut view = RunView::default();
-    view.begin("run");
-    assert!(!view.request_close());
-    let result = classified_run(Scenario::Cancelled);
-    assert!(view.consume(&event("run", 1, RunEventPayload::Terminal(result))));
-    assert!(!view.can_start());
-
-    view.withdraw_close();
-
-    assert!(!view.state().close_requested);
-    assert!(view.can_start());
+/// Extracts the canonical Mod Root reported in the terminal Run Evidence rows.
+fn resolved_mod_root(details: &[String]) -> PathBuf {
+    let row = details
+        .iter()
+        .find_map(|row| row.strip_prefix("Mod Root: "))
+        .unwrap_or_else(|| panic!("no Mod Root row in {details:?}"));
+    PathBuf::from(row)
 }
 
 /// Opens `path` for reading, sharing only reads: while the handle lives, the
@@ -447,38 +128,252 @@ fn hold_against_deletion(path: &Path) -> File {
         .unwrap()
 }
 
-/// A failed Apply run whose real evidence holds every kind the detail rows
-/// show but a Run Failure: an Archive Collision a Loose Asset wins, a
-/// committed and a failed extraction, a committed failed Asset save, and an
-/// Archive Finalization output whose source cleanup failed. Safety Cleanup
-/// reports `cleanup`.
-///
-/// `winner.bsa` commits its root-level entry, which is never packed;
-/// `shadowed.bsa`'s reader panics while staging, a safe failure, so the run
-/// goes on to the Asset and Archive Finalization evidence. The Loose Texture
-/// is the one packed source. Its handle denies deletion, so its source
-/// cleanup fails after the commit, and once its Archive is written a
-/// whole-file lock makes it unreadable as recovery material, which forbids
-/// continuation and so fails the run.
-fn evidence_run(cleanup: Vec<RunFailure>) -> Arc<OptimizationRunResult> {
-    let root = scratch_dir("evidence");
-    for name in ["winner", "shadowed"] {
+#[test]
+fn optimization_run_presentation_matches_run_evidence() {
+    i_slint_backend_testing::init_integration_test_with_mock_time();
+    run_outcome_classifications_show_status_counts_and_message_boxes();
+    terminal_evidence_rows_show_collisions_failures_and_retained_mutations();
+    dry_run_lists_planned_archive_creation_with_deduplicated_dummy_plugins();
+    dry_run_lists_planned_archive_extraction();
+    dry_run_capacity_shortages_show_as_warning_rows();
+    streamed_run_failure_is_listed_once();
+}
+
+/// All four Run Outcome classifications (Succeeded, Completed With Failures,
+/// Cancelled via clicking Cancel mid-run, and Failed via a panicking Archive
+/// writer), verifying status/progress text, progress fraction, message-box
+/// level and text, and that cancellation is only intent before terminal
+/// delivery.
+fn run_outcome_classifications_show_status_counts_and_message_boxes() {
+    // 1. Succeeded: 3 loose Textures packed into 1 output Archive.
+    {
+        let (app_dir, mod_root) = sse_app("gui_run_succeeded", "mod");
+        write_textures(&mod_root, 3);
+        let service = inline_service(real_archive_work(
+            FakeArchiveReader::default(),
+            FakeArchiveWriter::default(),
+        ));
+        let (app, desktop) = open_with_service(&app_dir, service);
+        let ui = app.window();
+        configure_window(ui, &mod_root, false, false, true, true);
+
+        click(ui, "Run");
+        pump();
+
+        let expected = "Done - 1 / 1 attempts (1 succeeded, 0 failed)";
+        assert!(!ui.get_running() && !ui.get_cancelling());
+        assert!(!ui.get_progress_indeterminate());
+        assert!((ui.get_progress() - 1.0).abs() < 1e-6);
+        assert_eq!(ui.get_status_text(), expected);
+        assert_eq!(ui.get_progress_text(), expected);
+        assert_eq!(
+            last_message(&desktop),
+            Some((
+                MessageLevel::Info,
+                "Optimization Run".to_owned(),
+                expected.to_owned(),
+            ))
+        );
+        drop(app);
+        pump();
+    }
+
+    // 2. Completed With Failures: third Texture fails safely; Archive
+    //    Finalization still packs 1 output Archive.
+    {
+        let (app_dir, mod_root) = sse_app("gui_run_completed_with_failures", "mod");
+        write_textures(&mod_root, 3);
+        let toolset = real_archive_work(FakeArchiveReader::default(), FakeArchiveWriter::default())
+            .with_assets(|asset, _, _| {
+                Ok(if asset.execution_path().ends_with("asset-2.dds") {
+                    AssetExecutionResult::failed(
+                        AssetExecutionFailure::SaveFailed,
+                        "third attempt failed",
+                    )
+                } else {
+                    AssetExecutionResult::success(CompletedMutation::None)
+                })
+            });
+        let (app, desktop) = open_with_service(&app_dir, inline_service(toolset));
+        let ui = app.window();
+        configure_window(ui, &mod_root, false, false, true, true);
+
+        click(ui, "Run");
+        pump();
+
+        let expected = "Completed With Failures - 1 / 1 attempts (1 succeeded, 0 failed)";
+        assert!(!ui.get_running() && !ui.get_cancelling());
+        assert!(!ui.get_progress_indeterminate());
+        assert!((ui.get_progress() - 1.0).abs() < 1e-6);
+        assert_eq!(ui.get_status_text(), expected);
+        assert_eq!(ui.get_progress_text(), expected);
+        assert_eq!(
+            last_message(&desktop),
+            Some((
+                MessageLevel::Warning,
+                "Optimization Run".to_owned(),
+                expected.to_owned(),
+            ))
+        );
+        drop(app);
+        pump();
+    }
+
+    // 3. Cancelled: 8 loose Textures paused inside attempt 3; clicking Cancel
+    //    records intent without inventing an outcome, and once released the
+    //    run stops after attempt 3 (final work phase: Processing Assets).
+    {
+        let (app_dir, mod_root) = sse_app("gui_run_cancelled", "mod");
+        write_textures(&mod_root, 8);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        let attempts = AtomicUsize::new(0);
+        let toolset = real_archive_work(FakeArchiveReader::default(), FakeArchiveWriter::default())
+            .with_assets(move |_, _, _| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 2 {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                Ok(AssetExecutionResult::success(CompletedMutation::None))
+            });
+        let (app, desktop) = open_with_service(&app_dir, threaded_service(toolset));
+        // Bind `release_tx` after `app` so a panic unwind drops the sender and
+        // unblocks the Run Worker before `app`'s service joins it.
+        let release_tx = release_tx;
+        let ui = app.window();
+        configure_window(ui, &mod_root, false, false, true, true);
+
+        click(ui, "Run");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker paused in attempt 3");
+        pump();
+
+        assert!(ui.get_running() && !ui.get_cancelling());
+        assert!(!ui.get_progress_indeterminate());
+        assert_eq!(
+            ui.get_status_text(),
+            "Processing Assets - 2 / 8 attempts (2 succeeded, 0 failed)"
+        );
+        assert!((ui.get_progress() - (2.0 / 8.0)).abs() < 1e-6);
+
+        // Cancellation is only intent until the terminal result arrives.
+        click(ui, "Cancel");
+        assert!(ui.get_running() && ui.get_cancelling());
+        assert!(!enabled(ui, "Cancel"));
+        let cancelling_text =
+            "Cancelling - Processing Assets - 2 / 8 attempts (2 succeeded, 0 failed)";
+        assert_eq!(ui.get_status_text(), cancelling_text);
+        assert_eq!(ui.get_progress_text(), cancelling_text);
+        assert!(
+            desktop.message_titles().is_empty(),
+            "no outcome message box before terminal delivery"
+        );
+
+        let _ = release_tx.send(());
+        run_event_loop_until(|| !ui.get_running());
+
+        let expected = "Cancelled - 3 / 8 attempts (3 succeeded, 0 failed)";
+        assert!(!ui.get_running() && !ui.get_cancelling());
+        assert!(!ui.get_progress_indeterminate());
+        assert!((ui.get_progress() - (3.0 / 8.0)).abs() < 1e-6);
+        assert_eq!(ui.get_status_text(), expected);
+        assert_eq!(ui.get_progress_text(), expected);
+        assert_eq!(
+            last_message(&desktop),
+            Some((
+                MessageLevel::Warning,
+                "Optimization Run".to_owned(),
+                expected.to_owned(),
+            ))
+        );
+        let details = detail_rows(ui);
+        assert!(
+            details.contains(&"Cancellation Observed: yes".to_owned()),
+            "{details:?}"
+        );
+        assert!(
+            details.contains(&"Final Phase: Processing Assets".to_owned()),
+            "{details:?}"
+        );
+        drop(app);
+        pump();
+    }
+
+    // 4. Failed: Archive Finalization plans 3 single-Texture outputs and the
+    //    Archive writer panics on the second, stopping the third (2 / 3).
+    {
+        let (app_dir, mod_root) = sse_app("gui_run_failed", "mod");
+        write_textures(&mod_root, 3);
+        let writes = AtomicUsize::new(0);
+        let writer = FakeArchiveWriter {
+            after_write: Some(Box::new(move |_| {
+                if writes.fetch_add(1, Ordering::SeqCst) == 1 {
+                    panic!("the writer is gone");
+                }
+            })),
+            ..FakeArchiveWriter::default()
+        };
+        let mut toolset = real_archive_work(FakeArchiveReader::default(), writer);
+        // Room for one seven-byte Texture per Archive.
+        toolset.archive_rules = ArchiveRules::for_profile(Game::Sse, Some(10));
+        let (app, desktop) = open_with_service(&app_dir, inline_service(toolset));
+        let ui = app.window();
+        configure_window(ui, &mod_root, false, false, true, true);
+
+        click(ui, "Run");
+        pump();
+
+        let expected = "Failed - 2 / 3 attempts (1 succeeded, 1 failed)";
+        assert!(!ui.get_running() && !ui.get_cancelling());
+        assert!(!ui.get_progress_indeterminate());
+        assert!((ui.get_progress() - (2.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(ui.get_status_text(), expected);
+        assert_eq!(ui.get_progress_text(), expected);
+        assert_eq!(
+            last_message(&desktop),
+            Some((
+                MessageLevel::Error,
+                "Optimization Run".to_owned(),
+                expected.to_owned(),
+            ))
+        );
+        drop(app);
+        pump();
+    }
+}
+
+/// Full terminal Run Evidence rows from a failed Apply run: Archive Collision
+/// (`loose-asset-wins=yes` with `a_winner.bsa` outranking `z_shadowed.bsa`
+/// under default Archive Precedence), extraction and finalization
+/// `SourceCleanupFailed` Archive Failures, Asset Failure fields, Committed
+/// Mutations Retained for Archive Extraction and Asset Processing, and
+/// `Cancellation Observed: no`.
+fn terminal_evidence_rows_show_collisions_failures_and_retained_mutations() {
+    let (app_dir, mod_root) = sse_app("gui_run_evidence", "evidence");
+    for name in ["a_winner", "z_shadowed"] {
         write_archive(
-            &root.join(format!("{name}.bsa")),
+            &mod_root.join(format!("{name}.bsa")),
             &[
                 entry("textures/a.dds", name.as_bytes()),
                 entry(&format!("{name}.txt"), name.as_bytes()),
             ],
         );
     }
-    std::fs::create_dir_all(root.join("textures")).unwrap();
-    let loose = root.join("textures/a.dds");
+    std::fs::create_dir_all(mod_root.join("textures")).unwrap();
+    let loose = mod_root.join("textures/a.dds");
     std::fs::write(&loose, b"loose").unwrap();
-    let held = Arc::new(hold_against_deletion(&loose));
+    let held = Arc::new(Mutex::new(Some(hold_against_deletion(&loose))));
 
     let reader = FakeArchiveReader {
         on_extract: Some(Box::new(|archive, _| {
-            if archive.ends_with("shadowed.bsa") {
+            if archive.ends_with("z_shadowed.bsa") {
                 panic!("merge interrupted");
             }
         })),
@@ -487,7 +382,9 @@ fn evidence_run(cleanup: Vec<RunFailure>) -> Arc<OptimizationRunResult> {
     let writer = FakeArchiveWriter {
         after_write: Some(Box::new({
             let held = Arc::clone(&held);
-            move |_| held.try_lock().unwrap()
+            move |_| {
+                held.lock().unwrap().as_ref().unwrap().try_lock().unwrap();
+            }
         })),
         ..FakeArchiveWriter::default()
     };
@@ -500,91 +397,50 @@ fn evidence_run(cleanup: Vec<RunFailure>) -> Arc<OptimizationRunResult> {
                 .with_service_detail("backend detail"),
         )
     });
-    let request = RunRequest::new(
-        "SkyrimSE",
-        ExecutionMode::Apply,
-        ModSelection::SingleModRoot(root),
-        vec![
-            RequestedWork::ArchiveExtraction,
-            RequestedWork::NativeTextureOptimization,
-            RequestedWork::ArchiveCreation,
-        ],
-    )
-    // Explicit, so `winner.bsa` outranks `shadowed.bsa` whatever their names.
-    .with_archive_precedence(ArchivePrecedence::ExplicitOrder(vec![
-        "winner.bsa".into(),
-        "shadowed.bsa".into(),
-    ]));
-    let result = execute(
-        &request,
-        &Arc::new(toolset),
-        &RecordingSink::default(),
-        cleanup,
-        &CancellationToken::new(),
-    );
-    // The writer's clone of the held handle went with the run's Toolset;
-    // closing this last one releases the lock and the deletion denial, so the
-    // next run can clear the scratch tree.
-    drop(held);
-    result
-}
 
-/// Origin: GuiRunTests::presentsTerminalEvidence. A failed run's detail rows
-/// show its attempts, collision winners, cleanup failures and retained
-/// mutations, and a late diagnostic keeps the terminal label. The streamed
-/// failure half is [`a_streamed_run_failure_is_listed_once`]: no real run
-/// reaches a Run Failure after its Archive work.
-#[test]
-fn the_terminal_result_lists_its_evidence() {
-    let cleanup = vec![
-        RunFailure::new(
-            RunFailureCode::TemporaryArtifactCleanupFailed,
-            RunPhase::SafetyCleanup,
-            "cleanup failure",
-        )
-        .with_path("staging.tmp"),
-    ];
-    let result = evidence_run(cleanup);
-    assert_eq!(result.outcome(), RunOutcome::Failed);
-    assert!(result.failures().is_empty(), "{:?}", result.failures());
-    let root = result.mod_roots()[0].clone();
-    let [winner, shadowed] = result.archive_extraction_attempts() else {
-        panic!(
-            "two extractions: {:?}",
-            result.archive_extraction_attempts()
-        );
-    };
-    assert_eq!(winner.outcome.mutation(), MutationState::Committed);
-    assert!(!shadowed.succeeded() && shadowed.safe_to_continue());
-    let finalization = result.archive_finalization().unwrap();
-    let [packed] = finalization.attempts.as_slice() else {
-        panic!("one output: {finalization:?}");
-    };
+    let (app, desktop) = open_with_service(&app_dir, inline_service(toolset));
+    let ui = app.window();
+    configure_window(ui, &mod_root, false, true, true, true);
+
+    click(ui, "Run");
+    pump();
+
+    // Release the held handle before assertions so cleanup cannot fail on
+    // future runs even if an assertion panics.
+    drop(held.lock().unwrap().take());
+
+    let expected_status = "Failed - 1 / 1 attempts (0 succeeded, 1 failed)";
+    assert!(!ui.get_running() && !ui.get_cancelling());
+    assert!(!ui.get_progress_indeterminate());
+    assert!((ui.get_progress() - 1.0).abs() < 1e-6);
+    assert_eq!(ui.get_status_text(), expected_status);
+    assert_eq!(ui.get_progress_text(), expected_status);
     assert_eq!(
-        packed.outcome.failure_category(),
-        Some(ArchiveFinalizationFailure::SourceCleanupFailed)
-    );
-    assert_eq!(packed.outcome.mutation(), MutationState::Committed);
-    assert!(!finalization.safe_to_continue);
-    let source_cleanup_row = format!(
-        "Archive Failure: {} | {}",
-        packed.archive_path.display(),
-        packed.outcome.failure().unwrap().detail()
+        last_message(&desktop),
+        Some((
+            MessageLevel::Error,
+            "Optimization Run".to_owned(),
+            expected_status.to_owned(),
+        ))
     );
 
-    let mut view = RunView::default();
-    view.begin("run");
-    assert!(view.consume(&event("run", 1, executed(RunPhase::SafetyCleanup, None))));
-    assert!(view.consume(&event("run", 2, RunEventPayload::Terminal(result))));
-
-    let details = view.state().details.join("\n");
+    let details = detail_rows(ui);
+    let joined = details.join("\n");
+    let root = resolved_mod_root(&details);
     let shown = |path: &str| root.join(path).display().to_string();
+
+    let finalization_prefix = format!("Archive Failure: {} | ", shown("evidence - Textures.bsa"));
+    assert!(
+        details
+            .iter()
+            .any(|row| row.starts_with(&finalization_prefix)
+                && row.len() > finalization_prefix.len()),
+        "Archive Finalization SourceCleanupFailed row missing from\n{joined}"
+    );
     for expected in [
-        "Cleanup Failure: cleanup failure | staging.tmp".to_owned(),
-        source_cleanup_row,
         format!(
             "Archive Failure: {} | merge interrupted",
-            shown("shadowed.bsa")
+            shown("z_shadowed.bsa")
         ),
         format!(
             "Asset Failure: {0} | save_texture | asset save failed | {0} | backend detail",
@@ -593,8 +449,8 @@ fn the_terminal_result_lists_its_evidence() {
         format!(
             "Archive Collision: {} | textures/a.dds | winner={} | loose-asset-wins=yes | shadowed={}",
             root.display(),
-            shown("winner.bsa"),
-            shown("shadowed.bsa")
+            shown("a_winner.bsa"),
+            shown("z_shadowed.bsa")
         ),
         format!(
             "Committed Mutations Retained: {} | Archive Extraction | committed=1 | partial-or-unknown=0",
@@ -607,367 +463,358 @@ fn the_terminal_result_lists_its_evidence() {
         "Cancellation Observed: no".to_owned(),
     ] {
         assert!(
-            view.state().details.contains(&expected),
-            "{expected} missing from\n{details}"
+            details.contains(&expected),
+            "{expected} missing from\n{joined}"
         );
     }
-    let progress = view.state().progress.unwrap();
-    assert_eq!((progress.completed(), progress.total()), (1, 1));
 
-    let label = view.state().label.clone();
-    assert!(view.consume(&event(
-        "run",
-        4,
-        RunEventPayload::Diagnostic(RunDiagnostic::new(
-            RunDiagnosticCode::ObserverFailed,
-            RunPhase::SafetyCleanup,
-            "late diagnostic",
-        )),
-    )));
-    assert_eq!(view.state().label, label);
-    assert!(
-        view.state()
-            .details
-            .last()
-            .unwrap()
-            .contains("late diagnostic")
-    );
+    drop(app);
+    pump();
 }
 
-/// Spec (#643): a Dry Run with Archive creation shows Archive Finalization
-/// as planned, and its terminal rows list each planned output Archive and
-/// each Dummy Plugin it would need, with the note that the plan is an
-/// estimate from the Mod Roots as they are now. The plan is a real Dry
-/// Run's: two Textures split into two Archives, each with its own plugin.
-#[test]
-fn a_dry_run_lists_its_planned_archive_creation() {
-    let root = scratch_dir("dry-run-plan");
-    write_textures(&root, 2);
-    let mut toolset = real_archive_work(FakeArchiveReader::default(), FakeArchiveWriter::default());
-    // Room for one seven-byte Texture per Archive.
-    toolset.archive_rules = ArchiveRules::for_profile(Game::Sse, Some(10));
-    let toolset = Arc::new(toolset);
-    let request = RunRequest::new(
-        "SkyrimSE",
-        ExecutionMode::DryRun,
-        ModSelection::SingleModRoot(root),
-        vec![
-            RequestedWork::NativeTextureOptimization,
-            RequestedWork::ArchiveCreation,
-        ],
-    );
-    let result = execute(
-        &request,
-        &toolset,
-        &RecordingSink::default(),
-        Vec::new(),
-        &CancellationToken::new(),
-    );
-    assert_eq!(result.outcome(), RunOutcome::Succeeded);
-    let root = result.mod_roots()[0].clone();
-    let planned_phase = *result.phase(RunPhase::ArchiveFinalization).unwrap();
+/// Dry Run planned Archive creation (#643): shows `Archive Finalization -
+/// Planned (Dry Run)` with indeterminate progress while planning, lists each
+/// planned output Archive, deduplicates a shared Dummy Plugin across Standard
+/// and Textures Archives, includes the estimate note, and creates no files.
+fn dry_run_lists_planned_archive_creation_with_deduplicated_dummy_plugins() {
+    let (app_dir, mod_root) = sse_app("gui_run_dry_run_plan", "dry-run-plan");
+    std::fs::create_dir_all(mod_root.join("meshes")).unwrap();
+    std::fs::write(mod_root.join("meshes/a.nif"), b"standard").unwrap();
+    write_textures(&mod_root, 2);
 
-    let mut view = RunView::default();
-    view.begin("run");
-    assert!(view.consume(&event("run", 1, RunEventPayload::Phase(planned_phase))));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(Some(release_rx));
+    let probe = FakeVolumeProbe::default().with_capacity(move |_| {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+        }
+        None
+    });
+
+    let mut toolset = real_archive_work(FakeArchiveReader::default(), FakeArchiveWriter::default());
+    // Room for one small file per Archive so the two Textures split while the
+    // Standard Archive and first Textures Archive share `dry-run-plan.esp`.
+    toolset.archive_rules = ArchiveRules::for_profile(Game::Sse, Some(10));
+    toolset.volume_probe = Arc::new(probe);
+
+    let (app, desktop) = open_with_service(&app_dir, threaded_service(toolset));
+    // Bind `release_tx` after `app` so a panic unwind drops the sender and
+    // unblocks the Run Worker before `app`'s service joins it.
+    let release_tx = release_tx;
+    let ui = app.window();
+    configure_window(ui, &mod_root, true, false, true, true);
+
+    click(ui, "Run");
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("worker paused after recording planned Archive Finalization");
+    pump();
+
+    assert!(ui.get_running());
     assert_eq!(
-        view.state().label,
+        ui.get_status_text(),
         "Archive Finalization - Planned (Dry Run)"
     );
-    assert!(view.consume(&event("run", 2, executed(RunPhase::SafetyCleanup, None))));
-    assert!(view.consume(&event("run", 3, RunEventPayload::Terminal(result))));
+    assert_eq!(
+        ui.get_progress_text(),
+        "Archive Finalization - Planned (Dry Run)"
+    );
+    assert!(ui.get_progress_indeterminate());
+    assert_eq!(ui.get_progress(), 0.0);
 
-    let details = view.state().details.join("\n");
+    let _ = release_tx.send(());
+    run_event_loop_until(|| !ui.get_running());
+
+    assert!(!ui.get_running() && !ui.get_cancelling());
+    assert!(!ui.get_progress_indeterminate());
+    assert_eq!(ui.get_progress(), 0.0);
+    assert_eq!(ui.get_status_text(), "Done");
+    assert_eq!(ui.get_progress_text(), "Done");
+    assert_eq!(
+        last_message(&desktop),
+        Some((
+            MessageLevel::Info,
+            "Optimization Run".to_owned(),
+            "Done".to_owned(),
+        ))
+    );
+
+    let details = detail_rows(ui);
+    let joined = details.join("\n");
+    let root = resolved_mod_root(&details);
     let shown = |name: &str| root.join(name).display().to_string();
-    let output = |archive: &str| {
+    for expected in [
+        format!(
+            "Planned Archive: {} | {} | Standard | files=1 | size=8 B | delete-sources=yes",
+            shown("dry-run-plan.bsa"),
+            root.display()
+        ),
         format!(
             "Planned Archive: {} | {} | Textures | files=1 | size=7 B | delete-sources=yes",
-            shown(archive),
+            shown("dry-run-plan - Textures.bsa"),
             root.display()
-        )
-    };
-    for expected in [
-        output("dry-run-plan - Textures.bsa"),
-        format!("Planned Dummy Plugin: {}", shown("dry-run-plan.esp")),
-        output("dry-run-plan0 - Textures.bsa"),
-        format!("Planned Dummy Plugin: {}", shown("dry-run-plan0.esp")),
+        ),
+        format!(
+            "Planned Archive: {} | {} | Textures | files=1 | size=7 B | delete-sources=yes",
+            shown("dry-run-plan0 - Textures.bsa"),
+            root.display()
+        ),
         "Planned Archive Creation: an estimate from the Mod Roots as they are now; an Apply \
          run plans after Archive extraction and Loose Asset optimization, so its Archives \
          can differ"
             .to_owned(),
     ] {
         assert!(
-            view.state().details.contains(&expected),
-            "{expected} missing from\n{details}"
+            details.contains(&expected),
+            "{expected} missing from\n{joined}"
         );
     }
-    assert!(
-        !root.join("dry-run-plan.esp").exists(),
-        "nothing is created"
+    let shared_plugin = format!("Planned Dummy Plugin: {}", shown("dry-run-plan.esp"));
+    let second_plugin = format!("Planned Dummy Plugin: {}", shown("dry-run-plan0.esp"));
+    assert_eq!(
+        details.iter().filter(|row| **row == shared_plugin).count(),
+        1,
+        "shared Dummy Plugin must be listed once:\n{joined}"
     );
+    assert_eq!(
+        details.iter().filter(|row| **row == second_plugin).count(),
+        1,
+        "second Dummy Plugin must be listed once:\n{joined}"
+    );
+
+    assert!(!mod_root.join("dry-run-plan.esp").exists());
+    assert!(!mod_root.join("dry-run-plan.bsa").exists());
+    assert!(!mod_root.join("dry-run-plan - Textures.bsa").exists());
+    assert!(!mod_root.join("dry-run-plan0 - Textures.bsa").exists());
+
+    drop(app);
+    pump();
 }
 
-/// A real Dry Run over one Archive: the view shows its streamed Extracting
-/// Archives record as planned, and its terminal result lists the planned
-/// extraction beside the other Archive discovery rows. A Loose Asset shadows
-/// one of the Archive's two entries, so it would add one file.
-#[test]
-fn a_dry_run_shows_its_archive_extraction_as_planned_and_lists_the_plan() {
-    let root = scratch_dir("dry-run-plans-extraction");
+/// Dry Run planned Archive extraction: a Loose Asset shadows one of the
+/// Archive's two entries, so the Planned Extraction row reports `entries=2`,
+/// `winners=1`, a formatted capacity estimate, and `delete-backups=no`, without
+/// extracting anything.
+fn dry_run_lists_planned_archive_extraction() {
+    let (app_dir, mod_root) = sse_app("gui_run_dry_run_extraction", "dry-run-extraction");
     write_archive(
-        &root.join("content.bsa"),
+        &mod_root.join("content.bsa"),
         &[
             entry("textures/a.dds", b"archived"),
             entry("textures/b.dds", b"archived"),
         ],
     );
-    std::fs::create_dir_all(root.join("textures")).unwrap();
-    std::fs::write(root.join("textures/a.dds"), b"loose").unwrap();
-    let sink = RecordingSink::default();
-    let request = RunRequest::new(
-        "SkyrimSE",
-        ExecutionMode::DryRun,
-        ModSelection::SingleModRoot(root.clone()),
-        vec![RequestedWork::ArchiveExtraction],
-    );
+    std::fs::create_dir_all(mod_root.join("textures")).unwrap();
+    std::fs::write(mod_root.join("textures/a.dds"), b"loose").unwrap();
 
-    let result = execute(
-        &request,
-        &Arc::new(ScriptedToolset::default()),
-        &sink,
-        Vec::new(),
-        &CancellationToken::new(),
-    );
+    let (app, desktop) = open_with_service(&app_dir, inline_service(ScriptedToolset::default()));
+    let ui = app.window();
+    configure_window(ui, &mod_root, true, true, false, false);
 
-    assert_eq!(result.outcome(), RunOutcome::Succeeded);
-    let root = result.mod_roots()[0].clone();
-    let planned = sink
-        .observed()
-        .into_iter()
-        .find_map(|observed| match observed {
-            Observed::Phase(record) if record.phase() == RunPhase::ExtractingArchives => {
-                Some(record)
-            }
-            _ => None,
-        })
-        .expect("Extracting Archives is recorded");
-    let mut view = RunView::default();
-    view.begin("run");
-    assert!(view.consume(&event("run", 1, RunEventPayload::Phase(planned))));
+    click(ui, "Run");
+    pump();
+
+    assert!(!ui.get_running() && !ui.get_cancelling());
+    assert!(!ui.get_progress_indeterminate());
+    assert_eq!(ui.get_status_text(), "Done");
+    assert_eq!(ui.get_progress_text(), "Done");
     assert_eq!(
-        view.state().label,
-        "Extracting Archives - Planned (Dry Run)"
+        last_message(&desktop),
+        Some((
+            MessageLevel::Info,
+            "Optimization Run".to_owned(),
+            "Done".to_owned(),
+        ))
     );
-    assert!(view.state().progress.is_none());
 
-    // The estimate's formula is core's own, so the row is checked against
-    // the estimate the run recorded, shown as the Planned Archive sizes are.
-    let [extraction] = result.planned_archive_work().extractions() else {
-        panic!("one planned extraction expected");
-    };
-    let capacity = ByteSize(extraction.estimated_capacity_bytes);
-    assert!(view.consume(&event("run", 2, executed(RunPhase::SafetyCleanup, None))));
-    assert!(view.consume(&event("run", 3, RunEventPayload::Terminal(result))));
-    let expected = format!(
-        "Planned Extraction: {} | {} | entries=2 | winners=1 | capacity={capacity} | \
-         delete-backups=no",
+    let details = detail_rows(ui);
+    let joined = details.join("\n");
+    let root = resolved_mod_root(&details);
+    let prefix = format!(
+        "Planned Extraction: {} | {} | entries=2 | winners=1 | capacity=",
         root.join("content.bsa").display(),
         root.display()
     );
-    let details = view.state().details.join("\n");
-    assert!(
-        view.state().details.contains(&expected),
-        "{expected} missing from\n{details}"
-    );
-}
-
-/// A real Dry Run whose Apply run would run out of space extracting its
-/// Archive: the view shows the streamed capacity shortage as a warning row,
-/// not as a plain diagnostic or a failure, and the run still ends as done
-/// with its planned extraction listed.
-#[test]
-fn a_dry_run_shows_a_capacity_shortage_as_a_warning() {
-    let root = scratch_dir("dry-run-capacity-warning");
-    write_archive(
-        &root.join("content.bsa"),
-        &[entry("textures/a.dds", b"archived")],
-    );
-    let sink = RecordingSink::default();
-    let request = RunRequest::new(
-        "SkyrimSE",
-        ExecutionMode::DryRun,
-        ModSelection::SingleModRoot(root.clone()),
-        vec![RequestedWork::ArchiveExtraction],
-    );
-    let toolset = ScriptedToolset {
-        volume_probe: Arc::new(FakeVolumeProbe::default().with_capacity(|_| Some(0))),
-        ..ScriptedToolset::default()
-    };
-
-    let result = execute(
-        &request,
-        &Arc::new(toolset),
-        &sink,
-        Vec::new(),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Succeeded);
-    let warning = sink
-        .observed()
-        .into_iter()
-        .find_map(|observed| match observed {
-            Observed::Diagnostic(diagnostic)
-                if diagnostic.code == RunDiagnosticCode::CapacityShortage =>
-            {
-                Some(diagnostic)
-            }
-            _ => None,
-        })
-        .expect("the shortage is streamed as a diagnostic");
-    let mut view = RunView::default();
-    view.begin("run");
-    assert!(view.consume(&event(
-        "run",
-        1,
-        RunEventPayload::Diagnostic(warning.clone())
-    )));
-    assert_eq!(
-        view.state().details,
-        [format!(
-            "Warning: {} | {}",
-            warning.detail,
-            result.mod_roots()[0].display()
-        )]
-    );
-
-    assert!(view.consume(&event("run", 2, RunEventPayload::Terminal(result))));
-    assert_eq!(view.state().label, "Done");
-    assert!(
-        view.state()
-            .details
-            .iter()
-            .any(|detail| detail.starts_with("Planned Extraction: ")),
-        "{:?}",
-        view.state().details
-    );
-}
-
-/// Spec (#645): a real Dry Run whose Apply run would run out of space
-/// creating its Archive: the view shows the streamed Archive Finalization
-/// capacity shortage as a warning row, and the run still ends as done with
-/// its planned output Archive listed.
-#[test]
-fn a_dry_run_shows_a_creation_capacity_shortage_as_a_warning() {
-    let root = scratch_dir("dry-run-creation-capacity-warning");
-    write_textures(&root, 1);
-    let sink = RecordingSink::default();
-    let request = RunRequest::new(
-        "SkyrimSE",
-        ExecutionMode::DryRun,
-        ModSelection::SingleModRoot(root.clone()),
-        vec![RequestedWork::ArchiveCreation],
-    );
-    let toolset = ScriptedToolset {
-        volume_probe: Arc::new(FakeVolumeProbe::default().with_capacity(|_| Some(0))),
-        ..ScriptedToolset::default()
-    };
-
-    let result = execute(
-        &request,
-        &Arc::new(toolset),
-        &sink,
-        Vec::new(),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Succeeded);
-    let warning = sink
-        .observed()
-        .into_iter()
-        .find_map(|observed| match observed {
-            Observed::Diagnostic(diagnostic)
-                if diagnostic.code == RunDiagnosticCode::CapacityShortage =>
-            {
-                Some(diagnostic)
-            }
-            _ => None,
-        })
-        .expect("the shortage is streamed as a diagnostic");
-    assert_eq!(warning.phase, RunPhase::ArchiveFinalization);
-    let mut view = RunView::default();
-    view.begin("run");
-    assert!(view.consume(&event(
-        "run",
-        1,
-        RunEventPayload::Diagnostic(warning.clone())
-    )));
-    assert_eq!(
-        view.state().details,
-        [format!(
-            "Warning: {} | {}",
-            warning.detail,
-            result.mod_roots()[0].display()
-        )]
-    );
-
-    assert!(view.consume(&event("run", 2, RunEventPayload::Terminal(result))));
-    assert_eq!(view.state().label, "Done");
-    assert!(
-        view.state()
-            .details
-            .iter()
-            .any(|detail| detail.starts_with("Planned Archive: ")),
-        "{:?}",
-        view.state().details
-    );
-}
-
-/// Origin: GuiRunTests::presentsTerminalEvidence (the streamed failure). A
-/// Run Failure the view already showed as it streamed is not repeated when
-/// the terminal result arrives. The failure is real: an unreadable Archive
-/// stops the run in Discovering Archives, before any extraction.
-#[test]
-fn a_streamed_run_failure_is_listed_once() {
-    let root = scratch_dir("streamed-failure");
-    let broken = root.join("broken.bsa");
-    std::fs::write(&broken, "not an archive").unwrap();
-    let request = RunRequest::new(
-        "SkyrimSE",
-        ExecutionMode::Apply,
-        ModSelection::SingleModRoot(root),
-        vec![RequestedWork::ArchiveExtraction],
-    );
-    let result = execute(
-        &request,
-        &Arc::new(real_archive_work(
-            FakeArchiveReader::default(),
-            FakeArchiveWriter::default(),
-        )),
-        &RecordingSink::default(),
-        Vec::new(),
-        &CancellationToken::new(),
-    );
-    assert_eq!(result.outcome(), RunOutcome::Failed);
-    let [failure] = result.failures() else {
-        panic!("one Run Failure expected: {:?}", result.failures());
-    };
-    assert_eq!(failure.code, RunFailureCode::ArchiveUnreadable);
-    assert_eq!(failure.path, broken);
-    let row = format!("Failure: {} | {}", failure.detail, broken.display());
-
-    let mut view = RunView::default();
-    view.begin("run");
-    assert!(view.consume(&event("run", 1, RunEventPayload::Failure(failure.clone()))));
-    assert!(view.consume(&event("run", 2, RunEventPayload::Terminal(result))));
-
-    let details = view.state().details.join("\n");
-    let shown = view
-        .state()
-        .details
+    let suffix = " | delete-backups=no";
+    let planned_row = details
         .iter()
-        .filter(|detail| **detail == row)
-        .count();
-    assert_eq!(shown, 1, "{details}");
-    assert_eq!(view.state().label, "Failed");
+        .find(|row| row.starts_with(&prefix) && row.ends_with(suffix))
+        .unwrap_or_else(|| panic!("Planned Extraction row missing from\n{joined}"));
+    let capacity = &planned_row[prefix.len()..planned_row.len() - suffix.len()];
+    assert!(!capacity.is_empty(), "empty capacity in {planned_row}");
+
+    assert!(mod_root.join("content.bsa").exists());
+    assert!(!mod_root.join("textures/b.dds").exists());
+
+    drop(app);
+    pump();
+}
+
+/// Dry Run capacity shortages (#645): both extraction and Archive Finalization
+/// creation capacity shortages appear as `Warning: ...` detail rows (not
+/// failures) while the run still ends `Done` with its planned work listed.
+fn dry_run_capacity_shortages_show_as_warning_rows() {
+    // 1. Extraction capacity shortage.
+    {
+        let (app_dir, mod_root) = sse_app("gui_run_dry_run_extract_capacity", "extract-capacity");
+        write_archive(
+            &mod_root.join("content.bsa"),
+            &[entry("textures/a.dds", b"archived")],
+        );
+        let toolset = ScriptedToolset {
+            volume_probe: Arc::new(FakeVolumeProbe::default().with_capacity(|_| Some(0))),
+            ..ScriptedToolset::default()
+        };
+        let (app, desktop) = open_with_service(&app_dir, inline_service(toolset));
+        let ui = app.window();
+        configure_window(ui, &mod_root, true, true, false, false);
+
+        click(ui, "Run");
+        pump();
+
+        assert!(!ui.get_running());
+        assert_eq!(ui.get_status_text(), "Done");
+        assert_eq!(
+            last_message(&desktop),
+            Some((
+                MessageLevel::Info,
+                "Optimization Run".to_owned(),
+                "Done".to_owned(),
+            ))
+        );
+        let details = detail_rows(ui);
+        let joined = details.join("\n");
+        let root = resolved_mod_root(&details);
+        let suffix = format!(" | {}", root.display());
+        assert!(
+            details
+                .iter()
+                .any(|row| row.starts_with("Warning: Capacity shortage:") && row.ends_with(&suffix)),
+            "extraction capacity warning missing from\n{joined}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|row| row.starts_with("Planned Extraction: ")),
+            "Planned Extraction row missing from\n{joined}"
+        );
+        assert!(
+            details.iter().all(|row| !row.starts_with("Failure: ")),
+            "Dry Run shortage must not be a failure:\n{joined}"
+        );
+        drop(app);
+        pump();
+    }
+
+    // 2. Archive Finalization creation capacity shortage.
+    {
+        let (app_dir, mod_root) = sse_app("gui_run_dry_run_create_capacity", "create-capacity");
+        write_textures(&mod_root, 1);
+        let toolset = ScriptedToolset {
+            volume_probe: Arc::new(FakeVolumeProbe::default().with_capacity(|_| Some(0))),
+            ..ScriptedToolset::default()
+        };
+        let (app, desktop) = open_with_service(&app_dir, inline_service(toolset));
+        let ui = app.window();
+        configure_window(ui, &mod_root, true, false, true, false);
+
+        click(ui, "Run");
+        pump();
+
+        assert!(!ui.get_running());
+        assert_eq!(ui.get_status_text(), "Done");
+        assert_eq!(
+            last_message(&desktop),
+            Some((
+                MessageLevel::Info,
+                "Optimization Run".to_owned(),
+                "Done".to_owned(),
+            ))
+        );
+        let details = detail_rows(ui);
+        let joined = details.join("\n");
+        let root = resolved_mod_root(&details);
+        let suffix = format!(" | {}", root.display());
+        assert!(
+            details
+                .iter()
+                .any(|row| row.starts_with("Warning: Capacity shortage:") && row.ends_with(&suffix)),
+            "creation capacity warning missing from\n{joined}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|row| row.starts_with("Planned Archive: ")),
+            "Planned Archive row missing from\n{joined}"
+        );
+        assert!(
+            details.iter().all(|row| !row.starts_with("Failure: ")),
+            "Dry Run shortage must not be a failure:\n{joined}"
+        );
+        drop(app);
+        pump();
+    }
+}
+
+/// Streamed Run Failure deduplication: an unreadable Archive fails Discovering
+/// Archives, and the `Failure: ...` row already streamed is not repeated when
+/// the terminal result arrives.
+fn streamed_run_failure_is_listed_once() {
+    let (app_dir, mod_root) = sse_app("gui_run_streamed_failure", "streamed-failure");
+    std::fs::write(mod_root.join("broken.bsa"), "not an archive").unwrap();
+
+    let service = inline_service(real_archive_work(
+        FakeArchiveReader::default(),
+        FakeArchiveWriter::default(),
+    ));
+    let (app, desktop) = open_with_service(&app_dir, service);
+    let ui = app.window();
+    configure_window(ui, &mod_root, false, true, false, false);
+
+    click(ui, "Run");
+    pump();
+
+    assert!(!ui.get_running() && !ui.get_cancelling());
+    assert!(!ui.get_progress_indeterminate());
+    assert_eq!(ui.get_status_text(), "Failed");
+    assert_eq!(ui.get_progress_text(), "Failed");
+    assert_eq!(
+        last_message(&desktop),
+        Some((
+            MessageLevel::Error,
+            "Optimization Run".to_owned(),
+            "Failed".to_owned(),
+        ))
+    );
+
+    let details = detail_rows(ui);
+    let joined = details.join("\n");
+    let root = resolved_mod_root(&details);
+    assert!(
+        details.contains(&"Final Phase: Discovering Archives".to_owned()),
+        "{joined}"
+    );
+    let failures: Vec<&String> = details
+        .iter()
+        .filter(|row| row.starts_with("Failure: "))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "streamed Run Failure must appear once:\n{joined}"
+    );
+    assert!(
+        failures[0].contains("Unrecognized Archive format.")
+            && failures[0].ends_with(&format!(" | {}", root.join("broken.bsa").display())),
+        "{}",
+        failures[0]
+    );
+
+    drop(app);
+    pump();
 }

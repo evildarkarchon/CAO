@@ -10,6 +10,7 @@
 //! The model holds the log's rows (at most [`MAX_FEED_ROWS`], newest kept),
 //! then the run-detail rows (#510), which are GUI-only and never dropped.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -35,6 +36,10 @@ pub(crate) struct AttachedLog {
         reason = "held only to keep the feed alive; the wake callback reads it through its weak reference"
     )]
     feed: Arc<OnceLock<LogFeed>>,
+    /// The Application Log file stamped for the profile selected in this
+    /// session, even if it could not be opened then. `None` for the startup
+    /// profile, whose file `main` opened.
+    run_log_path: RefCell<Option<PathBuf>>,
 }
 
 impl AttachedLog {
@@ -63,17 +68,39 @@ impl AttachedLog {
             sink,
             app_dir: app_dir.to_owned(),
             feed,
+            run_log_path: RefCell::default(),
         }
     }
 
-    /// The sink, for a run start's redirect (#510).
+    /// The sink attached to the window.
     pub(crate) fn sink(&self) -> &'static ApplicationLog {
         self.sink
     }
 
-    /// Stamps `logs/<profile>/yy.MM.dd.hh.mm.html` for a profile selected now
-    /// (C++ `Profiles::loadProfile`). [`AttachedLog::stamp`] moves the log
-    /// there; runs of the profile session log to it too (#510).
+    /// Remembers `path`, stamped for a newly selected profile, as the file
+    /// this profile session's Optimization Runs log to.
+    pub(crate) fn remember_run_log(&self, path: PathBuf) {
+        *self.run_log_path.borrow_mut() = Some(path);
+    }
+
+    /// Redirects the Application Log to the current profile session's file at
+    /// `debug` verbosity before an Optimization Run starts.
+    ///
+    /// # Errors
+    /// [`LogError::Open`] when the profile session's stamped file cannot be
+    /// opened.
+    pub(crate) fn redirect_for_run(&self, debug: bool) -> Result<(), LogError> {
+        let path = self
+            .run_log_path
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.sink.path());
+        self.sink.redirect(&path, debug)
+    }
+
+    /// Stamps `logs/<profile>/yy.MM.dd.hh.mm.html` for a profile selected now.
+    /// [`AttachedLog::stamp`] moves the log there; Optimization Runs of the
+    /// profile session log to it too.
     pub(crate) fn stamp_path(&self, profile: &str) -> PathBuf {
         application_log::stamp_log_path(&self.app_dir, profile)
     }

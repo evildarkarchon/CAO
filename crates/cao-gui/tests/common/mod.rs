@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use cao_core::run::OptimizationRunService;
 use cao_gui::{App, Desktop, MessageLevel};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use slint::ComponentHandle;
@@ -199,12 +200,30 @@ pub fn headless() {
     i_slint_backend_testing::init_no_event_loop();
 }
 
-/// Opens the window over `app` with a fresh fake desktop, and shows it.
+/// Opens the window over `app` with the production Optimization Run Service and
+/// a fresh fake desktop, and shows it.
 pub fn open(app: &Path) -> (Rc<App>, Rc<FakeDesktop>) {
+    open_with_service(app, cao_optimizers::composition::run_service(app))
+}
+
+/// Opens the window over `app` with an injected Optimization Run Service and a
+/// fresh fake desktop, and shows it.
+pub fn open_with_service(
+    app: &Path,
+    service: OptimizationRunService,
+) -> (Rc<App>, Rc<FakeDesktop>) {
     let desktop = Rc::new(FakeDesktop::default());
-    let window = App::new(app, desktop.clone()).unwrap();
+    let window = App::new(app, desktop.clone(), service).unwrap();
     window.window().show().unwrap();
     (window, desktop)
+}
+
+/// Runs the event loop until everything queued so far has run.
+pub fn pump() {
+    // The testing backend's queue is first in, first out, so the quit request
+    // is handled after the work queued before it.
+    slint::quit_event_loop().unwrap();
+    slint::run_event_loop().unwrap();
 }
 
 /// Runs the event loop until `done` holds, delivering whatever the Run Worker
