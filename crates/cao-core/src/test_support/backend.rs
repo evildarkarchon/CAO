@@ -1,11 +1,13 @@
 //! The fake Asset Execution Backend.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::execution::{AssetExecutionBackend, AssetExecutionResult, LoadFailure, OperationResult};
-use crate::routing::{AssetOperations, ExecutionMode, MeshVariant, RoutedAsset, TextureVariant};
+use crate::execution::{
+    AssetBackendError, AssetExecutionBackend, AssetExecutionResult, ExecutionTarget, LoadFailure,
+};
+use crate::routing::{AssetOperation, AssetOperations, MeshVariant, RoutedAsset, TextureVariant};
 use crate::run::{
     AssetBackendFactory, BackendCreation, BackendCreationError, CancellationToken, RunDiagnostic,
 };
@@ -23,7 +25,6 @@ use crate::run::{
 pub struct FakeBackend {
     pub calls: Arc<Mutex<Vec<String>>>,
     pub finished: Arc<Mutex<Vec<FinishedAttempt>>>,
-    loaded: Option<PathBuf>,
 }
 
 /// One attempt-finished notification the fake backend received.
@@ -43,7 +44,6 @@ impl FakeBackend {
         Self {
             calls,
             finished: Arc::default(),
-            loaded: None,
         }
     }
 
@@ -52,54 +52,51 @@ impl FakeBackend {
         self.calls.lock().unwrap().push(format!("{call} {name}"));
     }
 
-    fn evaluate(&self) -> OperationResult {
-        let name = self
-            .loaded
-            .as_ref()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        if name.contains("panics") {
-            panic!("the backend panicked while optimizing {name}");
-        }
-        if name.contains("changes") {
-            OperationResult::changed()
-        } else {
-            OperationResult::unchanged()
-        }
+    fn name_of(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
     }
 
-    /// Records the load and fails it as the path's marker says.
-    fn load(&mut self, call: &str, path: &Path) -> Result<(), LoadFailure> {
-        self.record(call, path);
-        self.loaded = Some(path.to_path_buf());
-        let path = path.to_string_lossy();
-        if path.contains("unloadable") {
-            Err(LoadFailure::Undecodable(format!("cannot decode {path}")))
-        } else if path.contains("unreadable") {
-            Err(LoadFailure::Unreadable(format!("cannot read {path}")))
+    /// Fails load when `path` carries an `unloadable` or `unreadable` marker.
+    fn check_load(path: &Path) -> Result<(), AssetBackendError> {
+        let path_str = path.to_string_lossy();
+        if path_str.contains("unloadable") {
+            Err(AssetBackendError::Load(LoadFailure::Undecodable(format!(
+                "cannot decode {path_str}"
+            ))))
+        } else if path_str.contains("unreadable") {
+            Err(AssetBackendError::Load(LoadFailure::Unreadable(format!(
+                "cannot read {path_str}"
+            ))))
         } else {
             Ok(())
         }
     }
 
-    /// The loaded Asset's file name.
-    fn loaded_name(&self) -> String {
-        let loaded = self.loaded.as_ref().unwrap();
-        loaded.file_name().unwrap().to_string_lossy().into_owned()
+    /// Evaluates `path`'s markers (`panics`, `changes`), returning whether the
+    /// Asset would change.
+    fn evaluate(path: &Path) -> bool {
+        let name = Self::name_of(path);
+        if name.contains("panics") {
+            panic!("the backend panicked while optimizing {name}");
+        }
+        name.contains("changes")
     }
 
-    /// Writes `optimized <name>` to the staged `path`, unless the loaded
-    /// Asset's name contains `unsaveable`.
-    fn save(&mut self, call: &str, path: &Path) -> Result<(), String> {
-        self.record(call, path);
-        let name = self.loaded_name();
+    /// Stages and writes `<prefix> <name>` in Apply, unless the Asset's name
+    /// contains `unsaveable`.
+    fn save(
+        path: &Path,
+        prefix: &str,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        let Some(staged) = target.stage()? else {
+            return Ok(());
+        };
+        let name = Self::name_of(path);
         if name.contains("unsaveable") {
-            return Err(format!("cannot save {name}"));
+            return Err(AssetBackendError::Save(format!("cannot save {name}")));
         }
-        std::fs::write(path, format!("optimized {name}")).unwrap();
+        std::fs::write(staged, format!("{prefix} {name}")).unwrap();
         Ok(())
     }
 }
@@ -153,79 +150,47 @@ impl AssetBackendFactory for FakeBackendFactory {
 }
 
 impl AssetExecutionBackend for FakeBackend {
-    fn load_texture(&mut self, path: &Path, _variant: TextureVariant) -> Result<(), LoadFailure> {
-        self.load("load_texture", path)
-    }
-
     fn optimize_texture(
         &mut self,
-        _operations: AssetOperations,
-        _mode: ExecutionMode,
-    ) -> OperationResult {
-        self.record("optimize_texture", &self.loaded.clone().unwrap());
-        self.evaluate()
-    }
-
-    fn save_texture(&mut self, path: &Path) -> Result<(), String> {
-        self.save("save_texture", path)
-    }
-
-    fn remove_texture(
-        &mut self,
         path: &Path,
-        remove_verified: &mut dyn FnMut() -> bool,
-    ) -> Result<(), String> {
-        self.record("remove_texture", path);
-        if remove_verified() {
-            Ok(())
-        } else {
-            Err(format!("cannot remove {}", path.display()))
+        _variant: TextureVariant,
+        _operations: AssetOperations,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        self.record("optimize_texture", path);
+        Self::check_load(path)?;
+        if Self::evaluate(path) {
+            Self::save(path, "optimized", target)?;
         }
-    }
-
-    fn load_mesh(&mut self, path: &Path, _variant: MeshVariant) -> Result<(), LoadFailure> {
-        self.load("load_mesh", path)
+        Ok(())
     }
 
     fn optimize_mesh(
         &mut self,
         path: &Path,
+        _variant: MeshVariant,
+        operations: AssetOperations,
         _mod_root: &Path,
-        _mode: ExecutionMode,
-    ) -> OperationResult {
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
         self.record("optimize_mesh", path);
-        self.evaluate()
-    }
-
-    fn maintain_mesh_references(&mut self, _mode: ExecutionMode) -> OperationResult {
-        self.record("maintain_mesh_references", &self.loaded.clone().unwrap());
-        OperationResult::unchanged()
-    }
-
-    fn save_mesh(&mut self, path: &Path) -> Result<(), String> {
-        self.save("save_mesh", path)
+        Self::check_load(path)?;
+        if operations.contains(AssetOperation::Optimization) && Self::evaluate(path) {
+            Self::save(path, "optimized", target)?;
+        }
+        Ok(())
     }
 
     fn optimize_animation(
         &mut self,
         path: &Path,
-        output_path: Option<&Path>,
-        mode: ExecutionMode,
-    ) -> OperationResult {
-        assert_eq!(
-            output_path.is_some(),
-            mode == ExecutionMode::Apply,
-            "only Apply gets an Animation output path"
-        );
-        self.loaded = Some(path.to_path_buf());
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
         self.record("optimize_animation", path);
-        let result = self.evaluate();
-        if let Some(output) = output_path
-            && result.would_change()
-        {
-            std::fs::write(output, format!("converted {}", self.loaded_name())).unwrap();
+        if Self::evaluate(path) {
+            Self::save(path, "converted", target)?;
         }
-        result
+        Ok(())
     }
 
     fn attempt_finished(&mut self, asset: &RoutedAsset, result: &AssetExecutionResult) {
