@@ -208,7 +208,7 @@ fn mesh_and_animation_output_is_published() {
         read(&root.join("animations/w_changes.hkx")),
         "converted w_changes.hkx"
     );
-    // An unchanged Animation's empty staged output is cleaned up.
+    // An unchanged Animation is never staged and stays untouched.
     assert_eq!(
         read(&root.join("animations/still.hkx")),
         "animations/still.hkx"

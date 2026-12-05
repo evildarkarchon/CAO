@@ -1,25 +1,27 @@
 //! Asset execution: the Asset Execution Backend seam and the Asset Executor.
 //!
-//! Ported from the C++ `cao::execution` module (`src/AssetExecution`). The
-//! executor carries a Routed Asset's facts to one backend without reclassifying
-//! it, and reports one Operation Failure shape for every unsuccessful attempt.
+//! The executor carries a Routed Asset's facts to one backend without
+//! reclassifying it, and reports one Operation Failure shape for every
+//! unsuccessful attempt.
 //!
 //! Apply-mode persistence goes through staged publication under the run's
-//! Temporary Ownership: the executor captures each destination before the
-//! backend loads the original bytes, has the backend save into a durable
-//! staged sibling, and publishes it with `Replace`. The publication result's
-//! mutation fact becomes the attempt's. Dry Run never stages anything.
+//! Temporary Ownership: the executor captures Texture and Mesh destinations
+//! before calling the backend (and defers Animation capture until the backend
+//! requests staging), lazily allocates a durable staged sibling through
+//! [`ExecutionTarget::stage`], and publishes it with `Replace`. The
+//! publication result's mutation fact becomes the attempt's. Dry Run never
+//! stages anything.
 //!
 //! A Texture conversion is the one producer whose output is a different file
 //! from its input, and it never replaces: when a file already stands at its
 //! DDS destination the attempt completes without touching either file (see
 //! `conversion_withheld`), and otherwise it publishes with `NoReplace`.
 //!
-//! [`quarantine_failed_load`] is the adapter step C++ `MainOptimizer` ran after
-//! each attempt: in Apply, a Texture or Mesh whose content the backend cannot
-//! decode becomes `.caobad`. One it could not read at all ([`LoadFailure`])
-//! is left where it is.
+//! [`quarantine_failed_load`] is the post-attempt step that, in Apply, renames
+//! a Texture or Mesh whose content the backend cannot decode to `.caobad`. One
+//! it could not read at all ([`LoadFailure`]) is left where it is.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{BufRead as _, Read};
 use std::path::{Path, PathBuf};
@@ -34,8 +36,8 @@ use crate::routing::{
     RoutedAsset, TextureVariant,
 };
 use crate::run::{
-    PublicationPolicy, PublicationReceipt, PublicationResult, PublicationState, RunFailure,
-    RunPhase, StagingError, TemporaryArtifactRegistry,
+    PublicationPolicy, PublicationReceipt, PublicationResult, PublicationState, PublicationTarget,
+    RunFailure, RunPhase, StagingError, TemporaryArtifactRegistry,
 };
 use crate::run::{fingerprint, ineligibility, probe_ineligibility};
 
@@ -82,58 +84,6 @@ pub enum ExecutionFailureCategory {
     Contract,
 }
 
-/// The result of one backend operation against the loaded Asset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperationResult {
-    succeeded: bool,
-    would_change: bool,
-    message: String,
-}
-
-impl OperationResult {
-    /// A successful operation that changed, or in Dry Run would change, the loaded Asset.
-    pub fn changed() -> Self {
-        Self {
-            succeeded: true,
-            would_change: true,
-            message: String::new(),
-        }
-    }
-
-    /// A successful operation that found nothing to change.
-    pub fn unchanged() -> Self {
-        Self {
-            succeeded: true,
-            would_change: false,
-            message: String::new(),
-        }
-    }
-
-    /// A failed operation with a presentable diagnostic.
-    pub fn failed(message: impl Into<String>) -> Self {
-        Self {
-            succeeded: false,
-            would_change: false,
-            message: message.into(),
-        }
-    }
-
-    /// Reports whether the operation completed successfully.
-    pub fn succeeded(&self) -> bool {
-        self.succeeded
-    }
-
-    /// Reports whether Apply must persist the loaded Asset after this operation.
-    pub fn would_change(&self) -> bool {
-        self.would_change
-    }
-
-    /// The backend diagnostic; empty after success.
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
 /// Why a backend could not load an Asset, which decides whether Apply
 /// quarantines it.
 ///
@@ -157,6 +107,294 @@ impl LoadFailure {
     pub fn detail(&self) -> &str {
         match self {
             Self::Unreadable(detail) | Self::Undecodable(detail) => detail,
+        }
+    }
+}
+
+/// Marker returned by [`ExecutionTarget::stage`] when destination capture or
+/// staging failed.
+///
+/// The executor already recorded the exact failure inside [`ExecutionTarget`];
+/// backends propagate this via `?` into [`AssetBackendError::StagingAborted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageAborted(());
+
+impl fmt::Display for StageAborted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("staging aborted by executor")
+    }
+}
+
+impl std::error::Error for StageAborted {}
+
+/// Failure reported by an [`AssetExecutionBackend`] during one Asset attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetBackendError {
+    /// Failed to read or decode the Asset's source bytes.
+    Load(LoadFailure),
+    /// Failed to evaluate whether an Animation needs optimization.
+    Evaluation(String),
+    /// Failed while optimizing the Asset.
+    Operation(String),
+    /// Failed during Mesh Reference Maintenance.
+    ReferenceMaintenance(String),
+    /// Failed to encode or write the Asset's staged output.
+    Save(String),
+    /// Destination capture or staging aborted inside [`ExecutionTarget::stage`].
+    StagingAborted,
+}
+
+impl From<StageAborted> for AssetBackendError {
+    fn from(_: StageAborted) -> Self {
+        Self::StagingAborted
+    }
+}
+
+impl From<LoadFailure> for AssetBackendError {
+    fn from(failure: LoadFailure) -> Self {
+        Self::Load(failure)
+    }
+}
+
+impl fmt::Display for AssetBackendError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Load(failure) => formatter.write_str(failure.detail()),
+            Self::Evaluation(detail)
+            | Self::Operation(detail)
+            | Self::ReferenceMaintenance(detail)
+            | Self::Save(detail) => formatter.write_str(detail),
+            Self::StagingAborted => formatter.write_str("staging aborted by executor"),
+        }
+    }
+}
+
+impl std::error::Error for AssetBackendError {}
+
+/// Per-attempt execution handle passed to an [`AssetExecutionBackend`].
+///
+/// Reports the attempt's [`ExecutionMode`] and lazily allocates a durable
+/// staged output path when the backend has changes to write. Temporary
+/// Ownership, destination capture, and staging errors remain private to
+/// [`AssetExecutor`].
+pub struct ExecutionTarget<'a> {
+    mode: ExecutionMode,
+    state: TargetState<'a>,
+}
+
+enum TargetState<'a> {
+    /// Dry Run with no deferred probe (Texture, Mesh, or already-probed Animation).
+    DryRunReady,
+    /// Dry Run for Animation: defers `probe_ineligibility` until `stage()` is called.
+    DryRunAnimation {
+        path: &'a Path,
+        destination: PathBuf,
+    },
+    /// Apply with a pre-captured destination (Texture or Mesh).
+    ApplyCaptured {
+        artifacts: &'a mut TemporaryArtifactRegistry,
+        target: PublicationTarget,
+        kind: &'static str,
+        stage_boundary: &'static str,
+        stage_path: PathBuf,
+    },
+    /// Apply for Animation: defers destination capture and staging until `stage()` is called.
+    ApplyDeferredAnimation {
+        artifacts: &'a mut TemporaryArtifactRegistry,
+        root: PathBuf,
+        destination: PathBuf,
+        path: &'a Path,
+    },
+    /// Apply after `stage()` succeeded once.
+    Staged {
+        receipt: PublicationReceipt,
+        staged: PathBuf,
+    },
+    /// `stage()` failed during deferred probe, capture, or staging.
+    Aborted(AssetExecutionResult),
+}
+
+enum TargetFinish {
+    NotStaged,
+    Staged(PublicationReceipt, PathBuf),
+    Aborted(AssetExecutionResult),
+}
+
+impl<'a> ExecutionTarget<'a> {
+    fn dry_run() -> Self {
+        Self {
+            mode: ExecutionMode::DryRun,
+            state: TargetState::DryRunReady,
+        }
+    }
+
+    fn dry_run_animation(path: &'a Path, destination: PathBuf) -> Self {
+        Self {
+            mode: ExecutionMode::DryRun,
+            state: TargetState::DryRunAnimation { path, destination },
+        }
+    }
+
+    fn apply_captured(
+        artifacts: &'a mut TemporaryArtifactRegistry,
+        target: PublicationTarget,
+        kind: &'static str,
+        stage_boundary: &'static str,
+        stage_path: PathBuf,
+    ) -> Self {
+        Self {
+            mode: ExecutionMode::Apply,
+            state: TargetState::ApplyCaptured {
+                artifacts,
+                target,
+                kind,
+                stage_boundary,
+                stage_path,
+            },
+        }
+    }
+
+    fn apply_deferred_animation(
+        artifacts: &'a mut TemporaryArtifactRegistry,
+        root: PathBuf,
+        destination: PathBuf,
+        path: &'a Path,
+    ) -> Self {
+        Self {
+            mode: ExecutionMode::Apply,
+            state: TargetState::ApplyDeferredAnimation {
+                artifacts,
+                root,
+                destination,
+                path,
+            },
+        }
+    }
+
+    /// The attempt's execution mode.
+    pub fn mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    /// Requests a writable staged output path for this attempt.
+    ///
+    /// In Dry Run this stages nothing and returns `Ok(None)` (running
+    /// Animation's deferred ineligibility probe first). In Apply this stages
+    /// once and returns `Ok(Some(path))`; subsequent calls are idempotent and
+    /// return the same staged path.
+    ///
+    /// # Errors
+    /// [`StageAborted`] when deferred ineligibility probing, destination
+    /// capture, or staging fails. Propagate it via `?` so [`AssetExecutor`]
+    /// returns the recorded failure.
+    pub fn stage(&mut self) -> Result<Option<&Path>, StageAborted> {
+        if matches!(
+            self.state,
+            TargetState::DryRunAnimation { .. }
+                | TargetState::ApplyCaptured { .. }
+                | TargetState::ApplyDeferredAnimation { .. }
+        ) {
+            let previous = std::mem::replace(&mut self.state, TargetState::DryRunReady);
+            match previous {
+                TargetState::DryRunAnimation { path, destination } => {
+                    if let Some(error) = probe_ineligibility(&destination) {
+                        self.state = TargetState::Aborted(capture_failed(
+                            "Animation",
+                            "capture_animation_destination",
+                            path,
+                            &error,
+                        ));
+                    }
+                }
+                TargetState::ApplyCaptured {
+                    artifacts,
+                    target,
+                    kind,
+                    stage_boundary,
+                    stage_path,
+                } => match artifacts.stage_file_for_publication(target) {
+                    Ok(receipt) => {
+                        let staged = receipt
+                            .path()
+                            .expect("the registry outlives this attempt")
+                            .to_path_buf();
+                        self.state = TargetState::Staged { receipt, staged };
+                    }
+                    Err(error) => {
+                        self.state = TargetState::Aborted(staging_failed(
+                            kind,
+                            stage_boundary,
+                            &stage_path,
+                            MutationState::None,
+                            &error,
+                        ));
+                    }
+                },
+                TargetState::ApplyDeferredAnimation {
+                    artifacts,
+                    root,
+                    destination,
+                    path,
+                } => match artifacts.capture_publication_target(&root, &destination) {
+                    Ok(target) => match artifacts.stage_file_for_publication(target) {
+                        Ok(receipt) => {
+                            let staged = receipt
+                                .path()
+                                .expect("the registry outlives this attempt")
+                                .to_path_buf();
+                            self.state = TargetState::Staged { receipt, staged };
+                        }
+                        Err(error) => {
+                            self.state = TargetState::Aborted(staging_failed(
+                                "Animation",
+                                "stage_animation",
+                                path,
+                                MutationState::None,
+                                &error,
+                            ));
+                        }
+                    },
+                    Err(error) => {
+                        self.state = TargetState::Aborted(capture_failed(
+                            "Animation",
+                            "capture_animation_destination",
+                            path,
+                            &error,
+                        ));
+                    }
+                },
+                TargetState::DryRunReady | TargetState::Staged { .. } | TargetState::Aborted(_) => {
+                    unreachable!("checked above")
+                }
+            }
+        }
+
+        match &self.state {
+            TargetState::DryRunReady => Ok(None),
+            TargetState::Staged { staged, .. } => Ok(Some(staged.as_path())),
+            TargetState::Aborted(_) => Err(StageAborted(())),
+            TargetState::DryRunAnimation { .. }
+            | TargetState::ApplyCaptured { .. }
+            | TargetState::ApplyDeferredAnimation { .. } => unreachable!("transitioned above"),
+        }
+    }
+
+    fn abandon_if_staged(&mut self) {
+        if let TargetState::Staged { receipt, staged } =
+            std::mem::replace(&mut self.state, TargetState::DryRunReady)
+        {
+            abandon(receipt, &staged);
+        }
+    }
+
+    fn finish(self) -> TargetFinish {
+        match self.state {
+            TargetState::Staged { receipt, staged } => TargetFinish::Staged(receipt, staged),
+            TargetState::Aborted(result) => TargetFinish::Aborted(result),
+            TargetState::DryRunReady
+            | TargetState::DryRunAnimation { .. }
+            | TargetState::ApplyCaptured { .. }
+            | TargetState::ApplyDeferredAnimation { .. } => TargetFinish::NotStaged,
         }
     }
 }
@@ -337,101 +575,56 @@ impl AssetExecutionResult {
     }
 }
 
-/// The stateful adapter one Asset Executor drives: one trait over all optimizers.
+/// The stateless per-Asset adapter one Asset Executor drives: one trait over
+/// all optimizers.
 ///
-/// A backend holds at most one loaded Asset at a time. Load and optimize calls
-/// may change only that loaded state; durable files change only through the
-/// save, remove and Animation output calls, and only at paths the executor
-/// supplies.
+/// Each method loads, evaluates or optimizes, and (when changes exist in
+/// Apply) stages and writes one Asset without holding a loaded Asset across
+/// calls. Durable files change only when the backend writes to a path returned
+/// by [`ExecutionTarget::stage`] and the executor publishes that staged file.
 ///
 /// Every call reports its own failure with its detail, which becomes the
-/// attempt's service detail. A failure a backend can describe, a C++
-/// exception inside a native library included, is reported that way. A panic
-/// is for bugs: it is contained by the run and becomes an Operation Failure
-/// with unknown mutation that stops the run.
+/// attempt's service detail. A failure a backend can describe, a native
+/// library exception included, is reported that way. A panic is for bugs: it
+/// is contained by the run and becomes an Operation Failure with unknown
+/// mutation that stops the run.
 pub trait AssetExecutionBackend {
-    /// Loads one Texture according to its Variant, without mutating durable files.
-    ///
-    /// # Errors
-    /// [`LoadFailure::Unreadable`] when the file cannot be read or decoding
-    /// runs out of memory, and [`LoadFailure::Undecodable`] when its content
-    /// is not a Texture the backend can decode.
-    fn load_texture(&mut self, path: &Path, variant: TextureVariant) -> Result<(), LoadFailure>;
-
-    /// Applies or evaluates the Texture operations against the loaded Texture.
+    /// Loads and optimizes one Texture according to its Variant and requested
+    /// operations. When changes need persisting, calls `target.stage()?` and,
+    /// in Apply, writes the encoded output to the returned staged path, closing
+    /// every handle before returning.
     fn optimize_texture(
         &mut self,
-        operations: AssetOperations,
-        mode: ExecutionMode,
-    ) -> OperationResult;
-
-    /// Writes the loaded Texture to the supplied staging path, closing every
-    /// handle before returning.
-    ///
-    /// # Errors
-    /// The detail of why the Texture could not be encoded or written.
-    fn save_texture(&mut self, path: &Path) -> Result<(), String>;
-
-    /// Requests removal of a converted source after its replacement is
-    /// committed. The backend must delete through `remove_verified`, which
-    /// removes only the pinned source identity; pathname removal is never
-    /// authorized. `Ok` alone never counts as a removal: the executor also
-    /// requires `remove_verified` to have removed the source.
-    ///
-    /// # Errors
-    /// The detail of why the source was not removed.
-    fn remove_texture(
-        &mut self,
         path: &Path,
-        remove_verified: &mut dyn FnMut() -> bool,
-    ) -> Result<(), String>;
+        variant: TextureVariant,
+        operations: AssetOperations,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError>;
 
-    /// Loads one Mesh according to its Variant, without mutating durable files.
-    ///
-    /// # Errors
-    /// As for [`load_texture`](Self::load_texture), for a Mesh.
-    fn load_mesh(&mut self, path: &Path, variant: MeshVariant) -> Result<(), LoadFailure>;
-
-    /// Applies or evaluates ordinary optimization against the loaded Mesh; `path`
-    /// is context, never a destination.
+    /// Loads one Mesh according to its Variant, runs its requested operations
+    /// (optimization and/or Mesh Reference Maintenance), and when changes need
+    /// persisting calls `target.stage()?` and writes the Mesh to the returned
+    /// staged path, closing every handle before returning.
     ///
     /// `mod_root` is the canonical Mod Root the attempt is attributed to, or
-    /// empty for a standalone call without one. A backend matches the Mesh's
-    /// game path within it, such as against Headpart Meshes (deviation 17).
+    /// empty for a standalone call without one.
     fn optimize_mesh(
         &mut self,
         path: &Path,
+        variant: MeshVariant,
+        operations: AssetOperations,
         mod_root: &Path,
-        mode: ExecutionMode,
-    ) -> OperationResult;
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError>;
 
-    /// Applies or evaluates Mesh Reference Maintenance against the loaded Mesh.
-    fn maintain_mesh_references(&mut self, mode: ExecutionMode) -> OperationResult;
-
-    /// Writes the loaded Mesh to the supplied staging path after all operations.
-    ///
-    /// # Errors
-    /// The detail of why the Mesh could not be written whole.
-    fn save_mesh(&mut self, path: &Path) -> Result<(), String>;
-
-    /// Reports whether the Animation at `path` would change at all, before
-    /// anything is captured or staged for it, so an Animation that needs no
-    /// work costs neither a destination snapshot nor a staged file. Never
-    /// writes. By default every Animation would change.
-    fn evaluate_animation(&mut self, _path: &Path) -> OperationResult {
-        OperationResult::changed()
-    }
-
-    /// Reads the source Animation and, in Apply, writes changed output only to
-    /// `output_path`. Dry Run receives no output path and must not write.
-    /// Only called for an Animation [`Self::evaluate_animation`] reported
-    /// would change.
+    /// Evaluates whether the Animation at `path` needs optimization and, only
+    /// when it would change, calls `target.stage()?` and writes the converted
+    /// output to the returned staged path in Apply.
     fn optimize_animation(
         &mut self,
         path: &Path,
-        output_path: Option<&Path>,
-        mode: ExecutionMode,
-    ) -> OperationResult;
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError>;
 
     /// Notes that the attempt at `asset` finished with the executor's own
     /// `result`, before any Quarantine changes it and before the next Asset
@@ -721,14 +914,25 @@ impl PinnedSource {
     }
 
     /// The identity of the ordinary single-link file `path` names now.
-    fn identity_at(path: &Path, access: Access, share: Share) -> Option<(File, FileIdentity)> {
-        let file = Open::new(access, share).open(path).ok()?;
-        let facts = FileFacts::of(&file).ok()?;
+    fn open_identity(
+        path: &Path,
+        access: Access,
+        share: Share,
+    ) -> Result<(File, FileIdentity), String> {
+        let file = Open::new(access, share)
+            .open(path)
+            .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
+        let facts = FileFacts::of(&file)
+            .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?;
         if !facts.is_ordinary_file() || facts.link_count() != 1 {
-            return None;
+            return Err(format!(
+                "{} is no longer an ordinary single-link file.",
+                path.display()
+            ));
         }
-        let identity = FileIdentity::of(&file).ok()?;
-        Some((file, identity))
+        let identity = FileIdentity::of(&file)
+            .map_err(|error| format!("Cannot identify {}: {error}", path.display()))?;
+        Ok((file, identity))
     }
 
     /// Whether the original path still names the pinned file, which the pin
@@ -737,38 +941,176 @@ impl PinnedSource {
         if self.file.is_none() {
             return false;
         }
-        let current = Self::identity_at(
+        Self::open_identity(
             &self.path,
             Access::READ_ATTRIBUTES,
             Share::READ | Share::WRITE | Share::DELETE,
-        );
-        current.is_some_and(|(_, identity)| identity == self.identity)
+        )
+        .is_ok_and(|(_, identity)| identity == self.identity)
     }
 
     /// Deletes the pinned file object, never whatever replaced it at its
-    /// path, and releases the pin. Returns whether the delete was set.
-    fn remove_verified(&mut self) -> bool {
+    /// path, and releases the pin.
+    ///
+    /// # Errors
+    /// A concrete diagnostic describing why the pinned source could not be
+    /// verified or deleted.
+    fn remove_verified(&mut self) -> Result<(), String> {
         if !self.unchanged_at_path() {
-            return false;
+            return Err(format!(
+                "Converted Texture source {} changed or is no longer accessible before removal.",
+                self.path.display()
+            ));
         }
-        let Some((deletion, identity)) = Self::identity_at(
+        let (deletion, identity) = Self::open_identity(
             &self.path,
             Access::DELETE | Access::READ_ATTRIBUTES,
             Share::READ | Share::DELETE,
-        ) else {
-            return false;
-        };
+        )?;
         if identity != self.identity || !self.unchanged_at_path() {
-            return false;
+            return Err(format!(
+                "Converted Texture source {} changed before deletion.",
+                self.path.display()
+            ));
         }
-        if delete_by_handle(&deletion).is_err() {
-            return false;
-        }
+        delete_by_handle(&deletion)
+            .map_err(|error| format!("Cannot delete {}: {error}", self.path.display()))?;
         // Closing both handles lets the disposition take effect.
         drop(deletion);
         self.file = None;
-        true
+        Ok(())
     }
+}
+
+struct AssetErrorContext<'a> {
+    kind: &'static str,
+    load_operation: &'static str,
+    optimize_operation: &'static str,
+    save_operation: &'static str,
+    source_path: &'a Path,
+    save_path: &'a Path,
+}
+
+/// Maps an [`AssetBackendError`] returned by the backend into an
+/// [`AssetExecutionResult`], abandoning any staged receipt on failure.
+fn finish_backend_error(
+    mut target: ExecutionTarget<'_>,
+    error: AssetBackendError,
+    context: AssetErrorContext<'_>,
+) -> AssetExecutionResult {
+    if matches!(error, AssetBackendError::StagingAborted) {
+        return match target.finish() {
+            TargetFinish::Aborted(result) => result,
+            TargetFinish::Staged(receipt, staged) => {
+                abandon(receipt, &staged);
+                AssetExecutionResult::failed(
+                    AssetExecutionFailure::BackendException,
+                    "Backend aborted staging without a staging failure.",
+                )
+                .with_mutation(MutationState::PartialOrUnknown)
+                .with_safe_to_continue(false)
+                .with_path(context.source_path)
+            }
+            TargetFinish::NotStaged => AssetExecutionResult::failed(
+                AssetExecutionFailure::BackendException,
+                "Backend aborted staging without a staging failure.",
+            )
+            .with_mutation(MutationState::PartialOrUnknown)
+            .with_safe_to_continue(false)
+            .with_path(context.source_path),
+        };
+    }
+
+    target.abandon_if_staged();
+    match error {
+        AssetBackendError::Load(failure) => load_failed(
+            context.kind,
+            context.load_operation,
+            context.source_path,
+            failure,
+        ),
+        AssetBackendError::Evaluation(detail) => AssetExecutionResult::failed(
+            AssetExecutionFailure::OperationFailed,
+            format!("Failed to optimize {}.", context.kind),
+        )
+        .with_path(context.source_path)
+        .with_operation("evaluate_animation")
+        .with_service_detail(detail),
+        AssetBackendError::Operation(detail) => AssetExecutionResult::failed(
+            AssetExecutionFailure::OperationFailed,
+            format!("Failed to optimize {}.", context.kind),
+        )
+        .with_path(context.source_path)
+        .with_operation(context.optimize_operation)
+        .with_service_detail(detail),
+        AssetBackendError::ReferenceMaintenance(detail) => AssetExecutionResult::failed(
+            AssetExecutionFailure::OperationFailed,
+            "Failed to maintain Mesh references.",
+        )
+        .with_path(context.source_path)
+        .with_operation("maintain_mesh_references")
+        .with_service_detail(detail),
+        AssetBackendError::Save(detail) => AssetExecutionResult::failed(
+            AssetExecutionFailure::SaveFailed,
+            format!("Failed to save {}.", context.kind),
+        )
+        .with_path(context.save_path)
+        .with_operation(context.save_operation)
+        .with_service_detail(detail),
+        AssetBackendError::StagingAborted => unreachable!("handled above"),
+    }
+}
+
+/// Verifies the published DDS output and removes the pinned convertible
+/// Texture source, classifying any failure by whether both files remain
+/// intact and unchanged.
+fn remove_converted_source(
+    path: &Path,
+    output: &Path,
+    output_before: Option<(u64, u64)>,
+    source_pin: &mut Option<PinnedSource>,
+    mutation: MutationState,
+    remove: impl FnOnce(&mut Option<PinnedSource>) -> Result<(), String>,
+) -> AssetExecutionResult {
+    let output_intact = || asset_fingerprint(output) == output_before;
+    let source_intact =
+        |pin: &Option<PinnedSource>| pin.as_ref().is_some_and(PinnedSource::unchanged_at_path);
+    let removal_failed = |message: &str, mutation, safe| {
+        AssetExecutionResult::failed(AssetExecutionFailure::SourceRemovalFailed, message)
+            .with_mutation(mutation)
+            .with_safe_to_continue(safe)
+            .with_path(path)
+            .with_operation("remove_texture_source")
+    };
+    if !output_intact() {
+        return removal_failed(
+            "Cannot verify conversion files before removal.",
+            MutationState::PartialOrUnknown,
+            false,
+        );
+    }
+    if !source_intact(source_pin) {
+        return removal_failed(
+            "Cannot verify conversion files before removal.",
+            mutation,
+            false,
+        );
+    }
+    if let Err(detail) = remove(source_pin) {
+        let usable = output_intact() && source_intact(source_pin);
+        let mutation = if usable {
+            mutation
+        } else {
+            MutationState::PartialOrUnknown
+        };
+        return removal_failed(
+            "Failed to remove converted Texture source.",
+            mutation,
+            usable,
+        )
+        .with_service_detail(detail);
+    }
+    AssetExecutionResult::success(CompletedMutation::Committed)
 }
 
 /// Executes carried Routed Asset facts through one backend, without reclassification.
@@ -804,8 +1146,8 @@ impl<'b> AssetExecutor<'b> {
         }
     }
 
-    /// Loads and optimizes one Texture and, in Apply, publishes its changed
-    /// output. A conversion also removes its verified source afterwards.
+    /// Optimizes one Texture and, in Apply, publishes its staged output. A
+    /// conversion also removes its verified source afterwards.
     fn execute_texture(
         &mut self,
         asset: &RoutedAsset,
@@ -837,8 +1179,7 @@ impl<'b> AssetExecutor<'b> {
         // opened identity and the saved output's bytes are both pinned down
         // before anything is published.
         let mut source_pin = None;
-        let mut target = None;
-        if apply {
+        let mut target = if apply {
             if converting {
                 match PinnedSource::open(path) {
                     Ok(pin) => source_pin = Some(pin),
@@ -854,7 +1195,13 @@ impl<'b> AssetExecutor<'b> {
                 Ok(captured) if separate_output && captured.is_occupied() => {
                     return conversion_withheld(path, &output);
                 }
-                Ok(captured) => target = Some(captured),
+                Ok(captured) => ExecutionTarget::apply_captured(
+                    artifacts,
+                    captured,
+                    "Texture",
+                    "stage_texture",
+                    output.clone(),
+                ),
                 Err(error) => {
                     return capture_failed("Texture", "capture_texture_destination", path, &error);
                 }
@@ -871,53 +1218,35 @@ impl<'b> AssetExecutor<'b> {
             if separate_output && file_stands_at(&output) {
                 return conversion_withheld(path, &output);
             }
-        }
-
-        if let Err(failure) = self.backend.load_texture(path, variant) {
-            return load_failed("Texture", "load_texture", path, failure);
-        }
-        let operation = self
-            .backend
-            .optimize_texture(asset.operations(), asset.execution_mode());
-        if !operation.succeeded() {
-            return AssetExecutionResult::failed(
-                AssetExecutionFailure::OperationFailed,
-                "Failed to optimize Texture.",
-            )
-            .with_path(path)
-            .with_operation("optimize_texture")
-            .with_service_detail(operation.message());
-        }
-        let Some(target) = target.filter(|_| operation.would_change()) else {
-            return AssetExecutionResult::success(CompletedMutation::None);
+            ExecutionTarget::dry_run()
         };
 
-        let receipt = match artifacts.stage_file_for_publication(target) {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                return staging_failed(
-                    "Texture",
-                    "stage_texture",
-                    &output,
-                    MutationState::None,
-                    &error,
-                );
+        if let Err(error) =
+            self.backend
+                .optimize_texture(path, variant, asset.operations(), &mut target)
+        {
+            return finish_backend_error(
+                target,
+                error,
+                AssetErrorContext {
+                    kind: "Texture",
+                    load_operation: "load_texture",
+                    optimize_operation: "optimize_texture",
+                    save_operation: "save_texture",
+                    source_path: path,
+                    save_path: &output,
+                },
+            );
+        }
+
+        let (receipt, staged) = match target.finish() {
+            TargetFinish::Staged(receipt, staged) => (receipt, staged),
+            TargetFinish::NotStaged => {
+                return AssetExecutionResult::success(CompletedMutation::None);
             }
+            TargetFinish::Aborted(result) => return result,
         };
-        let staged = receipt
-            .path()
-            .expect("the registry outlives this attempt")
-            .to_path_buf();
-        if let Err(detail) = self.backend.save_texture(&staged) {
-            abandon(receipt, &staged);
-            return AssetExecutionResult::failed(
-                AssetExecutionFailure::SaveFailed,
-                "Failed to save Texture.",
-            )
-            .with_path(&output)
-            .with_operation("save_texture")
-            .with_service_detail(detail);
-        }
+
         // Only a conversion compares the published output's bytes again
         // before deleting its source, so only a conversion hashes them; any
         // other output needs only to exist.
@@ -969,59 +1298,21 @@ impl<'b> AssetExecutor<'b> {
             return AssetExecutionResult::success(CompletedMutation::Committed);
         }
 
-        let retained_usable = |pin: &Option<PinnedSource>| {
-            asset_fingerprint(&output) == output_before
-                && pin.as_ref().is_some_and(PinnedSource::unchanged_at_path)
-        };
-        let removal_failed = |message: &str, mutation, safe| {
-            AssetExecutionResult::failed(AssetExecutionFailure::SourceRemovalFailed, message)
-                .with_mutation(mutation)
-                .with_safe_to_continue(safe)
-                .with_path(path)
-                .with_operation("remove_texture_source")
-        };
-        if !retained_usable(&source_pin) {
-            return removal_failed(
-                "Cannot verify conversion files before removal.",
-                mutation,
-                false,
-            );
-        }
-        let mut attempted = false;
-        let mut removed = false;
-        // A backend's success alone never authorizes deleting by pathname or
-        // claiming the removal: only the pinned identity can be removed, once.
-        let reported = self.backend.remove_texture(path, &mut || {
-            if attempted {
-                return false;
-            }
-            attempted = true;
-            removed = source_pin
-                .as_mut()
-                .is_some_and(PinnedSource::remove_verified);
-            removed
-        });
-        if reported.is_err() || !removed {
-            let usable = retained_usable(&source_pin);
-            let mutation = if usable {
-                mutation
-            } else {
-                MutationState::PartialOrUnknown
-            };
-            // A backend that reported success without removing anything has
-            // no detail to give.
-            return removal_failed(
-                "Failed to remove converted Texture source.",
-                mutation,
-                usable,
-            )
-            .with_service_detail(reported.err().unwrap_or_default());
-        }
-        AssetExecutionResult::success(CompletedMutation::Committed)
+        remove_converted_source(
+            path,
+            &output,
+            output_before,
+            &mut source_pin,
+            mutation,
+            |pin| {
+                pin.as_mut()
+                    .ok_or_else(|| "Converted Texture source was not pinned.".to_owned())?
+                    .remove_verified()
+            },
+        )
     }
 
-    /// Loads a Mesh, runs its independent operations, and in Apply publishes
-    /// the result once.
+    /// Optimizes a Mesh and, in Apply, publishes its staged output once.
     fn execute_mesh(
         &mut self,
         asset: &RoutedAsset,
@@ -1038,81 +1329,54 @@ impl<'b> AssetExecutor<'b> {
             .with_path(path);
         };
         let destination = absolute(path);
-        let mut target = None;
-        if asset.execution_mode() == ExecutionMode::Apply {
+        let mut target = if asset.execution_mode() == ExecutionMode::Apply {
             let root = publication_root(mod_root, &destination);
             match artifacts.capture_publication_target(&root, &destination) {
-                Ok(captured) => target = Some(captured),
+                Ok(captured) => ExecutionTarget::apply_captured(
+                    artifacts,
+                    captured,
+                    "Mesh",
+                    "stage_mesh",
+                    path.to_path_buf(),
+                ),
                 Err(error) => {
                     return capture_failed("Mesh", "capture_mesh_destination", path, &error);
                 }
             }
-        } else if let Some(error) = probe_ineligibility(&destination) {
-            // Dry Run reports what Apply's capture would refuse.
-            return capture_failed("Mesh", "capture_mesh_destination", path, &error);
-        }
-        if let Err(failure) = self.backend.load_mesh(path, variant) {
-            return load_failed("Mesh", "load_mesh", path, failure);
-        }
-        let mut would_change = false;
-        if asset.operations().contains(AssetOperation::Optimization) {
-            let optimization = self
-                .backend
-                .optimize_mesh(path, mod_root, asset.execution_mode());
-            if !optimization.succeeded() {
-                return AssetExecutionResult::failed(
-                    AssetExecutionFailure::OperationFailed,
-                    "Failed to optimize Mesh.",
-                )
-                .with_path(path)
-                .with_operation("optimize_mesh")
-                .with_service_detail(optimization.message());
+        } else {
+            if let Some(error) = probe_ineligibility(&destination) {
+                // Dry Run reports what Apply's capture would refuse.
+                return capture_failed("Mesh", "capture_mesh_destination", path, &error);
             }
-            would_change = optimization.would_change();
-        }
-        if asset
-            .operations()
-            .contains(AssetOperation::MeshReferenceMaintenance)
+            ExecutionTarget::dry_run()
+        };
+
+        if let Err(error) =
+            self.backend
+                .optimize_mesh(path, variant, asset.operations(), mod_root, &mut target)
         {
-            let maintenance = self
-                .backend
-                .maintain_mesh_references(asset.execution_mode());
-            if !maintenance.succeeded() {
-                return AssetExecutionResult::failed(
-                    AssetExecutionFailure::OperationFailed,
-                    "Failed to maintain Mesh references.",
-                )
-                .with_path(path)
-                .with_operation("maintain_mesh_references")
-                .with_service_detail(maintenance.message());
-            }
-            would_change = would_change || maintenance.would_change();
+            return finish_backend_error(
+                target,
+                error,
+                AssetErrorContext {
+                    kind: "Mesh",
+                    load_operation: "load_mesh",
+                    optimize_operation: "optimize_mesh",
+                    save_operation: "save_mesh",
+                    source_path: path,
+                    save_path: path,
+                },
+            );
         }
-        // Dry Run evaluates both operations against the loaded Mesh but never
-        // persists their results; it captured no target.
-        let Some(target) = target.filter(|_| would_change) else {
-            return AssetExecutionResult::success(CompletedMutation::None);
-        };
-        let receipt = match artifacts.stage_file_for_publication(target) {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                return staging_failed("Mesh", "stage_mesh", path, MutationState::None, &error);
+
+        let (receipt, staged) = match target.finish() {
+            TargetFinish::Staged(receipt, staged) => (receipt, staged),
+            TargetFinish::NotStaged => {
+                return AssetExecutionResult::success(CompletedMutation::None);
             }
+            TargetFinish::Aborted(result) => return result,
         };
-        let staged = receipt
-            .path()
-            .expect("the registry outlives this attempt")
-            .to_path_buf();
-        if let Err(detail) = self.backend.save_mesh(&staged) {
-            abandon(receipt, &staged);
-            return AssetExecutionResult::failed(
-                AssetExecutionFailure::SaveFailed,
-                "Failed to save Mesh.",
-            )
-            .with_path(path)
-            .with_operation("save_mesh")
-            .with_service_detail(detail);
-        }
+
         if !usable_output(&staged) {
             abandon(receipt, &staged);
             return AssetExecutionResult::failed(
@@ -1143,8 +1407,8 @@ impl<'b> AssetExecutor<'b> {
         AssetExecutionResult::success(CompletedMutation::Committed)
     }
 
-    /// Optimizes an Animation. Apply stages its output before the backend
-    /// runs, because `hkxcmd` writes straight to the path it is given.
+    /// Optimizes an Animation, deferring destination capture and staging until
+    /// the backend confirms the Animation needs work.
     fn execute_animation(
         &mut self,
         asset: &RoutedAsset,
@@ -1170,89 +1434,41 @@ impl<'b> AssetExecutor<'b> {
             .with_path(path)
             .with_operation("execute_animation");
         }
-        // Asked before the capture, so an Animation that needs no work is
-        // never snapshotted or staged (audit BE-7).
-        let evaluation = self.backend.evaluate_animation(path);
-        if !evaluation.succeeded() {
-            return AssetExecutionResult::failed(
-                AssetExecutionFailure::OperationFailed,
-                "Failed to optimize Animation.",
-            )
-            .with_path(path)
-            .with_operation("evaluate_animation")
-            .with_service_detail(evaluation.message());
-        }
-        if !evaluation.would_change() {
-            return AssetExecutionResult::success(CompletedMutation::None);
-        }
+
         let destination = absolute(path);
-        let mut receipt = None;
-        if asset.execution_mode() == ExecutionMode::Apply {
+        // Capture (and Dry Run's ineligibility probe) is deferred into
+        // `target.stage()`, so an Animation that needs no work is never
+        // snapshotted or staged (audit BE-7).
+        let mut target = if asset.execution_mode() == ExecutionMode::Apply {
             let root = publication_root(mod_root, &destination);
-            // Captured and staged in two steps: a capture failure precedes
-            // staging and is contained, while a staging failure is not.
-            let target = match artifacts.capture_publication_target(&root, &destination) {
-                Ok(target) => target,
-                Err(error) => {
-                    return capture_failed(
-                        "Animation",
-                        "capture_animation_destination",
-                        path,
-                        &error,
-                    );
-                }
-            };
-            match artifacts.stage_file_for_publication(target) {
-                Ok(staged) => receipt = Some(staged),
-                Err(error) => {
-                    return staging_failed(
-                        "Animation",
-                        "stage_animation",
-                        path,
-                        MutationState::None,
-                        &error,
-                    );
-                }
-            }
-        } else if let Some(error) = probe_ineligibility(&destination) {
-            // Dry Run reports what Apply's capture would refuse.
-            return capture_failed("Animation", "capture_animation_destination", path, &error);
-        }
-        let staged = receipt.as_ref().map(|receipt| {
-            receipt
-                .path()
-                .expect("the registry outlives this attempt")
-                .to_path_buf()
-        });
-        let operation =
-            self.backend
-                .optimize_animation(path, staged.as_deref(), asset.execution_mode());
-        // Apply stages before the converter runs, so every path below that
-        // does not publish abandons the staged file it may have written.
-        let (receipt, staged) = match (receipt, staged) {
-            (Some(receipt), Some(staged)) => (Some(receipt), staged),
-            _ => (None, PathBuf::new()),
+            ExecutionTarget::apply_deferred_animation(artifacts, root, destination.clone(), path)
+        } else {
+            ExecutionTarget::dry_run_animation(path, destination.clone())
         };
-        if !operation.succeeded() {
-            if let Some(receipt) = receipt {
-                abandon(receipt, &staged);
+
+        if let Err(error) = self.backend.optimize_animation(path, &mut target) {
+            return finish_backend_error(
+                target,
+                error,
+                AssetErrorContext {
+                    kind: "Animation",
+                    load_operation: "load_animation",
+                    optimize_operation: "optimize_animation",
+                    save_operation: "save_animation",
+                    source_path: path,
+                    save_path: path,
+                },
+            );
+        }
+
+        let (receipt, staged) = match target.finish() {
+            TargetFinish::Staged(receipt, staged) => (receipt, staged),
+            TargetFinish::NotStaged => {
+                return AssetExecutionResult::success(CompletedMutation::None);
             }
-            return AssetExecutionResult::failed(
-                AssetExecutionFailure::OperationFailed,
-                "Failed to optimize Animation.",
-            )
-            .with_path(path)
-            .with_operation("optimize_animation")
-            .with_service_detail(operation.message());
-        }
-        let Some(receipt) = receipt else {
-            // Dry Run staged nothing.
-            return AssetExecutionResult::success(CompletedMutation::None);
+            TargetFinish::Aborted(result) => return result,
         };
-        if !operation.would_change() {
-            abandon(receipt, &staged);
-            return AssetExecutionResult::success(CompletedMutation::None);
-        }
+
         if !usable_output(&staged) {
             abandon(receipt, &staged);
             return AssetExecutionResult::failed(
@@ -1302,7 +1518,7 @@ impl<'b> AssetExecutor<'b> {
 ///
 /// A Mesh is quarantined whichever operation routed it, so Texture conversion,
 /// which routes every Mesh for Mesh Reference Maintenance, quarantines a Mesh
-/// nifly cannot load, as C++ did.
+/// the backend cannot load.
 pub fn quarantine_failed_load(
     asset: &RoutedAsset,
     result: AssetExecutionResult,
@@ -1350,7 +1566,7 @@ pub fn quarantine_failed_load(
 ///
 /// Each candidate is tried with a no-replace rename of the opened file, so an
 /// entry that appears at the candidate is never overwritten and the check
-/// cannot race the rename (C++ checked, then renamed).
+/// cannot race the rename.
 fn quarantine(path: &Path) -> Option<PathBuf> {
     const ERROR_FILE_EXISTS: i32 = 80;
     const ERROR_ALREADY_EXISTS: i32 = 183;
@@ -1385,4 +1601,234 @@ fn quarantine(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::create_run_id;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join("cao-core-unit")
+                .join(format!("execution-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn converted_texture_removal_reports_partial_or_unknown_when_output_missing_after_publish() {
+        let dir = ScratchDir::new("removal-output-missing");
+        let source = dir.path().join("source.tga");
+        let output = dir.path().join("source.dds");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&output, b"converted").unwrap();
+
+        let mut source_pin = Some(PinnedSource::open(&source).unwrap());
+        let output_before = asset_fingerprint(&output);
+        assert!(output_before.is_some());
+
+        std::fs::remove_file(&output).unwrap();
+
+        let mut removal_called = false;
+        let result = remove_converted_source(
+            &source,
+            &output,
+            output_before,
+            &mut source_pin,
+            MutationState::Committed,
+            |_| {
+                removal_called = true;
+                Ok(())
+            },
+        );
+
+        assert!(
+            !removal_called,
+            "source must not be removed if output vanished"
+        );
+        assert_eq!(
+            result.failure(),
+            Some(AssetExecutionFailure::SourceRemovalFailed)
+        );
+        assert_eq!(result.mutation_state(), MutationState::PartialOrUnknown);
+        assert!(!result.safe_to_continue());
+        assert_eq!(result.operation(), "remove_texture_source");
+        assert_eq!(result.affected_path(), source);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn converted_texture_removal_reports_partial_or_unknown_when_output_changed_after_publish() {
+        let dir = ScratchDir::new("removal-output-changed");
+        let source = dir.path().join("source.tga");
+        let output = dir.path().join("source.dds");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&output, b"converted").unwrap();
+
+        let mut source_pin = Some(PinnedSource::open(&source).unwrap());
+        let output_before = asset_fingerprint(&output);
+        assert!(output_before.is_some());
+
+        std::fs::write(&output, b"corrupted").unwrap();
+
+        let mut removal_called = false;
+        let result = remove_converted_source(
+            &source,
+            &output,
+            output_before,
+            &mut source_pin,
+            MutationState::Committed,
+            |_| {
+                removal_called = true;
+                Ok(())
+            },
+        );
+
+        assert!(
+            !removal_called,
+            "source must not be removed if output changed"
+        );
+        assert_eq!(
+            result.failure(),
+            Some(AssetExecutionFailure::SourceRemovalFailed)
+        );
+        assert_eq!(result.mutation_state(), MutationState::PartialOrUnknown);
+        assert!(!result.safe_to_continue());
+        assert_eq!(result.operation(), "remove_texture_source");
+        assert_eq!(result.affected_path(), source);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn converted_texture_removal_stays_committed_and_safe_when_removal_fails_with_both_files_intact()
+     {
+        let dir = ScratchDir::new("removal-error-intact");
+        let source = dir.path().join("source.tga");
+        let output = dir.path().join("source.dds");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&output, b"converted").unwrap();
+
+        let mut source_pin = Some(PinnedSource::open(&source).unwrap());
+        let output_before = asset_fingerprint(&output);
+
+        // Hold an extra reader without delete sharing so PinnedSource::remove_verified
+        // fails with a real OS sharing violation while leaving both files intact.
+        let blocker = Open::new(Access::READ_DATA, Share::READ)
+            .open(&source)
+            .unwrap();
+
+        let result = remove_converted_source(
+            &source,
+            &output,
+            output_before,
+            &mut source_pin,
+            MutationState::Committed,
+            |pin| pin.as_mut().unwrap().remove_verified(),
+        );
+
+        assert_eq!(
+            result.failure(),
+            Some(AssetExecutionFailure::SourceRemovalFailed)
+        );
+        assert_eq!(result.mutation_state(), MutationState::Committed);
+        assert!(result.safe_to_continue());
+        assert_eq!(result.operation(), "remove_texture_source");
+        assert_eq!(result.affected_path(), source);
+        assert!(
+            !result.service_detail().is_empty(),
+            "remove_verified must provide concrete error detail"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(std::fs::read(&output).unwrap(), b"converted");
+
+        drop(blocker);
+        drop(source_pin);
+    }
+
+    #[test]
+    fn converted_texture_removal_reports_partial_or_unknown_when_removal_fails_after_damage() {
+        let dir = ScratchDir::new("removal-error-damaged");
+        let source = dir.path().join("source.tga");
+        let output = dir.path().join("source.dds");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&output, b"converted").unwrap();
+
+        let mut source_pin = Some(PinnedSource::open(&source).unwrap());
+        let output_before = asset_fingerprint(&output);
+
+        let result = remove_converted_source(
+            &source,
+            &output,
+            output_before,
+            &mut source_pin,
+            MutationState::Committed,
+            |_| {
+                std::fs::remove_file(&output).unwrap();
+                Err("simulated removal error after output loss".to_owned())
+            },
+        );
+
+        assert_eq!(
+            result.failure(),
+            Some(AssetExecutionFailure::SourceRemovalFailed)
+        );
+        assert_eq!(result.mutation_state(), MutationState::PartialOrUnknown);
+        assert!(!result.safe_to_continue());
+        assert_eq!(result.operation(), "remove_texture_source");
+        assert_eq!(result.affected_path(), source);
+        assert_eq!(
+            result.service_detail(),
+            "simulated removal error after output loss"
+        );
+    }
+
+    #[test]
+    fn execution_target_stage_is_idempotent_in_apply_and_none_in_dry_run() {
+        let mut dry = ExecutionTarget::dry_run();
+        assert_eq!(dry.mode(), ExecutionMode::DryRun);
+        assert_eq!(dry.stage().unwrap(), None);
+        assert_eq!(dry.stage().unwrap(), None);
+
+        let dir = ScratchDir::new("target-stage-idempotent");
+        let destination = absolute(&dir.path().join("asset.dds"));
+        std::fs::write(&destination, b"original").unwrap();
+        let root = absolute(dir.path());
+        let mut artifacts = TemporaryArtifactRegistry::new(create_run_id());
+        let captured = artifacts
+            .capture_publication_target(&root, &destination)
+            .unwrap();
+
+        let mut apply = ExecutionTarget::apply_captured(
+            &mut artifacts,
+            captured,
+            "Texture",
+            "stage_texture",
+            destination.clone(),
+        );
+        assert_eq!(apply.mode(), ExecutionMode::Apply);
+        let first = apply.stage().unwrap().unwrap().to_path_buf();
+        let second = apply.stage().unwrap().unwrap().to_path_buf();
+        assert_eq!(first, second);
+        assert!(first.exists());
+
+        apply.abandon_if_staged();
+        assert!(!first.exists());
+        assert!(artifacts.cleanup().is_empty());
+    }
 }

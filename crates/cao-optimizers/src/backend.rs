@@ -1,16 +1,15 @@
-//! The one Asset Execution Backend over every optimizer, ported from the backend
-//! half of C++ `MainOptimizer`.
+//! The [`AssetExecutionBackend`] spanning every optimizer in a run.
 //!
 //! [`OptimizerBackend`] holds the per-run optimizer settings the composition root
 //! derives from the options model, and the profile's settings Preparing loaded. It
-//! turns a Routed Asset's operations into one optimizer's request, as
-//! `MainOptimizer::optimizeTexture` does.
+//! turns each Routed Asset's operations into optimizer calls with local Asset
+//! lifetimes.
 //!
-//! Textures, Meshes and Animations are ported. Apply runs a Texture decision
-//! (see [`crate::textures`]), encoding BC6H and BC7 on the Run Worker's D3D11
-//! device when it has one (#495), optimizes Meshes with nifly at the run's
-//! mesh level (see [`crate::meshes`], #504), and converts Animations with the
-//! app directory's `hkxcmd.exe` (see [`crate::animations`], #502).
+//! Apply runs a Texture decision (see [`crate::textures`]), encoding BC6H and BC7
+//! on the Run Worker's D3D11 device when it has one (#495), optimizes Meshes with
+//! nifly at the run's mesh level (see [`crate::meshes`], #504), and converts
+//! Animations with the app directory's `hkxcmd.exe` (see [`crate::animations`],
+//! #502).
 //!
 //! Texture conversion routes every Mesh for Mesh Reference Maintenance, which
 //! rewrites the Mesh's referenced TGA names to DDS (see
@@ -19,16 +18,16 @@
 //! [`attempt_finished`](AssetExecutionBackend::attempt_finished) notification,
 //! so a reference to a TGA that did not become a DDS keeps its name.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use cao_core::execution::{
-    AssetExecutionBackend, AssetExecutionResult, LoadFailure, OperationResult,
+    AssetBackendError, AssetExecutionBackend, AssetExecutionResult, ExecutionTarget, LoadFailure,
 };
 use cao_core::routing::{
     AssetOperation, AssetOperations, ExecutionMode, MeshVariant, RoutedAsset, TextureVariant,
 };
 
-use nifly_sys::{Nif, NifError};
+use nifly_sys::NifError;
 
 use crate::animations::{HkxLayout, Hkxcmd, hkx_layout};
 use crate::device::{ComUnavailable, GpuDevice, initialize_com};
@@ -49,7 +48,7 @@ pub enum TextureResize {
     Size { width: u32, height: u32 },
 }
 
-/// The per-run Texture options: C++ `OptionsCAO`'s Texture fields, validated.
+/// The per-run Texture options, validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TextureSettings {
     pub necessary: bool,
@@ -60,21 +59,15 @@ pub struct TextureSettings {
 
 /// The Asset Execution Backend of one run, owned by its Run Worker.
 ///
-/// It holds at most one loaded Texture and one loaded Mesh at a time, as the
-/// C++ optimizers do, the Run Worker's D3D11 device for BC6H and BC7, if it
-/// got one, the run's Mesh optimizer and Animation converter, and the run's
-/// failed Texture conversions.
+/// It holds the Run Worker's D3D11 device for BC6H and BC7 (if available), the
+/// run's Texture settings and profile, the Mesh optimizer and Animation
+/// converter, and the run's failed Texture conversions. Each Asset is loaded,
+/// processed, and dropped within a single backend call.
 pub struct OptimizerBackend {
     textures: TextureSettings,
     texture_profile: TextureProfile,
     gpu: Option<GpuDevice>,
-    loaded: Option<Texture>,
     meshes: MeshOptimizer,
-    loaded_mesh: Option<Nif>,
-    /// The loaded Mesh's execution path. Mesh Reference Maintenance is told
-    /// only the execution mode, so `load_mesh` captures where the Mesh lies,
-    /// to tell which Mod Root a failed conversion is in.
-    loaded_mesh_path: PathBuf,
     failed_conversions: FailedTextureConversions,
     hkxcmd: Hkxcmd,
 }
@@ -84,12 +77,11 @@ impl OptimizerBackend {
     /// optimizing Meshes with `meshes` and converting Animations with `hkxcmd`.
     ///
     /// Creates a D3D11 device on the first adapter and joins the calling
-    /// thread to COM's multithreaded apartment, as C++ `TexturesOptimizer`'s
-    /// constructor does. Call it on the Run Worker that will use the backend:
-    /// mipmap generation may go through WIC, and the device belongs to the
-    /// thread that created it (spec #476).
+    /// thread to COM's multithreaded apartment. Call it on the Run Worker that
+    /// will use the backend: mipmap generation may go through WIC, and the
+    /// device belongs to the thread that created it (spec #476).
     ///
-    /// Without a device, BC6H and BC7 are encoded on the CPU, with C++'s
+    /// Without a device, BC6H and BC7 are encoded on the CPU, logging a
     /// warning.
     ///
     /// # Errors
@@ -100,7 +92,6 @@ impl OptimizerBackend {
         meshes: MeshOptimizer,
         hkxcmd: Hkxcmd,
     ) -> Result<Self, ComUnavailable> {
-        // C++ always asks for the first adapter.
         let gpu = GpuDevice::create(0)
             .inspect_err(|error| {
                 log::warn!(
@@ -114,21 +105,18 @@ impl OptimizerBackend {
             textures,
             texture_profile,
             gpu,
-            loaded: None,
             meshes,
-            loaded_mesh: None,
-            loaded_mesh_path: PathBuf::new(),
             failed_conversions: FailedTextureConversions::default(),
             hkxcmd,
         })
     }
 
     /// The Texture request one Routed Asset's operations make of the loaded
-    /// Texture, as `MainOptimizer::optimizeTexture` builds it.
+    /// Texture.
     ///
     /// Conversion forces necessary optimization; the user's choices apply only
     /// when the Asset also carries Optimization. A ratio resize divides the
-    /// Texture's own size, with integer division as in C++.
+    /// Texture's own size using integer division.
     fn texture_request(&self, operations: AssetOperations, texture: &Texture) -> TextureRequest {
         let optimize = operations.contains(AssetOperation::Optimization);
         let convert = operations.contains(AssetOperation::Conversion);
@@ -147,18 +135,6 @@ impl OptimizerBackend {
             mipmaps: optimize && self.textures.mipmaps,
             target,
         }
-    }
-
-    /// The failed result of a nifly call on the loaded Mesh, which is dropped.
-    ///
-    /// After a C++ exception nifly-sys has emptied the handle, so nothing in
-    /// it is worth keeping, and every other failure ends the attempt before
-    /// anything else reads the Mesh. Dropping it makes sure a half-changed
-    /// Mesh is never saved; the next `load_mesh` starts afresh.
-    fn mesh_call_failed(&mut self, error: &NifError) -> OperationResult {
-        self.loaded_mesh = None;
-        self.loaded_mesh_path = PathBuf::new();
-        OperationResult::failed(error.to_string())
     }
 }
 
@@ -189,29 +165,21 @@ fn mesh_load_failure(error: &NifError) -> LoadFailure {
 }
 
 impl AssetExecutionBackend for OptimizerBackend {
-    fn load_texture(&mut self, path: &Path, variant: TextureVariant) -> Result<(), LoadFailure> {
-        self.loaded = None;
-        log::debug!("Opening {} as a {variant:?} Texture", path.display());
-        let texture = Texture::load(path, variant).map_err(|error| texture_load_failure(&error))?;
-        self.loaded = Some(texture);
-        Ok(())
-    }
-
     fn optimize_texture(
         &mut self,
+        path: &Path,
+        variant: TextureVariant,
         operations: AssetOperations,
-        mode: ExecutionMode,
-    ) -> OperationResult {
-        let Some(texture) = self.loaded.as_ref() else {
-            return OperationResult::failed("No Texture is loaded.");
-        };
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        log::debug!("Opening {} as a {variant:?} Texture", path.display());
+        let mut texture = Texture::load(path, variant)
+            .map_err(|error| AssetBackendError::Load(texture_load_failure(&error)))?;
         let convert = operations.contains(AssetOperation::Conversion);
-        let request = self.texture_request(operations, texture);
-        let plan = texture.plan(&self.texture_profile, &request);
-        // Conversion always produces a new DDS, as in C++.
-        let would_change = plan.would_change() || convert;
+        let request = self.texture_request(operations, &texture);
 
-        if mode == ExecutionMode::DryRun {
+        if target.mode() == ExecutionMode::DryRun {
+            let plan = texture.plan(&self.texture_profile, &request);
             log::info!("Analyzing texture: {}", texture.name());
             if !plan.would_change() {
                 log::debug!("This texture does not need optimization.");
@@ -232,198 +200,150 @@ impl AssetExecutionBackend for OptimizerBackend {
                     self.texture_profile.format
                 );
             }
-            return if would_change {
-                OperationResult::changed()
-            } else {
-                OperationResult::unchanged()
-            };
-        }
-
-        let texture = self.loaded.as_mut().expect("a Texture is loaded");
-        log::debug!("Processing texture: {}", texture.name());
-        match texture.optimize(&self.texture_profile, &request, self.gpu.as_ref()) {
-            // Conversion always produces a new DDS, even from unchanged pixels.
-            Ok(modified) if modified || convert => OperationResult::changed(),
-            Ok(_) => OperationResult::unchanged(),
-            Err(error) => {
-                log::error!("Failed to optimize {}: {error}", texture.name());
-                OperationResult::failed(format!("Failed to optimize Texture: {error}"))
-            }
-        }
-    }
-
-    fn save_texture(&mut self, path: &Path) -> Result<(), String> {
-        let Some(texture) = self.loaded.as_ref() else {
-            return Err("No loaded image is available for DDS saving.".to_owned());
-        };
-        // The staged path already exists, empty; it is overwritten in place.
-        let bytes = texture.save_dds().map_err(|error| error.to_string())?;
-        std::fs::write(path, bytes).map_err(|error| error.to_string())
-    }
-
-    fn remove_texture(
-        &mut self,
-        path: &Path,
-        remove_verified: &mut dyn FnMut() -> bool,
-    ) -> Result<(), String> {
-        if remove_verified() {
             return Ok(());
         }
-        Err(format!(
-            "The verified Texture source could not be removed: {}",
-            path.display()
-        ))
-    }
 
-    /// Loads the Mesh with nifly, replacing any loaded one. A Mesh that could
-    /// not be read is unreadable; one nifly refuses, or throws on, is
-    /// undecodable, which Apply quarantines (see [`mesh_load_failure`]).
-    fn load_mesh(&mut self, path: &Path, variant: MeshVariant) -> Result<(), LoadFailure> {
-        self.loaded_mesh = None;
-        self.loaded_mesh_path = PathBuf::new();
-        let nif = self
-            .meshes
-            .load(path, variant)
-            .map_err(|error| mesh_load_failure(&error))?;
-        self.loaded_mesh = Some(nif);
-        self.loaded_mesh_path = path.to_path_buf();
+        log::debug!("Processing texture: {}", texture.name());
+        let modified = texture
+            .optimize(&self.texture_profile, &request, self.gpu.as_ref())
+            .map_err(|error| {
+                log::error!("Failed to optimize {}: {error}", texture.name());
+                AssetBackendError::Operation(format!("Failed to optimize Texture: {error}"))
+            })?;
+        // Conversion always produces a new DDS, even from unchanged pixels.
+        if (modified || convert)
+            && let Some(staged) = target.stage()?
+        {
+            // The staged path already exists, empty; it is overwritten in place.
+            let bytes = texture
+                .save_dds()
+                .map_err(|error| AssetBackendError::Save(error.to_string()))?;
+            std::fs::write(staged, bytes)
+                .map_err(|error| AssetBackendError::Save(error.to_string()))?;
+        }
         Ok(())
     }
 
-    /// The run's mesh level against the loaded Mesh; see
-    /// [`MeshOptimizer::optimize`].
+    /// Loads the Mesh with nifly, runs its requested optimization and/or Mesh
+    /// Reference Maintenance operations, and saves any changes into the staged
+    /// path in Apply.
+    ///
+    /// A Mesh that could not be read is unreadable; one nifly refuses, or
+    /// throws on, is undecodable, which Apply quarantines (see
+    /// [`mesh_load_failure`]). During Mesh Reference Maintenance, a reference
+    /// to a Texture whose own conversion failed keeps its name, with a warning,
+    /// and never fails the Mesh: reporting it unchanged keeps any other
+    /// optimization saved.
     fn optimize_mesh(
         &mut self,
         path: &Path,
+        variant: MeshVariant,
+        operations: AssetOperations,
         mod_root: &Path,
-        mode: ExecutionMode,
-    ) -> OperationResult {
-        let Some(nif) = self.loaded_mesh.as_mut() else {
-            return OperationResult::failed("No Mesh is loaded.");
-        };
-        match self.meshes.optimize(nif, path, mod_root, mode) {
-            Ok(true) => OperationResult::changed(),
-            Ok(false) => OperationResult::unchanged(),
-            Err(error) => self.mesh_call_failed(&error),
-        }
-    }
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        let mut nif = self
+            .meshes
+            .load(path, variant)
+            .map_err(|error| AssetBackendError::Load(mesh_load_failure(&error)))?;
+        let mode = target.mode();
+        let mut would_change = false;
 
-    /// As C++ `MainOptimizer::maintainMeshReferences`: Dry Run reports whether
-    /// the loaded Mesh references a TGA it would rewrite; Apply rewrites them
-    /// in memory, for `save_mesh` to write. A reference to a Texture whose own
-    /// conversion failed keeps its name, with a warning, and never fails the
-    /// Mesh: reporting it unchanged keeps any other optimization saved.
-    fn maintain_mesh_references(&mut self, mode: ExecutionMode) -> OperationResult {
-        let Some(nif) = self.loaded_mesh.as_mut() else {
-            return OperationResult::failed("No Mesh is loaded.");
-        };
-        let mut withheld = false;
-        let is_eligible = |reference: &[u8]| {
-            let failed = self
-                .failed_conversions
-                .withholds(reference, &self.loaded_mesh_path);
-            withheld |= failed;
-            !failed
-        };
-        if mode == ExecutionMode::DryRun {
-            let would_change = match has_referenced_tga_texture(nif, is_eligible) {
-                Ok(would_change) => would_change,
-                Err(error) => return self.mesh_call_failed(&error),
+        if operations.contains(AssetOperation::Optimization) {
+            would_change |= self
+                .meshes
+                .optimize(&mut nif, path, mod_root, mode)
+                .map_err(|error| AssetBackendError::Operation(error.to_string()))?;
+        }
+
+        if operations.contains(AssetOperation::MeshReferenceMaintenance) {
+            let mut withheld = false;
+            let is_eligible = |reference: &[u8]| {
+                let failed = self.failed_conversions.withholds(reference, path);
+                withheld |= failed;
+                !failed
             };
-            // Detection stops at the first eligible reference, so this
-            // reports at least one withheld rewrite, not a count.
-            if withheld {
-                log::warn!(
-                    "At least one referenced TGA Texture would keep its name because its \
-                     own conversion failed during this run."
-                );
+            if mode == ExecutionMode::DryRun {
+                let ref_would_change = has_referenced_tga_texture(&mut nif, is_eligible)
+                    .map_err(|error| AssetBackendError::ReferenceMaintenance(error.to_string()))?;
+                // Detection stops at the first eligible reference, so this
+                // reports at least one withheld rewrite, not a count.
+                if withheld {
+                    log::warn!(
+                        "At least one referenced TGA Texture would keep its name because its \
+                         own conversion failed during this run."
+                    );
+                }
+                if ref_would_change {
+                    log::info!("Referenced TGA Texture names would be replaced with DDS.");
+                    would_change = true;
+                }
+            } else {
+                let changed = replace_referenced_tga_texture_names(&mut nif, is_eligible)
+                    .map_err(|error| AssetBackendError::ReferenceMaintenance(error.to_string()))?;
+                if withheld {
+                    log::warn!(
+                        "Kept a referenced TGA Texture name because its own conversion failed \
+                         during this run."
+                    );
+                }
+                if changed {
+                    log::trace!("Replaced referenced TGA Texture names with DDS.");
+                    would_change = true;
+                }
             }
-            if would_change {
-                log::info!("Referenced TGA Texture names would be replaced with DDS.");
-                return OperationResult::changed();
-            }
-            return OperationResult::unchanged();
         }
 
-        let changed = match replace_referenced_tga_texture_names(nif, is_eligible) {
-            Ok(changed) => changed,
-            Err(error) => return self.mesh_call_failed(&error),
-        };
-        if withheld {
-            log::warn!(
-                "Kept a referenced TGA Texture name because its own conversion failed \
-                 during this run."
-            );
+        if would_change && let Some(staged) = target.stage()? {
+            self.meshes
+                .save(&mut nif, staged)
+                .map_err(|error| AssetBackendError::Save(error.to_string()))?;
         }
-        if changed {
-            log::trace!("Replaced referenced TGA Texture names with DDS.");
-            OperationResult::changed()
-        } else {
-            OperationResult::unchanged()
-        }
-    }
-
-    /// Saves the loaded Mesh into the staged `path`. A failed save drops the
-    /// loaded Mesh, as every failed Mesh call does (see
-    /// [`OptimizerBackend::mesh_call_failed`]).
-    fn save_mesh(&mut self, path: &Path) -> Result<(), String> {
-        let Some(nif) = self.loaded_mesh.as_mut() else {
-            return Err("No Mesh is loaded.".to_owned());
-        };
-        let saved = self.meshes.save(nif, path);
-        saved.map_err(|error| self.mesh_call_failed(&error).message().to_owned())
+        Ok(())
     }
 
     /// Reads the Animation's header: one already in SSE's 64-bit format is
     /// unchanged, so neither mode stages anything or starts the converter for
-    /// it (audit BE-7). One that cannot be read fails, as the converter would
-    /// have in Apply. Anything else would change.
-    fn evaluate_animation(&mut self, path: &Path) -> OperationResult {
-        match hkx_layout(path) {
-            Ok(HkxLayout::Packfile64) => {
-                log::trace!("{} is already in SSE's 64-bit format.", path.display());
-                OperationResult::unchanged()
-            }
-            Ok(HkxLayout::Packfile32 | HkxLayout::Other) => OperationResult::changed(),
-            Err(error) => OperationResult::failed(format!(
-                "Cannot read Animation {}: {error}",
-                path.display()
-            )),
-        }
-    }
-
-    /// As C++ `MainOptimizer::optimizeAnimation`, for an Animation that
-    /// [`Self::evaluate_animation`] found would change: a Dry Run reports
-    /// that it would, without starting the converter; Apply converts it into
-    /// the staged `output_path`. The failure message becomes the Asset
-    /// Failure's service detail.
+    /// it (audit BE-7). One that cannot be read fails during evaluation. For
+    /// anything else, Dry Run reports that it would be converted without
+    /// starting the converter, and Apply converts it into the staged path.
     fn optimize_animation(
         &mut self,
         path: &Path,
-        output_path: Option<&Path>,
-        mode: ExecutionMode,
-    ) -> OperationResult {
-        if mode == ExecutionMode::DryRun {
-            log::info!(
-                "{} would be converted to the appropriate format.",
-                path.display()
-            );
-            return OperationResult::changed();
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        match hkx_layout(path) {
+            Ok(HkxLayout::Packfile64) => {
+                log::trace!("{} is already in SSE's 64-bit format.", path.display());
+                return Ok(());
+            }
+            Ok(HkxLayout::Packfile32 | HkxLayout::Other) => {}
+            Err(error) => {
+                return Err(AssetBackendError::Evaluation(format!(
+                    "Cannot read Animation {}: {error}",
+                    path.display()
+                )));
+            }
         }
-        let Some(output_path) = output_path else {
-            return OperationResult::failed("Apply supplied no Animation staging path.");
-        };
-        match self.hkxcmd.convert(path, output_path) {
-            Ok(()) => OperationResult::changed(),
-            Err(error) => OperationResult::failed(error.to_string()),
+        match target.stage()? {
+            None => {
+                log::info!(
+                    "{} would be converted to the appropriate format.",
+                    path.display()
+                );
+                Ok(())
+            }
+            Some(staged) => self
+                .hkxcmd
+                .convert(path, staged)
+                .map_err(|error| AssetBackendError::Operation(error.to_string())),
         }
     }
 
-    /// Notes one finished attempt, as C++ `MainOptimizer::finishAttempt` did:
-    /// a failed Texture conversion withholds the rewrite of every reference
-    /// to that Texture in the Meshes attempted after it. The Asset attempt
-    /// adapter calls it with each attempt's result before the next Asset
-    /// executes.
+    /// Notes one finished attempt: a failed Texture conversion withholds the
+    /// rewrite of every reference to that Texture in the Meshes attempted
+    /// after it. The Asset attempt adapter calls it with each attempt's result
+    /// before the next Asset executes.
     fn attempt_finished(&mut self, asset: &RoutedAsset, result: &AssetExecutionResult) {
         self.failed_conversions.record_attempt(asset, result);
     }

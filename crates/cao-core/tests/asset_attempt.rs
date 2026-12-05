@@ -117,12 +117,7 @@ fn the_backend_is_created_once_on_the_first_routed_asset() {
     assert_eq!(creations.load(Ordering::SeqCst), 1, "the backend is reused");
     assert_eq!(
         *calls.lock().unwrap(),
-        [
-            "load_texture first.dds",
-            "optimize_texture first.dds",
-            "load_texture second.dds",
-            "optimize_texture second.dds",
-        ]
+        ["optimize_texture first.dds", "optimize_texture second.dds"]
     );
 }
 

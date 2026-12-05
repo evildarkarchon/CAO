@@ -226,9 +226,7 @@ fn a_dry_run_evaluates_loose_textures_through_every_phase_without_touching_the_t
     assert_eq!(
         *calls.lock().unwrap(),
         [
-            "load_texture cuirass.dds",
             "optimize_texture cuirass.dds",
-            "load_texture cuirass_n.dds",
             "optimize_texture cuirass_n.dds"
         ]
     );
