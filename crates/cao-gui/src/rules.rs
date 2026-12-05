@@ -32,11 +32,11 @@
 //! the user chose and mutates no Archive, so it forces no control.
 //!
 //! **The Archive Rules display (#628).** The Archive Rules the run will use
-//! for the game in the Game combo, read from `cao_archive::Settings`:
+//! for the game in the Game combo, read from `cao_archive_rules::ArchiveRules`:
 //!
 //! - **A game that keeps Textures in their own Archive** (FO4) shows "Separate
-//!   textures BSA" checked and disabled, since the packer never merges that
-//!   game's Textures into the Standard Archive.
+//!   textures BSA" checked and disabled, since Archive Finalization never
+//!   merges that game's Textures into the Standard Archive.
 //! - **The Archive Limit** is what the Maximum size spin box shows: the
 //!   Profile's size, or the game's default while the Profile gives none (saved
 //!   still giving none until the user edits it). A game with an Archive Size
@@ -56,7 +56,7 @@
 //!
 //! [`Tab::enabled_under`]: crate::form::Tab::enabled_under
 
-use cao_archive::Settings;
+use cao_archive_rules::ArchiveRules;
 use cao_core::admission::Admission;
 use cao_core::routing::ProfileCapabilities;
 use cao_core::run::MeshLevel;
@@ -85,8 +85,8 @@ pub(crate) struct ControlState {
     /// is never forced, so level 0 stays the user's to choose.
     pub(crate) necessary_meshes_forced: bool,
     /// "Separate textures BSA" shows checked: the game keeps Textures in their
-    /// own Archive ([`Settings::keeps_textures_separate`], FO4's DX10 BA2), so
-    /// the packer keeps them separate whatever the user chose.
+    /// own Archive ([`ArchiveRules::keeps_textures_separate`], FO4's DX10 BA2),
+    /// so Archive Finalization keeps them separate whatever the user chose.
     pub(crate) separate_textures_forced_on: bool,
     /// The game's default Archive Limit in bytes, which the Maximum size spin
     /// box shows while the Profile gives no size; `None` for no game.
@@ -101,7 +101,7 @@ pub(crate) struct ControlState {
 /// (`None` for no selection).
 pub(crate) fn control_state(
     admission: &Admission,
-    archive_rules: Option<&Settings>,
+    archive_rules: Option<&ArchiveRules>,
 ) -> ControlState {
     let extraction_held_back = WorkGroup::ArchiveExtraction.held_back(admission);
     ControlState {
@@ -109,9 +109,10 @@ pub(crate) fn control_state(
         create_forced_off: WorkGroup::ArchiveCreation.held_back(admission),
         delete_backups_forced_off: extraction_held_back,
         necessary_meshes_forced: admission.highest_mesh_level() == MeshLevel::NECESSARY,
-        separate_textures_forced_on: archive_rules.is_some_and(Settings::keeps_textures_separate),
-        default_archive_limit: archive_rules.map(Settings::archive_limit),
-        archive_size_cap: archive_rules.and_then(Settings::size_cap),
+        separate_textures_forced_on: archive_rules
+            .is_some_and(ArchiveRules::keeps_textures_separate),
+        default_archive_limit: archive_rules.map(ArchiveRules::archive_limit),
+        archive_size_cap: archive_rules.and_then(ArchiveRules::size_cap),
     }
 }
 
@@ -169,14 +170,14 @@ fn write_control_state(ui: &MainWindow, state: &ControlState) {
 /// game the Game combo shows at `game_index`; `None` for no selection. The
 /// game's facts (its Archive Size Cap, its default Archive Limit, whether it
 /// keeps Textures separate) are the same whatever size a Profile asks for.
-fn game_default_rules(game_index: i32) -> Option<Settings> {
-    form::game_at(game_index).map(|game| Settings::for_profile(game, None))
+fn game_default_rules(game_index: i32) -> Option<ArchiveRules> {
+    form::game_at(game_index).map(|game| ArchiveRules::for_profile(game, None))
 }
 
 /// [`control_state`] without a window: one case per rule.
 #[cfg(test)]
 mod tests {
-    use cao_archive::{Game, Settings};
+    use cao_archive_rules::{ArchiveRules, Game};
     use cao_core::admission::Admission;
     use cao_core::routing::{ProfileCapabilities, ProfileCapability};
 
@@ -268,7 +269,7 @@ mod tests {
     fn a_bsa_game_shows_its_default_limit_and_its_size_cap() {
         let admission = Admission::new(false, None);
         for game in [Game::Tes5, Game::Sse] {
-            let rules = Settings::for_profile(game, None);
+            let rules = ArchiveRules::for_profile(game, None);
             assert_eq!(
                 control_state(&admission, Some(&rules)),
                 ControlState {
@@ -284,7 +285,7 @@ mod tests {
     #[test]
     fn fo4_shows_separate_textures_on_and_no_size_cap() {
         let admission = Admission::new(false, None);
-        let rules = Settings::for_profile(Game::Fo4, None);
+        let rules = ArchiveRules::for_profile(Game::Fo4, None);
         assert_eq!(
             control_state(&admission, Some(&rules)),
             ControlState {

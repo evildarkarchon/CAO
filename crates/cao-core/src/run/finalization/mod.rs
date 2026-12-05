@@ -3,13 +3,11 @@
 //! Run plans its output Archives, runs the Apply run's Capacity Check over
 //! them without failing, and stops ([`plan_archive_creation`]).
 //!
-//! Ported from `src/Run/ArchiveFinalization.cpp` and its private parts
-//! (`ArchiveFinalizationPlanning.cpp`, `ArchiveFinalizationAttempt.cpp`,
-//! `ArchiveFinalizationLoadingPlugins.cpp`), plus the empty-directory pruning
-//! of `FilesystemOperations::deleteEmptyDirectories`. Archives are written
-//! only through the [`ArchivePacker`](crate::run::ArchivePacker) seam and
-//! read back only through the [`ArchiveReader`](crate::run::ArchiveReader),
-//! so none of this needs `ba2`.
+//! Archive Rules (`cao-archive-rules`) run directly in-process for
+//! classification, naming, splitting and merging; Archives are written only
+//! through the [`ArchiveWriter`](crate::run::ArchiveWriter) seam and read back
+//! only through the [`ArchiveReader`](crate::run::ArchiveReader), so none of
+//! this needs `ba2`.
 //!
 //! When the Routing Policy requests Archive creation, the phase freezes an
 //! output plan for every Mod Root without mutating anything, checks staging
@@ -33,6 +31,7 @@ use std::os::windows::fs::MetadataExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use cao_archive_rules::ArchiveRules;
 use cao_winfs::is_reparse_point;
 
 use crate::execution::MutationState;
@@ -277,13 +276,14 @@ impl Default for ArchiveFinalizationChoices {
 /// Finalization's only mutating entry point: the Run Toolset calls it once
 /// per Apply run, and a Dry Run calls [`plan_archive_creation`] instead.
 ///
-/// It runs over the run's seams: `seams.packer` holds the game's rules and
-/// writes Archives, `seams.reader` verifies a committed Archive is readable,
-/// and `capacity`, the run's Capacity Check, is the phase's only other
-/// filesystem seam. [`CapacityCheck`] is the only caller of
-/// `seams.volume_probe`: the phase never samples the probe itself, so every
-/// check and recheck groups Mod Roots by the volume identities the run froze.
-/// `choices` are the run's Archive Finalization choices.
+/// It plans in-process using `rules` (`cao-archive-rules`) and runs I/O over
+/// the run's seams: `seams.writer` writes planned Archives, `seams.reader`
+/// verifies a committed Archive is readable, and `capacity`, the run's
+/// Capacity Check, is the phase's only other filesystem seam. [`CapacityCheck`]
+/// is the only caller of `seams.volume_probe`: the phase never samples the
+/// probe itself, so every check and recheck groups Mod Roots by the volume
+/// identities the run froze. `choices` are the run's Archive Finalization
+/// choices.
 ///
 /// The Packing Exclusions come from the Selected Profile
 /// ([`SelectedProfile::packing_exclusions`]) in `preparation`. Each rule is
@@ -310,8 +310,13 @@ impl Default for ArchiveFinalizationChoices {
 /// phase-level fields.
 ///
 /// [`SelectedProfile::packing_exclusions`]: crate::run::SelectedProfile::packing_exclusions
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the phase's inputs, kept separate from the seams so Archive Rules remain plain value data"
+)]
 pub(crate) fn finalize_archives(
     seams: &ArchiveSeams,
+    rules: &ArchiveRules,
     capacity: &CapacityCheck<'_>,
     choices: &ArchiveFinalizationChoices,
     preparation: &RunPreparation,
@@ -327,6 +332,7 @@ pub(crate) fn finalize_archives(
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         run_phase(
             seams,
+            rules,
             capacity,
             choices,
             preparation,
@@ -388,13 +394,12 @@ pub(crate) enum CreationPlanning {
 
 /// Plans Archive Finalization's outputs for a Dry Run, from the same inputs
 /// as [`finalize_archives`]: the preparation's Mod Roots and Packing
-/// Exclusions, `choices`, and `seams.packer`.
+/// Exclusions, `choices`, and `rules`.
 ///
 /// It stops where [`finalize_archives`] would start mutating: it never
 /// writes, commits or cleans an output, maintains no existing Loading
-/// Plugin and prunes no directory, so it reaches only the packer's `rules`,
-/// `list_names` and `partition`. `cancelled` is polled as planning polls it
-/// under Apply.
+/// Plugin and prunes no directory, so it never touches [`ArchiveWriter`].
+/// `cancelled` is polled as planning polls it under Apply.
 ///
 /// It then runs the Capacity Check the Apply run would run before mutating,
 /// through `capacity`, the run's Capacity Check, over the same
@@ -403,11 +408,13 @@ pub(crate) enum CreationPlanning {
 /// reads the volume probe, whose panics it contains.
 ///
 /// Planning has no panic containment of its own, and a Dry Run has no
-/// attempt-phase handle to finish as an Unexpected Exception, so a panic of
-/// the packer or of planning is contained here and returned as
-/// [`CreationPlanning::Failed`] with its message.
+/// attempt-phase handle to finish as an Unexpected Exception, so a planning
+/// panic is contained here and returned as [`CreationPlanning::Failed`] with
+/// its message.
+///
+/// [`ArchiveWriter`]: crate::run::ArchiveWriter
 pub(crate) fn plan_archive_creation(
-    seams: &ArchiveSeams,
+    rules: &ArchiveRules,
     capacity: &CapacityCheck<'_>,
     choices: &ArchiveFinalizationChoices,
     preparation: &RunPreparation,
@@ -424,7 +431,7 @@ pub(crate) fn plan_archive_creation(
         let plan = plan_finalization(
             preparation.mod_roots(),
             choices,
-            &*seams.packer,
+            rules,
             &exclusions,
             cancelled,
         )?;
@@ -575,13 +582,9 @@ fn planned_outputs(plan: &FinalizationPlan) -> Vec<PlannedOutputArchive> {
         .map(|output| PlannedOutputArchive {
             archive_path: output.archive_path.clone(),
             mod_root: output.mod_root.clone(),
-            kind: output.archive.kind,
-            file_count: output.archive.files.len(),
-            total_bytes: output
-                .archive
-                .files
-                .iter()
-                .fold(0u64, |total, file| total.saturating_add(file.size)),
+            kind: output.archive.archive_type(),
+            file_count: output.archive.files().len(),
+            total_bytes: output.archive.size(),
             dummy_plugin_path: output.plugin_path.clone(),
             deletes_packed_sources: plan.delete_sources,
         })
@@ -598,6 +601,7 @@ fn planned_outputs(plan: &FinalizationPlan) -> Vec<PlannedOutputArchive> {
 )]
 fn run_phase(
     seams: &ArchiveSeams,
+    rules: &ArchiveRules,
     capacity: &CapacityCheck<'_>,
     choices: &ArchiveFinalizationChoices,
     preparation: &RunPreparation,
@@ -610,8 +614,8 @@ fn run_phase(
         .policy()
         .requests(RequestedWork::ArchiveCreation)
     {
-        // Empty-directory pruning is the legacy Apply finalization even
-        // without packing.
+        // Empty-directory pruning runs under Apply even without Archive
+        // creation.
         phase.plan(0).map_err(Escape::Evidence)?;
         prune_empty_directories(preparation.mod_roots(), cancelled, account);
     } else {
@@ -619,7 +623,7 @@ fn run_phase(
         let plan = match plan_finalization(
             preparation.mod_roots(),
             choices,
-            &*seams.packer,
+            rules,
             &exclusions,
             cancelled,
         ) {
@@ -750,7 +754,7 @@ fn finalize_plan(
     }
 
     let cleanup = catch_unwind(AssertUnwindSafe(|| {
-        maintain_and_prune(seams, capacity, plan, artifacts, cancelled, phase, account)
+        maintain_and_prune(capacity, plan, artifacts, cancelled, phase, account)
     }));
     let detail = match cleanup {
         Ok(Ok(())) => return Ok(()),
@@ -771,7 +775,6 @@ fn finalize_plan(
 /// all of them finished. Returns early after a recorded plugin failure,
 /// shortage or cancellation.
 fn maintain_and_prune(
-    seams: &ArchiveSeams,
     capacity: &CapacityCheck<'_>,
     plan: &FinalizationPlan,
     artifacts: &mut TemporaryArtifactRegistry,
@@ -802,15 +805,8 @@ fn maintain_and_prune(
             account.cancelled = true;
             break;
         }
-        if !maintain_existing_loading_plugins(
-            plan,
-            root,
-            &*seams.packer,
-            artifacts,
-            cancelled,
-            account,
-        )
-        .map_err(Escape::Work)?
+        if !maintain_existing_loading_plugins(plan, root, artifacts, cancelled, account)
+            .map_err(Escape::Work)?
         {
             return Ok(());
         }

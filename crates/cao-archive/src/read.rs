@@ -1,6 +1,5 @@
 //! Reading an existing Archive: its inventory and the decompressed bytes of each
-//! Archived Asset (bethutil's `read_archive` and `File::write(path)`, and C++
-//! CAO's `inspectArchiveInventory`).
+//! Archived Asset.
 
 use std::fs::File as FsFile;
 use std::io::Write;
@@ -10,11 +9,12 @@ use std::path::{Path, PathBuf};
 use ba2::prelude::*;
 use ba2::{FileFormat, fo4, tes3, tes4};
 
+use cao_archive_rules::ArchiveVersion;
+
 use crate::error::ArchiveError;
-use crate::settings::ArchiveVersion;
 
 /// The bytes a DX10 texture's rebuilt DDS header takes: the magic, the 124-byte
-/// header and the 20-byte DX10 extension. C++ CAO's inventory adds them.
+/// header and the 20-byte DX10 extension.
 const DX10_HEADER_LEN: u64 = 4 + 124 + 20;
 
 /// One Archived Asset, as [`ReadArchive::archived_assets`] lists it.
@@ -30,8 +30,8 @@ pub struct ArchivedAsset {
     /// are. Every byte decodes, so no name makes the Archive unreadable;
     /// [`ReadArchive::extract`] finds the entry again by its stored bytes.
     pub name: String,
-    /// The bytes it extracts to, as C++ CAO's inventory counts them: the
-    /// decompressed size, plus [`DX10_HEADER_LEN`] for a DX10 texture.
+    /// The bytes it extracts to: the decompressed size, plus
+    /// [`DX10_HEADER_LEN`] for a DX10 texture.
     pub size: u64,
     /// Whether its data is stored compressed (for FO4: every chunk is).
     pub compressed: bool,
@@ -103,8 +103,7 @@ enum Inner {
 
 impl ReadArchive {
     /// Opens the Archive at `path`, or returns `None` when its first four bytes
-    /// are not a TES3, TES4 or FO4 magic (bethutil's `read_archive` returning
-    /// `nullopt`).
+    /// are not a TES3, TES4 or FO4 magic.
     ///
     /// # Errors
     ///

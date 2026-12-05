@@ -1,0 +1,16 @@
+//! Pure-Rust archive rules for Cathedral Assets Optimizer.
+//!
+//! Per-game archive tables, Dummy Plugins, file-type classification, plugin and
+//! Archive naming, and split/merge archive planning. This is a leaf crate with
+//! no container I/O dependencies; `cao-archive` reads and writes Archive
+//! containers using these rules.
+
+mod data;
+mod error;
+mod name;
+mod settings;
+
+pub use data::{ArchiveData, ArchiveType, MergeSettings, PackSource, SplitArchives};
+pub use error::ArchiveRulesError;
+pub use name::{ArchiveName, NameKind, list_archives, list_plugins};
+pub use settings::{AllowedPath, ArchiveRules, ArchiveVersion, FileType, Game, file_type};

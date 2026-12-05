@@ -14,6 +14,7 @@ workspace = true
 # Mod Roots resolve through `cao-winfs`'s `canonical`, so the text
 # matches what `CAO-STAGING` manifests record.
 [dependencies]
+cao-archive-rules.workspace = true
 cao-winfs.workspace = true
 getrandom.workspace = true
 log.workspace = true
@@ -23,7 +24,7 @@ thiserror.workspace = true
 # The fakes of this crate's seams that cao-core's, cao-optimizers' and
 # cao-gui's run scenarios share (#547). Enable it only from
 # `[dev-dependencies]`, so no fake is compiled into a release build.
-test-support = []
+test-support = ["cao-archive-rules/test-support"]
 
 [dev-dependencies]
 # Enables `test-support` for this crate's own integration tests; Cargo

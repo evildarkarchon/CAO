@@ -1,9 +1,8 @@
 //! The Optimization Run core of Cathedral Assets Optimizer.
 //!
-//! This crate ports the C++ `AssetRouting`, `AssetExecution` and `Run` modules.
-//! Its seams are object-safe traits (#468): the Run Scheduler, Safety Cleanup
+//! Its seams are object-safe traits: the Run Scheduler, Safety Cleanup
 //! Service, Run Configuration Provider and Run Observation Sink, the Run
-//! Toolset's seams (the Asset attempt port, the archive reader and packer,
+//! Toolset's seams (the Asset attempt port, the archive reader and writer,
 //! and the volume probe, over which core assembles
 //! Archive extraction and Archive Finalization), and one Asset Execution
 //! Backend. A filesystem abstraction, a clock and the staging nonce are not
@@ -15,8 +14,7 @@
 //! to stderr, which no log sink would flush in time), and keeps its domain
 //! records (`StartError`, `RunFailure`, `AttemptOutcome` with its mutation
 //! state, continuation and any `OperationFailure`, `RunOutcome`) as plain
-//! data. [`Error`] is the crate's error type for the
-//! places where C++ threw.
+//! data. [`Error`] is the crate's error type for failures crossing a seam.
 //!
 //! The `test-support` feature adds `test_support`, the fakes of these seams
 //! that the run scenarios of this crate, `cao-optimizers` and `cao-gui`

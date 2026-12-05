@@ -38,6 +38,7 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 # Workspace members other members depend on.
 cao-archive = { path = "crates/cao-archive" }
+cao-archive-rules = { path = "crates/cao-archive-rules" }
 cao-core = { path = "crates/cao-core" }
 cao-gui-ui = { path = "crates/cao-gui-ui" }
 cao-gui-unsafe = { path = "crates/cao-gui-unsafe" }

@@ -672,7 +672,7 @@ name = "cao-archive"
 version = "0.1.0"
 dependencies = [
  "ba2",
- "cao-archive",
+ "cao-archive-rules",
  "directxtex",
  "embed-resource",
  "rayon",
@@ -680,9 +680,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cao-archive-rules"
+version = "0.1.0"
+dependencies = [
+ "cao-archive-rules",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cao-core"
 version = "0.1.0"
 dependencies = [
+ "cao-archive-rules",
  "cao-core",
  "cao-winfs",
  "getrandom 0.3.4",
@@ -695,7 +704,7 @@ name = "cao-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cao-archive",
+ "cao-archive-rules",
  "cao-core",
  "cao-gui-ui",
  "cao-gui-unsafe",
@@ -732,6 +741,7 @@ version = "0.1.0"
 dependencies = [
  "ba2",
  "cao-archive",
+ "cao-archive-rules",
  "cao-core",
  "cao-profiles",
  "cao-winfs",
@@ -749,7 +759,7 @@ dependencies = [
 name = "cao-profiles"
 version = "0.1.0"
 dependencies = [
- "cao-archive",
+ "cao-archive-rules",
  "thiserror 2.0.21",
 ]
 

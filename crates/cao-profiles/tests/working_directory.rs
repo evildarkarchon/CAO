@@ -1,6 +1,6 @@
-//! Deviation 1 for profiles: everything resolves against the app directory, never the
-//! working directory. C++ CAO opened `profiles/` relative to the working directory, so
-//! a shortcut with another start-in folder lost the user's profiles.
+//! Everything resolves against the app directory passed to [`Profiles::new`],
+//! never the process working directory, so launching from another start-in
+//! folder does not lose the user's profiles.
 //!
 //! The working directory is process-wide, so this file holds a single test and runs
 //! as its own test binary.
@@ -9,13 +9,13 @@ mod common;
 
 use std::fs;
 
-use cao_archive::Game;
+use cao_archive_rules::Game;
 use cao_profiles::{Options, Profiles};
 
 #[test]
-fn deviation_1_profiles_resolve_against_the_app_directory_from_another_working_directory() {
+fn profiles_resolve_against_the_app_directory_from_another_working_directory() {
     let app_dir = common::copy_of_shipped("working-directory-app");
-    // A decoy install in the working directory, which C++ would have read instead.
+    // A decoy install in the working directory that must be ignored.
     let decoy = common::scratch_dir("working-directory-decoy");
     let decoy_sse = decoy.join("profiles/SSE");
     fs::create_dir_all(&decoy_sse).unwrap();

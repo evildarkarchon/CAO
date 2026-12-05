@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::run::PackedArchiveKind;
+use cao_archive_rules::ArchiveType;
 
 /// One Archive extraction a Dry Run planned instead of attempting: what an
 /// Apply run would extract from the Archive, and what it would do with the
@@ -47,7 +47,7 @@ pub struct PlannedOutputArchive {
     pub mod_root: PathBuf,
     /// What the Archive would hold, which decides how it would be compressed
     /// and named.
-    pub kind: PackedArchiveKind,
+    pub kind: ArchiveType,
     /// The Loose Assets it would pack.
     pub file_count: usize,
     /// Their total size on disk in bytes, as planning measured it.

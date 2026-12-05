@@ -1,11 +1,11 @@
-//! The Archive Finalization phase through whole Optimization Runs over a fake
-//! packer and reader, fake probes and real Mod Root directories, as the C++
-//! suite drove `ArchiveFinalization::run`.
+//! The Archive Finalization phase through whole Optimization Runs over
+//! in-process [`ArchiveRules`](cao_archive_rules::ArchiveRules),
+//! [`FakeArchiveWriter`](cao_core::test_support::FakeArchiveWriter), a fake
+//! reader and volume probes, and real Mod Root directories.
 //!
-//! Each scenario names its C++ origin in `tests/ArchiveFinalizationTests.cpp`.
-//! The fake packer stands in for one game's rules and writer, so these pin
-//! the phase's own logic: capacity, naming, Loading Plugins, publication,
-//! source cleanup, cancellation and evidence.
+//! Using real in-process Archive Rules with a fake Archive writer pins the
+//! phase's own logic: capacity, naming, Loading Plugins, publication, source
+//! cleanup, cancellation and evidence.
 //!
 //! Every scenario is an Apply run over Mod Roots holding only Loose Assets
 //! and existing Archives, and requests no Archive extraction, so the
@@ -14,7 +14,7 @@
 //! request asks for Archive creation, or only Texture work, and the Packing
 //! Exclusions come from the run's Selected Profile, so Preparing makes the
 //! phase's preparation as production does. A scenario acts mid-phase from a
-//! fake the phase calls, such as the volume probe or the packer, and asserts
+//! fake the phase calls, such as the volume probe or the writer, and asserts
 //! on the run's Run Evidence and the filesystem.
 //!
 //! Ported in `cao-optimizers` against real Archives, each naming its origin:
@@ -51,17 +51,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use cao_archive_rules::{ArchiveRules, ArchiveType, Game};
 use cao_core::execution::{AssetExecutionResult, MutationState};
 use cao_core::routing::RequestedWork;
 use cao_core::run::{
     ArchiveFinalizationChoices, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
-    ArchiveFinalizationResult, ArchiveNameKind, ArchiveReader, CancellationToken, MutationKind,
-    MutationSummary, OptimizationRunResult, PackedArchiveKind, RunDiagnostic, RunDiagnosticCode,
-    RunFailure, RunObservationSink, RunOutcome, RunPhase, RunPhaseRecord, RunProgress,
+    ArchiveFinalizationResult, ArchiveReader, CancellationToken, MutationKind, MutationSummary,
+    OptimizationRunResult, RunDiagnostic, RunDiagnosticCode, RunFailure, RunObservationSink,
+    RunOutcome, RunPhase, RunPhaseRecord, RunProgress,
 };
 use cao_core::test_support::{
-    ArchiveRunRequest, FakeArchivePacker, FakeArchiveReader, FakeVolumeProbe, Observed,
-    RecordingSink, ScriptedToolset, fake_dummy_plugin,
+    ArchiveRunRequest, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
+    RecordingSink, ScriptedToolset,
 };
 use cao_core::{CompletedMutation, OperationFailure};
 use common::{archives_in, canonical, junction, scratch_dir};
@@ -137,11 +138,16 @@ fn capacity(probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> Fak
     FakeVolumeProbe::default().with_capacity(probe)
 }
 
+/// The canonical 49-byte SSE Dummy Plugin bytes.
+fn sse_dummy_plugin() -> &'static [u8] {
+    ArchiveRules::get(Game::Sse).dummy_plugin
+}
+
 /// One Archive Finalization run's configuration; scenarios override only what
 /// they depend on. The settings default to the options model's.
-#[derive(Default)]
 struct Finalizer {
-    packer: FakeArchivePacker,
+    archive_rules: ArchiveRules,
+    writer: FakeArchiveWriter,
     reader: FakeArchiveReader,
     /// Answers free space and volume identities; scenarios set the knobs
     /// they depend on through [`capacity`] and
@@ -158,6 +164,22 @@ struct Finalizer {
     /// The run's cancellation token; a fake the phase calls may cancel a
     /// clone of it mid-phase.
     stop: CancellationToken,
+}
+
+impl Default for Finalizer {
+    fn default() -> Self {
+        Self {
+            archive_rules: ArchiveRules::for_profile(Game::Sse, None),
+            writer: FakeArchiveWriter::default(),
+            reader: FakeArchiveReader::default(),
+            probe: FakeVolumeProbe::default(),
+            settings: ArchiveFinalizationChoices::default(),
+            no_archive_creation: false,
+            files_to_not_pack: Vec::new(),
+            assets: ScriptedToolset::default(),
+            stop: CancellationToken::default(),
+        }
+    }
 }
 
 /// One finished run and the fakes it ran over.
@@ -223,9 +245,10 @@ impl Finalizer {
     ) -> Finalized {
         let run = self.request(roots);
         let configuration = run.configuration(ScriptedToolset {
+            archive_rules: self.archive_rules,
             reader: Arc::new(self.reader),
             volume_probe: Arc::new(self.probe),
-            packer: Arc::new(self.packer),
+            writer: Arc::new(self.writer),
             ..self.assets
         });
         let result = run.execute(&configuration, observations, &self.stop);
@@ -254,6 +277,7 @@ impl Finalizer {
             work.push(RequestedWork::ArchiveCreation);
         }
         run.with_work(work)
+            .with_archive_extension(self.archive_rules.extension)
             .with_packing_exclusions(self.files_to_not_pack.clone())
             .with_archive_finalization(self.settings)
     }
@@ -262,16 +286,12 @@ impl Finalizer {
     /// all: one planned output's estimate plus its plugin reserve.
     ///
     /// It runs a separate run over `root` with this configuration's settings,
-    /// exclusions and packer rules, which a shortage leaves unmutated.
+    /// exclusions and Archive Rules, which a shortage leaves unmutated.
     fn reported_estimate(&self, root: &Path) -> u64 {
         // A lone Mod Root carries the whole demand, so its volume is never
         // looked up and the finalizer's own volume answers are not needed.
         let estimating = Finalizer {
-            packer: FakeArchivePacker {
-                rules: self.packer.rules.clone(),
-                archive_limit: self.packer.archive_limit,
-                ..FakeArchivePacker::default()
-            },
+            archive_rules: self.archive_rules,
             probe: capacity(|_| Some(0)),
             settings: self.settings,
             files_to_not_pack: self.files_to_not_pack.clone(),
@@ -744,30 +764,32 @@ fn a_disappearing_loading_plugin_keeps_its_fallback_reserved() {
     }
 }
 
-/// Origin: finalizationPlanningObservesCancellation. Cancelled planning
-/// records a cancelled result with no output total.
-///
-/// A run cancelled before Archive Finalization never enters it, so the
-/// cancellation comes from the packer as planning lists the root's names.
+/// Cancellation observed synchronously upon entering Archive Finalization
+/// stops the run before planning, recording no output total or mutation.
 #[test]
 fn cancelled_planning_records_no_output_total() {
     let root = scratch("planning-cancelled").join("mod");
     let source = root.join("textures/asset.dds");
     write_file(&source, b"source bytes");
-    let mut finalizer = Finalizer::default();
+    let finalizer = Finalizer::default();
     let stop = finalizer.stop.clone();
-    finalizer.packer.before_list = Some(Box::new(move |_, _| stop.cancel()));
-    let run = finalizer.run(std::slice::from_ref(&root));
+    let sink = RecordingSink::with_hook(move |observed| {
+        if let Observed::Phase(record) = observed
+            && record.phase() == RunPhase::ArchiveFinalization
+        {
+            stop.cancel();
+        }
+    });
+    let run = finalizer.run_observed(std::slice::from_ref(&root), Some(&sink));
 
-    let result = run.finalization();
-    assert!(result.cancelled);
-    assert_eq!(result.failure, None);
-    assert!(result.attempts.is_empty());
+    assert_eq!(run.result.outcome(), RunOutcome::Cancelled);
+    assert!(run.result.cancellation_observed());
+    assert!(run.result.failures().is_empty());
+    assert!(run.result.archive_finalization().is_none());
     assert_eq!(run.progress(), None);
     assert!(source.exists());
     assert!(!root.join(".cao-staging").exists());
     assert!(run.cleaned_up());
-    assert!(run.result.cancellation_observed());
 }
 
 /// Origin: finalizationFreezesTotalAndCancelsBetweenOutputs (all four rows).
@@ -915,7 +937,7 @@ fn cancellation_keeps_the_committed_archive_loadable() {
         Some(UNLIMITED)
     });
     // Only the first output is written before the cancel is seen.
-    finalizer.packer.after_write = Some(Box::new(move |_| stop.cancel()));
+    finalizer.writer.after_write = Some(Box::new(move |_| stop.cancel()));
     let run = finalizer.run(&roots);
 
     assert!(no_plugin_before_attempts.load(Ordering::SeqCst));
@@ -955,7 +977,7 @@ fn cancellation_stops_an_archive_write_before_anything_is_published() {
     let stop = finalizer.stop.clone();
     let reads = AtomicUsize::new(0);
     // The first output's second source: its first has already been read.
-    finalizer.packer.before_source_read = Some(Box::new(move |_| {
+    finalizer.writer.before_source_read = Some(Box::new(move |_| {
         if reads.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
             stop.cancel();
         }
@@ -1024,7 +1046,7 @@ fn plugin_actions_for_existing_archives_are_mutation_facts() {
         write_file(&root.join("existing.bsa"), b"retained archive");
         let plugin = root.join("existing.esp");
         if !create_dummies {
-            write_file(&plugin, &fake_dummy_plugin());
+            write_file(&plugin, sse_dummy_plugin());
         }
         let finalizer = Finalizer {
             settings: ArchiveFinalizationChoices {
@@ -1045,7 +1067,7 @@ fn plugin_actions_for_existing_archives_are_mutation_facts() {
         assert_eq!(progress.total(), 0);
         if !create_dummies {
             assert!(result.mutations.is_empty(), "{:?}", result.mutations);
-            assert_eq!(std::fs::read(&plugin).unwrap(), fake_dummy_plugin());
+            assert_eq!(std::fs::read(&plugin).unwrap(), sse_dummy_plugin());
             continue;
         }
         assert_eq!(result.mutations.len(), 1);
@@ -1073,7 +1095,7 @@ fn without_dummy_plugins_no_plugin_is_removed() {
     let parent = scratch("dummies-off-keeps-plugins");
     let root = parent.join("mod");
     write_file(&root.join("existing.bsa"), b"retained archive");
-    let dummy = fake_dummy_plugin();
+    let dummy = sse_dummy_plugin().to_vec();
     let mut same_size = dummy.clone();
     same_size[0] ^= 0x5a;
     let exact = root.join("existing.esp");
@@ -1544,7 +1566,7 @@ fn staging_files_are_never_packed() {
     assert!(nested.exists());
     assert!(!root.join("textures/complete.dds").exists());
     assert_eq!(
-        run.toolset.packer.writes()[0].names,
+        run.toolset.writer.writes()[0].names,
         ["textures/complete.dds"]
     );
     assert!(!archives_in(&root).is_empty());
@@ -1623,7 +1645,7 @@ fn deviation_16_packing_exclusions_match_within_the_mod_root() {
     );
     let names: Vec<_> = run
         .toolset
-        .packer
+        .writer
         .writes()
         .into_iter()
         .flat_map(|write| write.names)
@@ -1941,7 +1963,7 @@ fn an_exact_dummy_at_the_planned_name_is_reused() {
         probe: capacity(move |_| {
             let mut recorded = recorded.lock().unwrap();
             if recorded.is_none() {
-                write_file(&plugin, &fake_dummy_plugin());
+                write_file(&plugin, sse_dummy_plugin());
                 *recorded = Some(age(&plugin));
             }
             Some(UNLIMITED)
@@ -1971,7 +1993,7 @@ fn an_exact_dummy_at_the_planned_name_is_reused() {
             .unwrap(),
         original
     );
-    assert_eq!(std::fs::read(&planned_plugin).unwrap(), fake_dummy_plugin());
+    assert_eq!(std::fs::read(&planned_plugin).unwrap(), sse_dummy_plugin());
     assert!(
         result
             .mutations
@@ -2014,7 +2036,7 @@ fn outputs_sharing_a_dummy_plugin_publish_it_once() {
         ArchiveFinalizationMutationKind::PluginCreation
     );
     assert_eq!(mutation.mutation, MutationState::Committed);
-    assert_eq!(std::fs::read(&mutation.path).unwrap(), fake_dummy_plugin());
+    assert_eq!(std::fs::read(&mutation.path).unwrap(), sse_dummy_plugin());
     assert!(run.cleaned_up());
 
     // The run's whole Run Evidence also summarizes its other phases' effects.
@@ -2302,7 +2324,7 @@ fn a_locked_source_after_commit_continues_only_while_readable() {
             // exists but is no longer usable recovery material.
             let lock = Arc::clone(&locked);
             let taken = AtomicBool::new(false);
-            finalizer.packer.after_write = Some(Box::new(move |_| {
+            finalizer.writer.after_write = Some(Box::new(move |_| {
                 if !taken.swap(true, Ordering::SeqCst) {
                     lock.try_lock().unwrap();
                 }
@@ -2420,7 +2442,7 @@ fn split_outputs_take_counter_names_and_their_own_plugins() {
         ..Finalizer::default()
     };
     // Room for one source per Archive.
-    finalizer.packer.archive_limit = 20;
+    finalizer.archive_rules = ArchiveRules::for_test(Game::Sse, 20, None);
     let run = finalizer.run(std::slice::from_ref(&root));
 
     let result = run.finalization();
@@ -2442,7 +2464,7 @@ fn split_outputs_take_counter_names_and_their_own_plugins() {
     );
     let names: Vec<_> = run
         .toolset
-        .packer
+        .writer
         .writes()
         .into_iter()
         .map(|write| write.names)
@@ -2454,16 +2476,16 @@ fn split_outputs_take_counter_names_and_their_own_plugins() {
     for plugin in ["mod.esp", "mod0.esp", "mod1.esp"] {
         assert_eq!(
             std::fs::read(root.join(plugin)).unwrap(),
-            fake_dummy_plugin()
+            sse_dummy_plugin()
         );
     }
     assert!(!root.join("meshes").exists());
     assert!(run.cleaned_up());
 }
 
-/// Spec (#628): the size limit only groups sources. A source larger than it
-/// is packed into an Archive of its own rather than failing, and the sources
-/// around it still split at the limit.
+/// The size limit only groups sources: a source larger than it is packed into
+/// an Archive of its own rather than failing, and the sources around it still
+/// split at the limit.
 #[test]
 fn a_source_over_the_size_limit_is_packed_into_an_archive_of_its_own() {
     let root = scratch("split-oversize").join("mod");
@@ -2478,7 +2500,7 @@ fn a_source_over_the_size_limit_is_packed_into_an_archive_of_its_own() {
         ..Finalizer::default()
     };
     // Room for both small sources, but not for the 30-byte one.
-    finalizer.packer.archive_limit = 20;
+    finalizer.archive_rules = ArchiveRules::for_test(Game::Sse, 20, None);
     let run = finalizer.run(std::slice::from_ref(&root));
 
     let result = run.finalization();
@@ -2501,7 +2523,7 @@ fn a_source_over_the_size_limit_is_packed_into_an_archive_of_its_own() {
     );
     let names: Vec<_> = run
         .toolset
-        .packer
+        .writer
         .writes()
         .into_iter()
         .map(|write| write.names)
@@ -2516,9 +2538,9 @@ fn a_source_over_the_size_limit_is_packed_into_an_archive_of_its_own() {
     assert!(run.cleaned_up());
 }
 
-/// **Deviation 21 (core side).** A game that keeps Textures separate never
-/// merges them into the Main Archive, even when asked; a game that allows it
-/// merges them.
+/// A game whose Textures container differs from its Main container (FO4) never
+/// merges Textures into the Main Archive, even when asked; a game that allows
+/// it (SSE) merges them.
 #[test]
 fn deviation_21_separate_texture_games_never_merge_textures() {
     for separate in [true, false] {
@@ -2527,11 +2549,10 @@ fn deviation_21_separate_texture_games_never_merge_textures() {
         write_file(&root.join("textures/asset.dds"), b"texture bytes");
         real_plugin(&root);
         let finalizer = Finalizer {
-            packer: if separate {
-                FakeArchivePacker::fo4_like()
-            } else {
-                FakeArchivePacker::default()
-            },
+            archive_rules: ArchiveRules::for_profile(
+                if separate { Game::Fo4 } else { Game::Sse },
+                None,
+            ),
             // Incompressible merging is not under test here.
             settings: ArchiveFinalizationChoices {
                 create_dummy_plugins: false,
@@ -2547,7 +2568,7 @@ fn deviation_21_separate_texture_games_never_merge_textures() {
         assert!(result.attempts.iter().all(|attempt| attempt.succeeded()));
         let kinds: Vec<_> = run
             .toolset
-            .packer
+            .writer
             .writes()
             .into_iter()
             .map(|write| (write.kind, write.names))
@@ -2556,14 +2577,8 @@ fn deviation_21_separate_texture_games_never_merge_textures() {
             assert_eq!(
                 kinds,
                 [
-                    (
-                        PackedArchiveKind::Standard,
-                        vec!["meshes/asset.nif".to_owned()]
-                    ),
-                    (
-                        PackedArchiveKind::Textures,
-                        vec!["textures/asset.dds".to_owned()]
-                    ),
+                    (ArchiveType::Standard, vec!["meshes/asset.nif".to_owned()]),
+                    (ArchiveType::Textures, vec!["textures/asset.dds".to_owned()]),
                 ]
             );
             assert_eq!(
@@ -2574,7 +2589,7 @@ fn deviation_21_separate_texture_games_never_merge_textures() {
             assert_eq!(
                 kinds,
                 [(
-                    PackedArchiveKind::Standard,
+                    ArchiveType::Standard,
                     vec![
                         "meshes/asset.nif".to_owned(),
                         "textures/asset.dds".to_owned()
@@ -2586,80 +2601,14 @@ fn deviation_21_separate_texture_games_never_merge_textures() {
     }
 }
 
-/// Origin: unexpectedExceptionIsRecordedOnce (both rows). A failure of the
-/// phase's own work, in planning or after the output total, is recorded once
-/// as an unsafe phase-level failure.
-///
-/// The after-plan failure is a packer whose name listing panics once
-/// planning is done, in Loading Plugin maintenance: a panicking volume query
-/// is an unknown volume, not a failure (#592). The root holds a Loose Asset
-/// beside an existing Archive, so it plans one output, which commits before
-/// maintenance fails; that streamed attempt survives in the result beside
-/// the phase-level failure.
-///
-/// The in-planning failure is the same packer panicking at planning's first
-/// listing, before any output total or attempt. C++ used a missing Mod Root,
-/// which Preparing now rejects before any run reaches the phase (#597).
+/// Archive Finalization is the only layer that contains a panic inside an
+/// output attempt. A writer panicking once it has written the first Archive
+/// to staging becomes that attempt's Unexpected Exception, which forbids
+/// continuation: nothing is published, the later Mod Root's output is never
+/// attempted, and pruning does not run.
 #[test]
-fn an_unexpected_failure_is_recorded_once() {
-    for after_plan in [false, true] {
-        let parent = scratch(&format!("unexpected-{after_plan}"));
-        let root = parent.join("mod");
-        let source = root.join("existing.bsa");
-        let loose = root.join("textures/asset.dds");
-        write_file(&source, b"retained archive");
-        write_file(&loose, b"source bytes");
-        let finalizer = Finalizer {
-            settings: ArchiveFinalizationChoices {
-                compress: false,
-                ..ArchiveFinalizationChoices::default()
-            },
-            // Planning lists the root's Archives and then its Plugins; the
-            // output attempt lists nothing, so maintenance's first listing
-            // panics. Before the plan, planning's own first listing panics.
-            packer: FakeArchivePacker::panicking_list_names_beyond(if after_plan { 2 } else { 0 }),
-            ..Finalizer::default()
-        };
-        let run = finalizer.run(std::slice::from_ref(&root));
-
-        let result = run.finalization();
-        assert_eq!(
-            result.failure_category(),
-            Some(ArchiveFinalizationFailure::UnexpectedException)
-        );
-        assert!(!result.safe_to_continue);
-        let detail = result.failure.as_ref().unwrap().detail();
-        assert!(!detail.is_empty());
-        assert_eq!(std::fs::read(&source).unwrap(), b"retained archive");
-        assert!(!root.join("existing.esp").exists(), "no Dummy Plugin");
-        if after_plan {
-            assert_eq!(detail, "the archive name listing panicked");
-            let progress = run.progress().unwrap();
-            assert_eq!((progress.total(), progress.completed()), (1, 1));
-            assert_eq!(result.attempts.len(), 1, "the streamed attempt survives");
-            let packed = &result.attempts[0];
-            assert!(packed.succeeded(), "{:?}", packed.outcome);
-            assert_eq!(packed.outcome.mutation(), MutationState::Committed);
-            assert!(reads_back(&packed.archive_path));
-            assert_eq!(archives_in(&root).len(), 2);
-        } else {
-            assert_eq!(run.progress(), None);
-            assert!(result.attempts.is_empty());
-            assert_eq!(std::fs::read(&loose).unwrap(), b"source bytes");
-            assert_eq!(archives_in(&root), std::slice::from_ref(&source));
-        }
-        assert!(run.cleaned_up());
-    }
-}
-
-/// Rust-only, for #588: Archive Finalization is the only layer that contains
-/// a panic inside an output attempt. A packer panicking once it has written
-/// the first Archive to staging becomes that attempt's Unexpected Exception,
-/// which forbids continuation: nothing is published, the later Mod Root's
-/// output is never attempted, and pruning does not run.
-#[test]
-fn a_packer_panicking_after_its_write_is_an_unexpected_exception_that_stops_later_outputs() {
-    let parent = scratch("packer-panics");
+fn a_writer_panicking_after_its_write_is_an_unexpected_exception_that_stops_later_outputs() {
+    let parent = scratch("writer-panics");
     let root = parent.join("mod-a");
     let later_root = parent.join("mod-b");
     let source = root.join("textures/asset.dds");
@@ -2676,7 +2625,7 @@ fn a_packer_panicking_after_its_write_is_an_unexpected_exception_that_stops_late
             compress: false,
             ..ArchiveFinalizationChoices::default()
         },
-        packer: FakeArchivePacker::panicking_after_write(),
+        writer: FakeArchiveWriter::panicking_after_write(),
         ..Finalizer::default()
     };
     let run = finalizer.run(&[root.clone(), later_root.clone()]);
@@ -2700,72 +2649,11 @@ fn a_packer_panicking_after_its_write_is_an_unexpected_exception_that_stops_late
     assert!(!attempt.safe_to_continue());
     assert_eq!(attempt.outcome.mutation(), MutationState::None);
     assert!(!result.safe_to_continue);
-    assert_eq!(run.toolset.packer.writes().len(), 1);
+    assert_eq!(run.toolset.writer.writes().len(), 1);
     assert!(source.exists());
     assert!(later_source.exists());
     assert!(archives_in(&root).is_empty());
     assert!(archives_in(&later_root).is_empty());
     assert!(empty_directory.exists(), "pruning does not run");
-    assert!(run.cleaned_up());
-}
-
-/// Origin: cleanupExceptionKeepsRecordedAttempts. A failure in Loading
-/// Plugin maintenance keeps the committed attempt before it.
-///
-/// C++ moved mod-b away after mod-a's output; a run pins every Mod Root, so
-/// here the packer panics as maintenance lists mod-b's Archives once mod-a's
-/// output is committed (#597).
-#[test]
-fn a_plugin_maintenance_failure_keeps_recorded_attempts() {
-    let parent = scratch("cleanup-failure");
-    let packed = parent.join("mod-a");
-    let existing = parent.join("mod-b");
-    write_file(&packed.join("textures/asset.dds"), b"source bytes");
-    write_file(&existing.join("existing.bsa"), b"retained archive");
-    let failed = Arc::new(AtomicBool::new(false));
-    let (flag, packed_root, existing_root) =
-        (Arc::clone(&failed), packed.clone(), existing.clone());
-    let finalizer = Finalizer {
-        settings: ArchiveFinalizationChoices {
-            compress: false,
-            ..ArchiveFinalizationChoices::default()
-        },
-        // Planning lists mod-b before any output exists, so only
-        // maintenance's listing comes after mod-a's commit.
-        packer: FakeArchivePacker {
-            before_list: Some(Box::new(move |dir, kind| {
-                if dir == existing_root
-                    && kind == ArchiveNameKind::Archive
-                    && !archives_in(&packed_root).is_empty()
-                {
-                    flag.store(true, Ordering::SeqCst);
-                    panic!("the archive name listing panicked");
-                }
-            })),
-            ..FakeArchivePacker::default()
-        },
-        ..Finalizer::default()
-    };
-    let run = finalizer.run(&[packed, existing]);
-
-    assert!(failed.load(Ordering::SeqCst));
-    let result = run.finalization();
-    assert_eq!(
-        result.failure_category(),
-        Some(ArchiveFinalizationFailure::UnexpectedException)
-    );
-    assert!(!result.safe_to_continue);
-    assert_eq!(result.attempts.len(), 1);
-    assert!(
-        result.attempts[0].succeeded(),
-        "{:?}",
-        result.attempts[0].outcome
-    );
-    assert_eq!(
-        result.attempts[0].outcome.mutation(),
-        MutationState::Committed
-    );
-    assert_eq!(run.progress().unwrap().completed(), 1);
-    assert!(reads_back(&result.attempts[0].archive_path));
     assert!(run.cleaned_up());
 }

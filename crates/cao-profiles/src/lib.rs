@@ -1,21 +1,21 @@
 //! Profiles and settings for Cathedral Assets Optimizer.
 //!
-//! Existing `profiles/` load unchanged, and files Rust writes stay readable by the
-//! C++ build:
-//! - [`ini`] is the port of Qt 5.15's QSettings INI reader and writer (#481).
+//! Existing `profiles/` INI files load unchanged:
+//! - [`ini`] is the QSettings-compatible INI reader and writer (#481).
 //! - [`Profiles`] finds the profiles under an app directory and creates new ones from
 //!   a base; [`Profile`] loads and saves one profile's files (#482).
-//! - The models are the three INI layers as C++ uses them: [`CommonSettings`]
-//!   (`common.ini`, which selects the profile), [`Options`] (a profile's
-//!   `settings.ini`) and [`ProfileSettings`] (its `profile.ini`). The auxiliary text
-//!   files fall back to `profiles/SSE` per file.
+//! - The models represent the three INI layers: [`CommonSettings`] (`common.ini`,
+//!   which selects the profile), [`Options`] (a profile's `settings.ini`) and
+//!   [`ProfileSettings`] (its `profile.ini`). The auxiliary text files fall back to
+//!   `profiles/SSE` per file.
 //!
-//! Its only workspace dependency is `cao-archive`, for [`cao_archive::Game`], the one
-//! name a game has: `bsaGame` reads straight into it. It holds no Archive-table logic
+//! Its only workspace dependency is pure-Rust `cao-archive-rules`, for
+//! [`cao_archive_rules::Game`], the one name a game has: `bsaGame` reads straight into
+//! it without pulling in `ba2` or C++ dependencies. It holds no Archive-table logic
 //! and no notion of a Run Request; the composition root turns these models into one,
-//! and builds a Profile's Archive Rules from `cao-archive`. Every path resolves against the
-//! app directory the caller passes to [`Profiles::new`], never against the working
-//! directory.
+//! and builds a Profile's Archive Rules from `cao-archive-rules`. Every path resolves
+//! against the app directory the caller passes to [`Profiles::new`], never against the
+//! working directory.
 
 mod archive_size;
 mod auxiliary;

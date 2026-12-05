@@ -1,26 +1,27 @@
 //! A Dry Run plans its Archive creation and reports the plan, mutating
-//! nothing (#643).
+//! nothing.
 //!
-//! Each scenario runs a whole Dry Run through the real Run Executor over the
-//! fake packer and real Mod Root directories, as `archive_finalization.rs`
-//! does for Apply, and asserts what Run Evidence records, what the packer was
-//! asked to do, and that the Mod Roots are byte-for-byte unchanged.
+//! Each scenario runs a whole Dry Run through the real Run Executor over
+//! `ArchiveRules`, `FakeArchiveWriter`, and real Mod Root directories, as
+//! `archive_finalization.rs` does for Apply, and asserts what Run Evidence
+//! records, that nothing was written, and that the Mod Roots are byte-for-byte
+//! unchanged.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cao_archive_rules::{ArchiveRules, ArchiveType, Game};
 use cao_core::execution::MutationState;
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{
-    ArchiveFinalizationChoices, ArchiveFinalizationFailure, ArchiveNameKind, CancellationToken,
-    CapacityShortage, OptimizationRunResult, OutputPlanBasis, PackedArchiveKind,
-    PlannedOutputArchive, RunDiagnostic, RunDiagnosticCode, RunFailure, RunFailureCode, RunOutcome,
-    RunPhase, RunPhaseRecord,
+    ArchiveFinalizationChoices, ArchiveFinalizationFailure, CancellationToken, CapacityShortage,
+    OptimizationRunResult, OutputPlanBasis, PlannedOutputArchive, RunDiagnostic, RunDiagnosticCode,
+    RunObservationSink, RunOutcome, RunPhase, RunPhaseRecord,
 };
 use cao_core::test_support::{
-    ArchiveRunRequest, FakeArchivePacker, FakeVolumeProbe, ScriptedToolset, fake_dummy_plugin,
+    ArchiveRunRequest, FakeVolumeProbe, Observed, RecordingSink, ScriptedToolset,
 };
 use common::{canonical, scratch_dir, snapshot_tree};
 
@@ -38,35 +39,46 @@ fn mod_root(name: &str) -> PathBuf {
     root
 }
 
-/// Runs `run` as a Dry Run over `packer`, returning the result and the fakes
-/// it ran over.
+/// Runs `run` as a Dry Run with `archive_rules`, returning the result and the
+/// fakes it ran over.
 fn dry_run(
     run: ArchiveRunRequest,
-    packer: FakeArchivePacker,
+    archive_rules: ArchiveRules,
     stop: &CancellationToken,
 ) -> (OptimizationRunResult, Arc<ScriptedToolset>) {
     run_over(
         run.with_execution_mode(ExecutionMode::DryRun),
-        packer,
+        archive_rules,
         FakeVolumeProbe::default(),
         stop,
     )
 }
 
-/// Runs `run`, in whichever execution mode it carries, over `packer` and
-/// `probe`, returning the result and the fakes it ran over.
+/// Runs `run`, in whichever execution mode it carries, with `archive_rules`
+/// and `probe`, returning the result and the fakes it ran over.
 fn run_over(
     run: ArchiveRunRequest,
-    packer: FakeArchivePacker,
+    archive_rules: ArchiveRules,
     probe: FakeVolumeProbe,
     stop: &CancellationToken,
 ) -> (OptimizationRunResult, Arc<ScriptedToolset>) {
+    run_observed(run, archive_rules, probe, None, stop)
+}
+
+/// Runs `run` with `archive_rules`, `probe`, and `observations`.
+fn run_observed(
+    run: ArchiveRunRequest,
+    archive_rules: ArchiveRules,
+    probe: FakeVolumeProbe,
+    observations: Option<&dyn RunObservationSink>,
+    stop: &CancellationToken,
+) -> (OptimizationRunResult, Arc<ScriptedToolset>) {
     let configuration = run.configuration(ScriptedToolset {
-        packer: Arc::new(packer),
+        archive_rules,
         volume_probe: Arc::new(probe),
         ..ScriptedToolset::default()
     });
-    let result = run.execute(&configuration, None, stop);
+    let result = run.execute(&configuration, observations, stop);
     (result, configuration.toolset)
 }
 
@@ -122,9 +134,10 @@ fn two_roots_to_pack(name: &str) -> (PathBuf, [PathBuf; 2]) {
 
 /// Spec (#643): a Dry Run with Archive creation plans the outputs an Apply
 /// run would create, a split included, each with the Dummy Plugin it would
-/// need, and reaches only the packer's planning seams. It packs nothing,
-/// creates no Loading Plugin for its outputs or for an existing Archive, and
-/// prunes no directory, so the Mod Root stays byte-for-byte unchanged.
+/// need, using in-process `ArchiveRules` without invoking `ArchiveWriter`. It
+/// packs nothing, creates no Loading Plugin for its outputs or for an existing
+/// Archive, and prunes no directory, so the Mod Root stays byte-for-byte
+/// unchanged.
 #[test]
 fn a_dry_run_plans_its_output_archives_without_creating_any() {
     let root = mod_root("split");
@@ -137,10 +150,7 @@ fn a_dry_run_plans_its_output_archives_without_creating_any() {
     std::fs::create_dir_all(root.join("empty/nested")).unwrap();
     let before = snapshot_tree(&root);
     // Room for one source per Archive.
-    let packer = FakeArchivePacker {
-        archive_limit: 20,
-        ..FakeArchivePacker::default()
-    };
+    let rules = ArchiveRules::for_test(Game::Sse, 20, None);
     let choices = ArchiveFinalizationChoices {
         merge_incompressible: false,
         ..ArchiveFinalizationChoices::default()
@@ -148,7 +158,7 @@ fn a_dry_run_plans_its_output_archives_without_creating_any() {
 
     let (result, toolset) = dry_run(
         ArchiveRunRequest::new(&root).with_archive_finalization(choices),
-        packer,
+        rules,
         &CancellationToken::new(),
     );
 
@@ -164,7 +174,7 @@ fn a_dry_run_plans_its_output_archives_without_creating_any() {
     let planned = |archive: &str, plugin: &str| PlannedOutputArchive {
         archive_path: root.join(archive),
         mod_root: root.clone(),
-        kind: PackedArchiveKind::Standard,
+        kind: ArchiveType::Standard,
         file_count: 1,
         total_bytes: 12,
         dummy_plugin_path: Some(root.join(plugin)),
@@ -186,30 +196,21 @@ fn a_dry_run_plans_its_output_archives_without_creating_any() {
     assert!(work.extractions().is_empty());
     assert!(result.mutation_summaries().is_empty());
 
-    let packer = &toolset.packer;
-    assert_eq!(
-        packer.listed_names(),
-        [
-            (root.clone(), ArchiveNameKind::Archive),
-            (root.clone(), ArchiveNameKind::Plugin)
-        ]
-    );
-    assert_eq!(packer.partitioned(), std::slice::from_ref(&root));
-    assert!(packer.writes().is_empty(), "nothing is packed");
+    assert!(toolset.writer.writes().is_empty(), "nothing is packed");
     assert_eq!(snapshot_tree(&root), before, "the Mod Root is unchanged");
     assert!(root.join("empty/nested").is_dir(), "nothing is pruned");
     assert!(!root.join(".cao-staging").exists());
 }
 
-/// Spec (#643): without Dummy Plugins an Apply run removes each exact Dummy
-/// Plugin and keeps its packed sources when asked to; a Dry Run plans its
-/// output with no Dummy Plugin and no source deletion, and removes nothing.
+/// Without Dummy Plugins a Dry Run plans its output with no Dummy Plugin and
+/// no source deletion, and removes nothing.
 #[test]
 fn a_dry_run_without_dummy_plugins_plans_none_and_removes_none() {
     let root = mod_root("no-dummies");
     write_file(&root.join("meshes/a.nif"), b"mesh");
     write_file(&root.join("old.bsa"), b"an existing archive");
-    write_file(&root.join("old.esp"), &fake_dummy_plugin());
+    let rules = ArchiveRules::for_profile(Game::Sse, None);
+    write_file(&root.join("old.esp"), rules.dummy_plugin);
     let before = snapshot_tree(&root);
     let choices = ArchiveFinalizationChoices {
         create_dummy_plugins: false,
@@ -219,7 +220,7 @@ fn a_dry_run_without_dummy_plugins_plans_none_and_removes_none() {
 
     let (result, toolset) = dry_run(
         ArchiveRunRequest::new(&root).with_archive_finalization(choices),
-        FakeArchivePacker::default(),
+        rules,
         &CancellationToken::new(),
     );
 
@@ -231,18 +232,12 @@ fn a_dry_run_without_dummy_plugins_plans_none_and_removes_none() {
     assert_eq!((output.file_count, output.total_bytes), (1, 4));
     assert_eq!(output.dummy_plugin_path, None);
     assert!(!output.deletes_packed_sources);
-    // Without Dummy Plugins, planning lists only the Loading Plugins.
-    assert_eq!(
-        toolset.packer.listed_names(),
-        [(root.clone(), ArchiveNameKind::Plugin)]
-    );
-    assert!(toolset.packer.writes().is_empty());
+    assert!(toolset.writer.writes().is_empty());
     assert_eq!(snapshot_tree(&root), before, "the Dummy Plugin stays");
 }
 
-/// Spec (#643): a Dry Run that requests work but no Archive creation still
-/// reports Archive Finalization as Planned, with nothing planned and the
-/// packer never reached.
+/// A Dry Run that requests work but no Archive creation still reports Archive
+/// Finalization as Planned, with nothing planned and nothing written.
 #[test]
 fn a_dry_run_without_archive_creation_plans_no_output() {
     let root = mod_root("no-creation");
@@ -251,7 +246,7 @@ fn a_dry_run_without_archive_creation_plans_no_output() {
 
     let (result, toolset) = dry_run(
         ArchiveRunRequest::new(&root).with_work([RequestedWork::NativeTextureOptimization]),
-        FakeArchivePacker::default(),
+        ArchiveRules::for_profile(Game::Sse, None),
         &CancellationToken::new(),
     );
 
@@ -263,49 +258,12 @@ fn a_dry_run_without_archive_creation_plans_no_output() {
     let work = result.planned_archive_work();
     assert!(work.outputs().is_empty());
     assert_eq!(work.output_basis(), None, "no Archive creation was planned");
-    assert!(toolset.packer.listed_names().is_empty());
-    assert!(toolset.packer.partitioned().is_empty());
+    assert!(toolset.writer.writes().is_empty());
     assert!(root.join("empty").is_dir(), "nothing is pruned");
 }
 
-/// Spec (#643): a planning panic is a Run Failure, as under Apply, where it
-/// is Archive Finalization's Unexpected Exception
-/// (`an_unexpected_failure_is_recorded_once` in `archive_finalization.rs`).
-/// The panic is contained, and nothing is planned. A Mod Root that merely
-/// cannot be planned is a warning instead
-/// (`an_unreadable_directory_fails_only_its_own_mod_root`).
-#[test]
-fn a_planning_failure_fails_the_dry_run() {
-    let root = mod_root("planning-fails");
-    write_file(&root.join("meshes/a.nif"), b"mesh");
-    let before = snapshot_tree(&root);
-
-    let (result, _) = dry_run(
-        ArchiveRunRequest::new(&root),
-        FakeArchivePacker::panicking_list_names_beyond(0),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Failed);
-    assert_eq!(result.final_phase(), RunPhase::ArchiveFinalization);
-    assert_eq!(
-        result.failures(),
-        [RunFailure::new(
-            RunFailureCode::ArchiveCreationPlanningFailed,
-            RunPhase::ArchiveFinalization,
-            "the archive name listing panicked",
-        )]
-    );
-    assert_eq!(
-        result.phase(RunPhase::ArchiveFinalization),
-        Some(&RunPhaseRecord::planned(RunPhase::ArchiveFinalization))
-    );
-    assert!(result.planned_archive_work().outputs().is_empty());
-    assert_eq!(snapshot_tree(&root), before);
-}
-
-/// Spec (#643): cancellation observed while planning stops the Dry Run with
-/// nothing planned, as an Apply run's cancelled planning records no output
+/// Cancellation observed upon entering Archive Finalization stops the Dry Run
+/// with nothing planned, as an Apply run's cancelled entry records no output
 /// total (`cancelled_planning_records_no_output_total`).
 #[test]
 fn cancelled_planning_plans_nothing() {
@@ -313,12 +271,21 @@ fn cancelled_planning_plans_nothing() {
     write_file(&root.join("meshes/a.nif"), b"mesh");
     let stop = CancellationToken::new();
     let cancel = stop.clone();
-    let packer = FakeArchivePacker {
-        before_list: Some(Box::new(move |_, _| cancel.cancel())),
-        ..FakeArchivePacker::default()
-    };
+    let sink = RecordingSink::with_hook(move |observed| {
+        if let Observed::Phase(record) = observed
+            && record.phase() == RunPhase::ArchiveFinalization
+        {
+            cancel.cancel();
+        }
+    });
 
-    let (result, toolset) = dry_run(ArchiveRunRequest::new(&root), packer, &stop);
+    let (result, toolset) = run_observed(
+        ArchiveRunRequest::new(&root).with_execution_mode(ExecutionMode::DryRun),
+        ArchiveRules::for_profile(Game::Sse, None),
+        FakeVolumeProbe::default(),
+        Some(&sink),
+        &stop,
+    );
 
     assert_eq!(result.outcome(), RunOutcome::Cancelled);
     assert!(result.cancellation_observed());
@@ -330,7 +297,7 @@ fn cancelled_planning_plans_nothing() {
     let work = result.planned_archive_work();
     assert!(work.outputs().is_empty());
     assert_eq!(work.output_basis(), None);
-    assert!(toolset.packer.partitioned().is_empty());
+    assert!(toolset.writer.writes().is_empty());
 }
 
 /// Spec (#645): a Dry Run whose planned output Archives would not fit the
@@ -346,14 +313,11 @@ fn a_dry_run_warns_of_a_creation_capacity_shortage_and_still_plans_every_output(
     }
     let before = snapshot_tree(&root);
     // Room for one source per Archive, so the plan splits into three.
-    let packer = FakeArchivePacker {
-        archive_limit: 20,
-        ..FakeArchivePacker::default()
-    };
+    let rules = ArchiveRules::for_test(Game::Sse, 20, None);
 
     let (result, toolset) = run_over(
         ArchiveRunRequest::new(&root).with_execution_mode(ExecutionMode::DryRun),
-        packer,
+        rules,
         shared_volume_with(0),
         &CancellationToken::new(),
     );
@@ -398,7 +362,7 @@ fn a_dry_run_warns_of_a_creation_capacity_shortage_and_still_plans_every_output(
         "{:?}",
         warning.detail
     );
-    assert!(toolset.packer.writes().is_empty(), "nothing is packed");
+    assert!(toolset.writer.writes().is_empty(), "nothing is packed");
     assert_eq!(snapshot_tree(&root), before, "the Mod Root is unchanged");
 }
 
@@ -411,7 +375,7 @@ fn a_dry_run_with_room_for_its_outputs_warns_of_no_shortage() {
 
     let (result, _) = run_over(
         ArchiveRunRequest::new(&root).with_execution_mode(ExecutionMode::DryRun),
-        FakeArchivePacker::default(),
+        ArchiveRules::for_profile(Game::Sse, None),
         shared_volume_with(u64::MAX),
         &CancellationToken::new(),
     );
@@ -436,7 +400,7 @@ fn apply_and_dry_run_agree_on_the_creation_capacity_demand() {
         let (parent, roots) = two_roots_to_pack(&format!("agree-{mode:?}-{available}"));
         let (result, _) = run_over(
             ArchiveRunRequest::over_mods(&parent).with_execution_mode(mode),
-            FakeArchivePacker::default(),
+            ArchiveRules::for_profile(Game::Sse, None),
             shared_volume_with(available),
             &CancellationToken::new(),
         );
@@ -502,7 +466,7 @@ fn an_apply_run_with_a_creation_capacity_shortage_still_fails_its_output() {
 
     let (result, toolset) = run_over(
         ArchiveRunRequest::new(&root),
-        FakeArchivePacker::default(),
+        ArchiveRules::for_profile(Game::Sse, None),
         shared_volume_with(0),
         &CancellationToken::new(),
     );
@@ -532,7 +496,7 @@ fn an_apply_run_with_a_creation_capacity_shortage_still_fails_its_output() {
         result.diagnostics()
     );
     assert!(result.planned_archive_work().is_empty());
-    assert!(toolset.packer.writes().is_empty());
+    assert!(toolset.writer.writes().is_empty());
     assert_eq!(snapshot_tree(&root), before, "the Mod Root is unchanged");
 }
 
@@ -547,26 +511,6 @@ fn hold_directory(path: &Path) -> std::fs::File {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .unwrap()
-}
-
-/// A packer that, as planning lists `root`'s Plugins, starts holding the
-/// directory `blocked` in `held`, so planning's walk of `root` cannot read
-/// it. Earlier phases have already read it by then.
-fn packer_blocking(
-    root: &Path,
-    blocked: &Path,
-    held: &Arc<std::sync::Mutex<Option<std::fs::File>>>,
-) -> FakeArchivePacker {
-    let (root, blocked, held) = (root.to_path_buf(), blocked.to_path_buf(), Arc::clone(held));
-    FakeArchivePacker {
-        before_list: Some(Box::new(move |dir, kind| {
-            let mut held = held.lock().unwrap();
-            if dir == root && kind == ArchiveNameKind::Plugin && held.is_none() {
-                *held = Some(hold_directory(&blocked));
-            }
-        })),
-        ..FakeArchivePacker::default()
-    }
 }
 
 /// Audit FS-9: a directory planning cannot read fails only its own Mod
@@ -584,11 +528,27 @@ fn an_unreadable_directory_fails_only_its_own_mod_root() {
         let blocked = blocked_root.join("meshes");
         let before = snapshot_tree(&blocked_root);
         let held = Arc::new(std::sync::Mutex::new(None));
+        // Hold `blocked` synchronously as Archive Finalization is entered:
+        // earlier phases have already read it, and planning has not started.
+        let sink = RecordingSink::with_hook({
+            let (blocked, held) = (blocked.clone(), Arc::clone(&held));
+            move |observed| {
+                if let Observed::Phase(record) = observed
+                    && record.phase() == RunPhase::ArchiveFinalization
+                {
+                    let mut held = held.lock().unwrap();
+                    if held.is_none() {
+                        *held = Some(hold_directory(&blocked));
+                    }
+                }
+            }
+        });
 
-        let (result, _) = run_over(
+        let (result, _) = run_observed(
             ArchiveRunRequest::over_mods(&parent).with_execution_mode(mode),
-            packer_blocking(&blocked_root, &blocked, &held),
+            ArchiveRules::for_profile(Game::Sse, None),
             FakeVolumeProbe::default(),
+            Some(&sink),
             &CancellationToken::new(),
         );
         drop(held.lock().unwrap().take());
@@ -659,7 +619,7 @@ fn a_dry_run_reports_names_that_differ_only_in_case() {
     let before = snapshot_tree(&root);
     let (result, _) = dry_run(
         ArchiveRunRequest::new(&root),
-        FakeArchivePacker::default(),
+        ArchiveRules::for_profile(Game::Sse, None),
         &CancellationToken::new(),
     );
 

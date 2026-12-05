@@ -4,28 +4,27 @@
 
 use std::sync::Arc;
 
-use cao_archive::{Game, Settings};
 use cao_core::run::{ArchiveExtractionResult, ArchiveSeams, OptimizationRunResult, VolumeProbe};
 use cao_core::test_support::SeamsBuilder;
-use cao_optimizers::archives::{ArchiveFileReader, GameArchivePacker, VolumeProbes};
+use cao_optimizers::archives::{ArchiveFileReader, ArchiveFileWriter, VolumeProbes};
 
-/// Builds each run's Archive seams over the production reader, the SSE
-/// packer and the real volume probes, as production wires an SSE run.
+/// Builds each run's Archive seams over the production reader, the production
+/// writer and the real volume probes, as production wires a run.
 pub fn production_seams() -> SeamsBuilder {
-    production_seams_for(Game::Sse, Arc::new(VolumeProbes))
+    production_seams_with_probe(Arc::new(VolumeProbes))
 }
 
-/// Builds each run's Archive seams over the production reader and `game`'s
-/// packer, with `volume_probe` answering capacity and volume identity.
+/// Builds each run's Archive seams over the production reader and writer, with
+/// `volume_probe` answering capacity and volume identity.
 ///
-/// The reader and packer are made afresh for each run, as Preparing makes
+/// The reader and writer are made afresh for each run, as Preparing makes
 /// them; `volume_probe` is shared by every run, so a scenario can keep a
 /// clone to count or script its answers.
-pub fn production_seams_for(game: Game, volume_probe: Arc<dyn VolumeProbe>) -> SeamsBuilder {
+pub fn production_seams_with_probe(volume_probe: Arc<dyn VolumeProbe>) -> SeamsBuilder {
     Box::new(move || ArchiveSeams {
         reader: Arc::new(ArchiveFileReader::default()),
         volume_probe: Arc::clone(&volume_probe),
-        packer: Arc::new(GameArchivePacker::new(Settings::get(game))),
+        writer: Arc::new(ArchiveFileWriter),
     })
 }
 

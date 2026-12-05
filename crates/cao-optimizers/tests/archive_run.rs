@@ -2,7 +2,7 @@
 //!
 //! The run's Toolset is built from a seams builder over
 //! [`ArchiveFileReader`](cao_optimizers::archives::ArchiveFileReader),
-//! [`GameArchivePacker`](cao_optimizers::archives::GameArchivePacker) and
+//! [`ArchiveFileWriter`](cao_optimizers::archives::ArchiveFileWriter) and
 //! [`VolumeProbes`](cao_optimizers::archives::VolumeProbes), so core's real Archive
 //! extraction and Archive Finalization run over each game's real rules
 //! through the only interface production uses. Each scenario asserts on the
@@ -12,7 +12,8 @@ mod common;
 
 use std::path::Path;
 
-use cao_archive::{Game, ReadArchive, Settings};
+use cao_archive::ReadArchive;
+use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::run::{CancellationToken, RunOutcome, RunPhase, RunPhaseStatus};
 use cao_core::test_support::ArchiveRunRequest;
 use common::archive_run::production_seams;
@@ -31,9 +32,9 @@ fn archived_names(archive: &Path) -> Vec<String> {
         .collect()
 }
 
-/// An Apply run whose Toolset is built over the production reader, the SSE
-/// packer and the real volume probes packs a Loose Asset into an SSE Archive
-/// that loads, and publishes its Dummy Plugin.
+/// An Apply run whose Toolset is built over the production reader, the
+/// production writer and the real volume probes packs a Loose Asset into an
+/// SSE Archive that loads, and publishes its Dummy Plugin.
 #[test]
 fn a_run_over_the_production_adapters_packs_a_loose_asset_into_a_loadable_archive() {
     let root = canonical(&scratch_dir("archive-run-seams")).join("mod");
@@ -65,6 +66,6 @@ fn a_run_over_the_production_adapters_packs_a_loose_asset_into_a_loadable_archiv
     assert!(!root.join("meshes/asset.nif").exists());
     assert_eq!(
         std::fs::read(root.join("mod.esp")).unwrap(),
-        Settings::get(Game::Sse).dummy_plugin
+        ArchiveRules::get(Game::Sse).dummy_plugin
     );
 }

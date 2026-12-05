@@ -59,10 +59,7 @@ pub use lifecycle::{
 pub use preparation::{
     ArchivePrecedence, RunConfigurationProvider, RunPreparation, SelectedProfile,
 };
-pub use probes::{
-    ArchiveEntry, ArchiveMerge, ArchiveName, ArchiveNameKind, ArchiveNamingRules, ArchivePacker,
-    ArchiveReader, PackedArchiveKind, PackedFile, PlannedArchive, VolumeProbe,
-};
+pub use probes::{ArchiveEntry, ArchiveReader, ArchiveWriter, VolumeProbe};
 pub use scheduler::{
     InlineRunScheduler, RunScheduler, RunWork, ScheduledRunWorker, StandardRunScheduler,
 };

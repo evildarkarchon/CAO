@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use cao_archive_rules::{ArchiveRules, Game};
+
 use crate::CompletedMutation;
 use crate::Error;
 use crate::execution::AssetExecutionResult;
@@ -17,7 +19,7 @@ use crate::run::{
     create_run_id,
 };
 use crate::test_support::{
-    FakeArchivePacker, FakeArchiveReader, FakeBackendFactory, FakeVolumeProbe, sse_profile,
+    FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory, FakeVolumeProbe, sse_profile,
 };
 
 /// What a scripted Asset attempt returns for one Routed Asset and its frozen
@@ -57,15 +59,15 @@ pub enum AssetAttempts {
 /// provider that hands a fresh [`RunToolset`] over it to each run.
 ///
 /// Asset attempts are produced as `assets` says. Archive work is never
-/// scripted: `reader`, `volume_probe` and `packer` are the Toolset's
-/// Archive seams, and every Toolset is built through the production
+/// scripted: `reader`, `volume_probe` and `writer` are the Toolset's
+/// Archive seams, `archive_rules` supplies the game's Archive Rules
+/// (defaulting to SSE), and every Toolset is built through the production
 /// [`RunToolset::new`] over them. The Archive choices are not part of the
 /// script, nor of any provider: the run's Archive work takes them from its
 /// Run Request, as in production. Every run therefore does core's real
 /// Archive extraction and Archive Finalization over the fakes, and a
 /// scenario observes that work through the run's Run Evidence and, only for
 /// what Run Evidence does not hold, the fakes' own records.
-#[derive(Default)]
 pub struct ScriptedToolset {
     /// How each Asset attempt is produced; by default it succeeds with no
     /// mutation.
@@ -74,13 +76,29 @@ pub struct ScriptedToolset {
     /// starts, as a user clicking Cancel mid-attempt would; the attempt
     /// itself still runs and completes.
     pub cancel_at_attempt: Option<usize>,
+    /// The Archive Rules the run plans Archives with; defaults to SSE.
+    pub archive_rules: ArchiveRules,
     pub reader: Arc<FakeArchiveReader>,
     pub volume_probe: Arc<FakeVolumeProbe>,
-    /// The Archive packer core's Archive Finalization packs through; keep a
+    /// The Archive writer core's Archive Finalization writes through; keep a
     /// clone to read its writes.
-    pub packer: Arc<FakeArchivePacker>,
+    pub writer: Arc<FakeArchiveWriter>,
     /// Each Asset attempt's execution path and the Mod Root it was handed.
     pub attempts: Mutex<Vec<(PathBuf, PathBuf)>>,
+}
+
+impl Default for ScriptedToolset {
+    fn default() -> Self {
+        Self {
+            assets: AssetAttempts::default(),
+            cancel_at_attempt: None,
+            archive_rules: ArchiveRules::for_profile(Game::Sse, None),
+            reader: Arc::default(),
+            volume_probe: Arc::default(),
+            writer: Arc::default(),
+            attempts: Mutex::default(),
+        }
+    }
 }
 
 impl ScriptedToolset {
@@ -138,29 +156,33 @@ impl ScriptedToolset {
 
     /// A fresh Run Toolset over this script, as a provider returns for one
     /// run in `mode`, built through the production [`RunToolset::new`] over
-    /// the fake Archive seams. A scripted fake backend, or a scripted
-    /// adapter, is created afresh for each Toolset.
+    /// the fake Archive seams and `self.archive_rules`. A scripted fake
+    /// backend, or a scripted adapter, is created afresh for each Toolset.
     pub fn toolset(self: &Arc<Self>, mode: ExecutionMode) -> RunToolset {
-        self.toolset_over(self.fake_seams(), mode)
+        self.toolset_over(self.fake_seams(), self.archive_rules, mode)
     }
 
     /// The Archive seams over this script's shared fakes: `reader`,
-    /// `volume_probe` and `packer`, so every Toolset built over them writes
+    /// `volume_probe` and `writer`, so every Toolset built over them writes
     /// to the records a scenario reads.
     pub fn fake_seams(&self) -> ArchiveSeams {
         ArchiveSeams {
             reader: self.reader.clone(),
             volume_probe: self.volume_probe.clone(),
-            packer: self.packer.clone(),
+            writer: self.writer.clone(),
         }
     }
 
     /// A fresh Run Toolset whose Asset attempts follow this script and whose
-    /// Archive work goes over `seams`, which may be this script's
-    /// [`Self::fake_seams`] or any other reader, packer and volume probe, for
-    /// a run in `mode`. It is built through the production
-    /// [`RunToolset::new`], as [`Self::toolset`] is.
-    pub fn toolset_over(self: &Arc<Self>, seams: ArchiveSeams, mode: ExecutionMode) -> RunToolset {
+    /// Archive work goes over `seams` and `archive_rules`, for a run in
+    /// `mode`. It is built through the production [`RunToolset::new`], as
+    /// [`Self::toolset`] is.
+    pub fn toolset_over(
+        self: &Arc<Self>,
+        seams: ArchiveSeams,
+        archive_rules: ArchiveRules,
+        mode: ExecutionMode,
+    ) -> RunToolset {
         let backend: Option<Box<dyn AssetAttemptPort>> = match &self.assets {
             AssetAttempts::FakeBackend(factory) => {
                 Some(Box::new(AssetAttemptAdapter::new(factory.clone())))
@@ -174,6 +196,7 @@ impl ScriptedToolset {
                 backend,
             }),
             seams,
+            archive_rules,
             mode,
         )
     }
@@ -257,12 +280,13 @@ impl ProviderLoads {
         &self,
         assets: &Arc<ScriptedToolset>,
         seams: ArchiveSeams,
+        archive_rules: ArchiveRules,
         request: &RunRequest,
     ) -> Result<(SelectedProfile, RunToolset), Error> {
         self.count.fetch_add(1, Ordering::SeqCst);
         Ok((
             self.profile.clone(),
-            assets.toolset_over(seams, request.execution_mode()),
+            assets.toolset_over(seams, archive_rules, request.execution_mode()),
         ))
     }
 }
@@ -318,8 +342,12 @@ pub fn execute_run(
 
 impl RunConfigurationProvider for ToolsetConfiguration {
     fn load(&self, request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
-        self.loads
-            .load(&self.toolset, self.toolset.fake_seams(), request)
+        self.loads.load(
+            &self.toolset,
+            self.toolset.fake_seams(),
+            self.toolset.archive_rules,
+            request,
+        )
     }
 }
 
@@ -327,20 +355,22 @@ impl RunConfigurationProvider for ToolsetConfiguration {
 pub type SeamsBuilder = Box<dyn Fn() -> ArchiveSeams + Send + Sync>;
 
 /// A provider returning one fixed Selected Profile and, for each run, a
-/// fresh Run Toolset over the Archive seams its builder makes. It counts its
-/// loads.
+/// fresh Run Toolset over the Archive seams its builder makes and
+/// `archive_rules`. It counts its loads.
 ///
 /// Unlike [`ToolsetConfiguration`], its Archive seams are not the typed
-/// fakes, so a scenario can drive a run over any reader, packer and volume
+/// fakes, so a scenario can drive a run over any reader, writer and volume
 /// probe, such as `cao-optimizers`' production adapters with its own probes.
 /// The Toolset is built through the production [`RunToolset::new`], so the
 /// run does core's real Archive work over the seams, with the choices its
 /// Run Request carries. Asset attempts follow `assets` as [`ScriptedToolset`]
 /// scripts them; only its Asset attempt script is used, never its fake
-/// Archive seams.
+/// Archive seams or Archive Rules.
 pub struct SeamsConfiguration {
     /// The profile and load count of every load.
     pub loads: ProviderLoads,
+    /// The Archive Rules each run's Toolset plans with; defaults to SSE.
+    pub archive_rules: ArchiveRules,
     /// Called once per run, as Preparing loads the configuration, so each
     /// run's Toolset has seams of its own.
     pub seams: SeamsBuilder,
@@ -349,13 +379,23 @@ pub struct SeamsConfiguration {
 }
 
 impl SeamsConfiguration {
-    /// A provider of `profile` and of Toolsets over the seams `seams` builds.
-    /// Every Asset attempt succeeds with no mutation.
+    /// A provider of `profile`, default SSE [`ArchiveRules`], and Toolsets
+    /// over the seams `seams` builds. Every Asset attempt succeeds with no
+    /// mutation.
     pub fn new(profile: SelectedProfile, seams: SeamsBuilder) -> Self {
         Self {
             loads: ProviderLoads::new(profile),
+            archive_rules: ArchiveRules::for_profile(Game::Sse, None),
             seams,
             assets: Arc::new(ScriptedToolset::default()),
+        }
+    }
+
+    /// Replaces the Archive Rules each run's Toolset plans with.
+    pub fn with_archive_rules(self, archive_rules: ArchiveRules) -> Self {
+        Self {
+            archive_rules,
+            ..self
         }
     }
 
@@ -368,6 +408,7 @@ impl SeamsConfiguration {
 
 impl RunConfigurationProvider for SeamsConfiguration {
     fn load(&self, request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
-        self.loads.load(&self.assets, (self.seams)(), request)
+        self.loads
+            .load(&self.assets, (self.seams)(), self.archive_rules, request)
     }
 }

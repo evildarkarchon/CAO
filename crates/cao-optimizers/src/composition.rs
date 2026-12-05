@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cao_archive::Settings;
+use cao_archive_rules::ArchiveRules;
 use cao_core::Error;
 use cao_core::routing::ExecutionMode;
 use cao_core::run::{
@@ -32,7 +32,7 @@ use cao_core::run::{
 use cao_profiles::{ProfileError, ProfileSettings, Profiles};
 
 use crate::animations::Hkxcmd;
-use crate::archives::{ArchiveFileReader, GameArchivePacker, VolumeProbes};
+use crate::archives::{ArchiveFileReader, ArchiveFileWriter, VolumeProbes};
 use crate::backend::{OptimizerBackend, TextureResize, TextureSettings};
 use crate::headparts::{HeadpartList, ScanCancelled, scan_headparts};
 use crate::meshes::{MeshOptimizer, MeshSettings};
@@ -93,20 +93,21 @@ fn mesh_settings(choices: &MeshChoices) -> MeshSettings {
     }
 }
 
-/// What Preparing read from the selected profile for the backend and the
-/// packer, pinned for the whole run. Core's share of the same read is the
-/// [`SelectedProfile`]; these facts stay private to the production provider,
-/// so core never learns DXGI formats or NIF versions.
+/// What Preparing read from the selected profile for the backend and Archive
+/// Finalization, pinned for the whole run. Core's share of the same read is
+/// the [`SelectedProfile`]; these facts stay private to the production
+/// provider, so core never learns DXGI formats or NIF versions.
 #[derive(Debug)]
 struct PreparedProfile {
     /// `profile.ini`.
     settings: Arc<ProfileSettings>,
     /// The Profile's Archive Rules, built once from `settings`: the same
-    /// value the Selected Profile's Archive extension came from, so the
-    /// packer and the headpart scan follow exactly the rules routing used.
-    archive_rules: Settings,
-    /// The Headpart Meshes `customHeadparts.txt` lists, loaded with
-    /// `FilesToNotPack.txt`, as C++'s profile snapshot loaded them.
+    /// value the Selected Profile's Archive extension came from, so Archive
+    /// Finalization and the headpart scan follow exactly the rules routing
+    /// used.
+    archive_rules: ArchiveRules,
+    /// The Headpart Meshes `customHeadparts.txt` lists, loaded alongside
+    /// `FilesToNotPack.txt`.
     custom_headparts: Vec<String>,
 }
 
@@ -165,8 +166,8 @@ impl ProfileConfigurationProvider {
         let files_to_not_pack = profile.files_to_not_pack().map_err(failed)?;
         let custom_headparts = profile.custom_headparts().map_err(failed)?;
         // Every Archive fact of the run comes from this one value: the
-        // Archive extension routing compiles from here, and the packer and
-        // the headpart scan's plugin extensions later.
+        // Archive extension routing compiles from here, and Archive
+        // Finalization and the headpart scan's plugin extensions use it later.
         let (archive_rules, capabilities) = rules_and_capabilities(&settings);
         let selected = SelectedProfile::new(capabilities)
             .with_conversion_preference(settings.textures_convert_tga)
@@ -235,10 +236,11 @@ impl RunWorkSettings {
         // run always leaves its Mod Roots tidy: the phase packs only when the
         // Routing Policy requests Archive creation, and prunes empty
         // directories either way.
+        let archive_rules = profile.archive_rules;
         let seams = ArchiveSeams {
             reader: Arc::new(ArchiveFileReader::default()),
             volume_probe: Arc::new(VolumeProbes),
-            packer: Arc::new(GameArchivePacker::new(profile.archive_rules)),
+            writer: Arc::new(ArchiveFileWriter),
         };
         RunToolset::new(
             // The adapter creates the backend on the first Asset, so a run
@@ -249,6 +251,7 @@ impl RunWorkSettings {
                 profile,
             })),
             seams,
+            archive_rules,
             mode,
         )
     }

@@ -58,7 +58,7 @@ fn an_archive_run_packs_loose_assets_with_its_profile_exclusions_and_settings() 
     assert_eq!(attempt.archive_path, root.join("mod.bsa"));
     // Only the Loose Asset the exclusion does not match is packed, and the
     // chosen settings turned compression off.
-    let writes = configuration.toolset.packer.writes();
+    let writes = configuration.toolset.writer.writes();
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].names, ["meshes/packed.nif"]);
     assert!(!writes[0].compress);

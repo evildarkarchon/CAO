@@ -8,8 +8,7 @@ mod common;
 
 use std::path::Path;
 
-use cao_archive::Game;
-use cao_archive::Settings;
+use cao_archive_rules::{ArchiveRules, Game};
 use cao_gui::App;
 use cao_gui::ui::MainWindow;
 use cao_profiles::{Options, Profiles};
@@ -18,7 +17,7 @@ use common::*;
 /// Whether `game` keeps Textures in an Archive of their own, as the run's
 /// Archive Rules say.
 fn keeps_textures_separate(game: Game) -> bool {
-    Settings::get(game).keeps_textures_separate()
+    ArchiveRules::get(game).keeps_textures_separate()
 }
 
 /// The three base archive options, which a Dry Run leaves enabled and showing

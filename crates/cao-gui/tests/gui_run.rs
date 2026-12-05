@@ -8,7 +8,7 @@
 //! real [`RunExecutor`] driven by scripted Run Toolsets over temporary Mod
 //! Roots, so the view is only tested against results a real run can produce
 //! (#554). Their Archive extraction and Archive Finalization are core's real
-//! work over the fake Archive reader and packer (#587).
+//! work over the fake Archive reader and writer (#587).
 //!
 //! `tests/GuiRunDispatchTests.cpp` is dropped with Qt's dispatch (spec Testing
 //! Decisions); its `closeWaitsForCleanupAndTerminalDelivery` intent is
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{
@@ -29,7 +30,7 @@ use cao_core::run::{
     RunRequest,
 };
 use cao_core::test_support::{
-    CountingCleanup, FakeArchivePacker, FakeArchiveReader, FakeVolumeProbe, Observed,
+    CountingCleanup, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
     RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, write_archive,
 };
 use cao_gui::RunView;
@@ -84,11 +85,11 @@ fn write_textures(root: &Path, count: usize) {
 }
 
 /// A scripted Run Toolset running core's real Archive extraction and Archive
-/// Finalization over `reader` and `packer` (#587).
-fn real_archive_work(reader: FakeArchiveReader, packer: FakeArchivePacker) -> ScriptedToolset {
+/// Finalization over `reader` and `writer` (#587).
+fn real_archive_work(reader: FakeArchiveReader, writer: FakeArchiveWriter) -> ScriptedToolset {
     ScriptedToolset {
         reader: Arc::new(reader),
-        packer: Arc::new(packer),
+        writer: Arc::new(writer),
         ..ScriptedToolset::default()
     }
 }
@@ -111,7 +112,7 @@ enum Scenario {
 /// - cancelled: the run covers eight Textures and is cancelled once the
 ///   Processing Assets record counts three attempts, leaving five unattempted;
 /// - failing finalizer: Archive Finalization plans three outputs, one
-///   Texture each, packs the first, then the packer panics writing the
+///   Texture each, packs the first, then the writer panics writing the
 ///   second: an unsafe Unexpected Exception that stops the third.
 ///
 /// Each is an Apply run because a completed Dry Run ends at a planned Archive
@@ -123,18 +124,20 @@ fn classified_run(scenario: Scenario) -> Arc<OptimizationRunResult> {
         _ => 3,
     };
     write_textures(&root, textures);
-    let mut packer = FakeArchivePacker::default();
+    let mut writer = FakeArchiveWriter::default();
     if scenario == Scenario::FailingFinalizer {
-        // Room for one seven-byte Texture per Archive.
-        packer.archive_limit = 10;
         let writes = AtomicUsize::new(0);
-        packer.after_write = Some(Box::new(move |_| {
+        writer.after_write = Some(Box::new(move |_| {
             if writes.fetch_add(1, Ordering::SeqCst) == 1 {
-                panic!("the packer is gone");
+                panic!("the writer is gone");
             }
         }));
     }
-    let toolset = real_archive_work(FakeArchiveReader::default(), packer);
+    let mut toolset = real_archive_work(FakeArchiveReader::default(), writer);
+    if scenario == Scenario::FailingFinalizer {
+        // Room for one seven-byte Texture per Archive.
+        toolset.archive_rules = ArchiveRules::for_profile(Game::Sse, Some(10));
+    }
     let toolset = if scenario == Scenario::ContainedFailure {
         toolset.with_assets(|asset, _, _| {
             Ok(if asset.execution_path().ends_with("asset-2.dds") {
@@ -481,14 +484,14 @@ fn evidence_run(cleanup: Vec<RunFailure>) -> Arc<OptimizationRunResult> {
         })),
         ..FakeArchiveReader::default()
     };
-    let packer = FakeArchivePacker {
+    let writer = FakeArchiveWriter {
         after_write: Some(Box::new({
             let held = Arc::clone(&held);
             move |_| held.try_lock().unwrap()
         })),
-        ..FakeArchivePacker::default()
+        ..FakeArchiveWriter::default()
     };
-    let toolset = real_archive_work(reader, packer).with_assets(|asset, _, _| {
+    let toolset = real_archive_work(reader, writer).with_assets(|asset, _, _| {
         Ok(
             AssetExecutionResult::failed(AssetExecutionFailure::SaveFailed, "asset save failed")
                 .with_mutation(MutationState::Committed)
@@ -519,7 +522,7 @@ fn evidence_run(cleanup: Vec<RunFailure>) -> Arc<OptimizationRunResult> {
         cleanup,
         &CancellationToken::new(),
     );
-    // The packer's clone of the held handle went with the run's Toolset;
+    // The writer's clone of the held handle went with the run's Toolset;
     // closing this last one releases the lock and the deletion denial, so the
     // next run can clear the scratch tree.
     drop(held);
@@ -640,12 +643,10 @@ fn the_terminal_result_lists_its_evidence() {
 fn a_dry_run_lists_its_planned_archive_creation() {
     let root = scratch_dir("dry-run-plan");
     write_textures(&root, 2);
-    let packer = FakeArchivePacker {
-        // Room for one seven-byte Texture per Archive.
-        archive_limit: 10,
-        ..FakeArchivePacker::default()
-    };
-    let toolset = Arc::new(real_archive_work(FakeArchiveReader::default(), packer));
+    let mut toolset = real_archive_work(FakeArchiveReader::default(), FakeArchiveWriter::default());
+    // Room for one seven-byte Texture per Archive.
+    toolset.archive_rules = ArchiveRules::for_profile(Game::Sse, Some(10));
+    let toolset = Arc::new(toolset);
     let request = RunRequest::new(
         "SkyrimSE",
         ExecutionMode::DryRun,
@@ -941,7 +942,7 @@ fn a_streamed_run_failure_is_listed_once() {
         &request,
         &Arc::new(real_archive_work(
             FakeArchiveReader::default(),
-            FakeArchivePacker::default(),
+            FakeArchiveWriter::default(),
         )),
         &RecordingSink::default(),
         Vec::new(),

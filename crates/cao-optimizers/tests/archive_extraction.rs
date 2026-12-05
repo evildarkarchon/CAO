@@ -16,7 +16,8 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use cao_archive::{ArchiveData, ArchiveType, Game, Settings, write_archive};
+use cao_archive::write_archive;
+use cao_archive_rules::{ArchiveData, ArchiveRules, ArchiveType, Game};
 use cao_core::execution::MutationState;
 use cao_core::routing::RequestedWork;
 use cao_core::run::{
@@ -54,7 +55,7 @@ fn write_test_archive(
         .with_file_name(format!("input-{}", out.file_name().unwrap().display()));
     // A missing folder is the expected case.
     let _ = std::fs::remove_dir_all(&input);
-    let mut data = ArchiveData::new(&Settings::get(game), archive_type);
+    let mut data = ArchiveData::new(&ArchiveRules::get(game), archive_type);
     for (game_path, bytes) in files {
         write(&input, game_path, bytes);
         assert!(data.add_file(input.join(game_path), bytes.len() as u64));

@@ -1,18 +1,17 @@
-//! Plugin and Archive name parsing (`btu::bsa::FilePath`), including the cases of
-//! bethutil's own `tests/bsa/plugin.cpp` and deviation 9.
+//! Plugin and Archive name parsing, ordering, rendering, and directory listing.
 
 mod common;
 
 use std::path::Path;
 
-use cao_archive::{FilePath, Game, NameKind, Settings, list_archives, list_plugins};
+use cao_archive_rules::{ArchiveName, ArchiveRules, Game, NameKind, list_archives, list_plugins};
 
-fn plugin(game: Game, path: &str) -> Option<FilePath> {
-    FilePath::make(Path::new(path), &Settings::get(game), NameKind::Plugin)
+fn plugin(game: Game, path: &str) -> Option<ArchiveName> {
+    ArchiveName::make(Path::new(path), &ArchiveRules::get(game), NameKind::Plugin)
 }
 
-fn archive(game: Game, path: &str) -> Option<FilePath> {
-    FilePath::make(Path::new(path), &Settings::get(game), NameKind::Archive)
+fn archive(game: Game, path: &str) -> Option<ArchiveName> {
+    ArchiveName::make(Path::new(path), &ArchiveRules::get(game), NameKind::Archive)
 }
 
 #[test]
@@ -84,7 +83,6 @@ fn a_counter_takes_every_trailing_digit() {
 
 #[test]
 fn a_counter_too_large_for_u32_stays_part_of_the_name() {
-    // C++ `stoul` throws out_of_range and the digits are left alone.
     let plug = plugin(Game::Sse, "Mod99999999999.esp").unwrap();
     assert_eq!(plug.name, "Mod99999999999");
     assert_eq!(plug.counter, None);
@@ -123,12 +121,11 @@ fn names_re_render_with_the_counter_before_the_suffix() {
     assert_eq!(plug.full_path(), Path::new("C:/Mods/Foo - Main.ba2"));
 }
 
-/// **Deviation 9:** bethutil's `eat_digits` walks off the front of an all-digit
-/// stem, which is undefined behaviour. The port keeps an all-digit stem as the
-/// name, with no counter, so it renders back unchanged: leading zeros included,
-/// so `01.esp`'s Archive is `01.bsa`, which that plugin loads.
+/// An all-digit stem stays the name with no counter, so it renders back
+/// unchanged: leading zeros included, so `01.esp`'s Archive is `01.bsa`, which
+/// that plugin loads.
 #[test]
-fn deviation_9_an_all_digit_stem_stays_the_name() {
+fn an_all_digit_stem_stays_the_name() {
     let plug = plugin(Game::Sse, "C:/Mods/2.esp").unwrap();
     assert_eq!(plug.name, "2");
     assert_eq!(plug.counter, None);
@@ -152,8 +149,7 @@ fn deviation_9_an_all_digit_stem_stays_the_name() {
     numbered.counter = Some(0);
     assert_eq!(numbered.full_path(), Path::new("C:/Mods/20 - Textures.bsa"));
 
-    // A stem that is only a suffix leaves an empty name with no digits, the
-    // other way bethutil indexed before the string.
+    // A stem that is only a suffix leaves an empty name with no digits.
     let plug = archive(Game::Sse, "C:/Mods/ - Textures.bsa").unwrap();
     assert_eq!(plug.name, "");
     assert_eq!(plug.suffix, "Textures");
@@ -167,7 +163,7 @@ fn names_order_by_directory_name_suffix_extension_then_counter() {
         .map(|path| plugin(Game::Sse, path).unwrap())
         .collect();
     plugins.sort();
-    let sorted: Vec<_> = plugins.iter().map(FilePath::full_path).collect();
+    let sorted: Vec<_> = plugins.iter().map(ArchiveName::full_path).collect();
     // `A0.esm` and `A1.esp` parse to name `A`; with equal name and suffix the
     // extension decides, then the counter, where no counter sorts first.
     assert_eq!(
@@ -178,7 +174,7 @@ fn names_order_by_directory_name_suffix_extension_then_counter() {
 
 #[test]
 fn listing_skips_directories_and_names_of_other_kinds() {
-    let dir = common::scratch_dir("file_path_listing");
+    let dir = common::scratch_dir("archive_name_listing");
     for name in [
         "Mod.esp",
         "Mod.esm",
@@ -190,11 +186,11 @@ fn listing_skips_directories_and_names_of_other_kinds() {
         common::write(&dir, name, b"");
     }
     std::fs::create_dir(dir.join("Folder.esp")).unwrap();
-    let sets = Settings::get(Game::Sse);
+    let rules = ArchiveRules::get(Game::Sse);
 
-    let mut plugins = list_plugins(&dir, &sets).unwrap();
+    let mut plugins = list_plugins(&dir, &rules).unwrap();
     plugins.sort();
-    let plugins: Vec<_> = plugins.iter().map(FilePath::full_path).collect();
+    let plugins: Vec<_> = plugins.iter().map(ArchiveName::full_path).collect();
     // `Other.ESP` is a plugin too, listed under its own spelling.
     assert_eq!(
         plugins,
@@ -205,7 +201,7 @@ fn listing_skips_directories_and_names_of_other_kinds() {
         ]
     );
 
-    let archives = list_archives(&dir, &sets).unwrap();
+    let archives = list_archives(&dir, &rules).unwrap();
     assert_eq!(archives.len(), 1);
     assert_eq!(archives[0].full_path(), dir.join("Mod - Textures.bsa"));
     assert_eq!(archives[0].kind, NameKind::Archive);

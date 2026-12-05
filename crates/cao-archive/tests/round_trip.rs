@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 
 use ba2::prelude::*;
 use cao_archive::{
-    ArchiveData, ArchiveError, ArchiveFormat, ArchiveHeader, ArchiveType, ArchiveVersion,
-    Fo4Container, Game, MergeSettings, PackSource, ReadArchive, Settings, SplitArchives,
-    write_archive,
+    ArchiveError, ArchiveFormat, ArchiveHeader, Fo4Container, ReadArchive, write_archive,
+};
+use cao_archive_rules::{
+    ArchiveData, ArchiveRules, ArchiveType, ArchiveVersion, Game, MergeSettings, PackSource,
+    SplitArchives,
 };
 use directxtex::{CP_FLAGS_NONE, DDS_FLAGS_NONE, DXGI_FORMAT_BC1_UNORM, ScratchImage};
 
@@ -45,7 +47,7 @@ fn mod_root(name: &str) -> PathBuf {
 }
 
 /// Splits everything under `root` into Archives without merging.
-fn plan(root: &Path, settings: &Settings) -> Vec<ArchiveData> {
+fn plan(root: &Path, rules: &ArchiveRules) -> Vec<ArchiveData> {
     let sources = [MESH, SCRIPT, SOUND, TEXTURE]
         .into_iter()
         .map(|relative| {
@@ -54,7 +56,7 @@ fn plan(root: &Path, settings: &Settings) -> Vec<ArchiveData> {
             PackSource { path, size }
         })
         .collect();
-    SplitArchives::split(root, sources, settings)
+    SplitArchives::split(root, sources, rules)
         .unwrap()
         .merge(MergeSettings::default())
 }
@@ -63,14 +65,14 @@ fn plan(root: &Path, settings: &Settings) -> Vec<ArchiveData> {
 fn write_all(
     root: &Path,
     archives: &[ArchiveData],
-    settings: &Settings,
+    rules: &ArchiveRules,
     compress: bool,
 ) -> Vec<PathBuf> {
     archives
         .iter()
         .enumerate()
         .map(|(index, archive)| {
-            let out = root.with_file_name(format!("Example{index}{}", settings.extension));
+            let out = root.with_file_name(format!("Example{index}{}", rules.extension));
             write_archive(compress, archive, root, &out).unwrap();
             out
         })
@@ -182,19 +184,20 @@ fn a_bsa_never_exceeds_its_games_size_cap_whatever_its_names_or_data() {
         for compress in [false, true] {
             let label = format!("size_cap_{game:?}_{compress}");
             let (root, sources) = crowded_mod_root(&label);
-            let settings = Settings::for_test(game, 2048, Some(2048));
-            let archives = SplitArchives::split(&root, sources, &settings)
-                .unwrap()
-                .merge(MergeSettings {
-                    textures: true,
-                    incompressible: true,
-                });
+            let rules = ArchiveRules::for_test(game, 2048, Some(2048));
+            let archives =
+                SplitArchives::split(&root, sources, &rules)
+                    .unwrap()
+                    .merge(MergeSettings {
+                        textures: true,
+                        incompressible: true,
+                    });
             assert!(
                 archives.len() > 1,
                 "{label}: the files need several Archives"
             );
 
-            for (out, archive) in write_all(&root, &archives, &settings, compress)
+            for (out, archive) in write_all(&root, &archives, &rules, compress)
                 .iter()
                 .zip(&archives)
             {
@@ -226,11 +229,11 @@ fn a_compressed_bsa_stores_a_file_compression_would_grow_as_it_is() {
                 PackSource { path, size }
             })
             .collect();
-        let settings = Settings::get(game);
-        let archives = SplitArchives::split(&root, sources, &settings)
+        let rules = ArchiveRules::get(game);
+        let archives = SplitArchives::split(&root, sources, &rules)
             .unwrap()
             .merge(MergeSettings::default());
-        let [out] = &write_all(&root, &archives, &settings, true)[..] else {
+        let [out] = &write_all(&root, &archives, &rules, true)[..] else {
             panic!("{game:?}: one Archive");
         };
 
@@ -260,8 +263,8 @@ fn a_compressed_bsa_stores_a_file_compression_would_grow_as_it_is() {
 #[test]
 fn tes5_archives_are_v104_bsas_that_round_trip() {
     let root = mod_root("round_trip_tes5");
-    let settings = Settings::get(Game::Tes5);
-    let archives = plan(&root, &settings);
+    let rules = ArchiveRules::get(Game::Tes5);
+    let archives = plan(&root, &rules);
     let types: Vec<_> = archives.iter().map(ArchiveData::archive_type).collect();
     assert_eq!(
         types,
@@ -271,7 +274,7 @@ fn tes5_archives_are_v104_bsas_that_round_trip() {
             ArchiveType::Textures
         ]
     );
-    let written = write_all(&root, &archives, &settings, true);
+    let written = write_all(&root, &archives, &rules, true);
 
     // Directory and file strings (0x3), plus COMPRESSED (0x4) except for the
     // Incompressible Archive, which is never compressed.
@@ -294,8 +297,8 @@ fn tes5_archives_are_v104_bsas_that_round_trip() {
 #[test]
 fn sse_archives_are_v105_bsas_that_round_trip() {
     let root = mod_root("round_trip_sse");
-    let settings = Settings::get(Game::Sse);
-    let written = write_all(&root, &plan(&root, &settings), &settings, true);
+    let rules = ArchiveRules::get(Game::Sse);
+    let written = write_all(&root, &plan(&root, &rules), &rules, true);
     assert_eq!(written.len(), 3);
     assert_eq!(tes4_header(&written[0]), (ba2::tes4::Version::v105, 0x7));
     assert_eq!(tes4_header(&written[1]), (ba2::tes4::Version::v105, 0x3));
@@ -330,8 +333,8 @@ fn sse_archives_are_v105_bsas_that_round_trip() {
 #[test]
 fn uncompressed_bsas_leave_the_compressed_flag_off() {
     let root = mod_root("round_trip_sse_uncompressed");
-    let settings = Settings::get(Game::Sse);
-    let written = write_all(&root, &plan(&root, &settings), &settings, false);
+    let rules = ArchiveRules::get(Game::Sse);
+    let written = write_all(&root, &plan(&root, &rules), &rules, false);
     for archive in &written {
         assert_eq!(tes4_header(archive), (ba2::tes4::Version::v105, 0x3));
         let read = ReadArchive::open(archive).unwrap().unwrap();
@@ -348,8 +351,8 @@ fn uncompressed_bsas_leave_the_compressed_flag_off() {
 #[test]
 fn fo4_archives_are_gnrl_and_dx10_ba2s_with_name_tables_that_round_trip() {
     let root = mod_root("round_trip_fo4");
-    let settings = Settings::get(Game::Fo4);
-    let written = write_all(&root, &plan(&root, &settings), &settings, true);
+    let rules = ArchiveRules::get(Game::Fo4);
+    let written = write_all(&root, &plan(&root, &rules), &rules, true);
     assert_eq!(written.len(), 3);
 
     let formats: Vec<_> = written
@@ -395,9 +398,9 @@ fn fo4_archives_are_gnrl_and_dx10_ba2s_with_name_tables_that_round_trip() {
 #[test]
 fn an_fo4_dx10_textures_ba2_is_always_compressed() {
     let root = mod_root("round_trip_fo4_dx10_compressed");
-    let settings = Settings::get(Game::Fo4);
+    let rules = ArchiveRules::get(Game::Fo4);
     // Compression off: GNRL Archives stay uncompressed, DX10 does not.
-    let written = write_all(&root, &plan(&root, &settings), &settings, false);
+    let written = write_all(&root, &plan(&root, &rules), &rules, false);
 
     let main = ReadArchive::open(&written[0]).unwrap().unwrap();
     assert_eq!(main.version(), Some(ArchiveVersion::Fo4));
@@ -433,7 +436,7 @@ fn an_fo4_dx10_textures_ba2_is_always_compressed() {
 #[test]
 fn nothing_is_written_for_an_empty_archive() {
     let dir = common::scratch_dir("round_trip_empty");
-    let empty = ArchiveData::new(&Settings::get(Game::Sse), ArchiveType::Standard);
+    let empty = ArchiveData::new(&ArchiveRules::get(Game::Sse), ArchiveType::Standard);
     let out = dir.join("Empty.bsa");
     write_archive(true, &empty, &dir, &out).unwrap();
     assert!(!out.exists());
@@ -442,8 +445,8 @@ fn nothing_is_written_for_an_empty_archive() {
 #[test]
 fn an_existing_output_is_never_overwritten() {
     let root = mod_root("round_trip_existing_output");
-    let settings = Settings::get(Game::Sse);
-    let archives = plan(&root, &settings);
+    let rules = ArchiveRules::get(Game::Sse);
+    let archives = plan(&root, &rules);
     let out = root.with_file_name("Example.bsa");
     std::fs::write(&out, b"keep me").unwrap();
     let error = write_archive(true, &archives[0], &root, &out).unwrap_err();
@@ -457,8 +460,8 @@ fn an_existing_output_is_never_overwritten() {
 #[test]
 fn an_archive_written_into_an_open_output_round_trips() {
     let root = mod_root("round_trip_into_open_output");
-    let settings = Settings::get(Game::Sse);
-    let archives = plan(&root, &settings);
+    let rules = ArchiveRules::get(Game::Sse);
+    let archives = plan(&root, &rules);
     let out = root.with_file_name("Staged.bsa");
     let mut file = std::fs::File::create_new(&out).unwrap();
     cao_archive::write_archive_into(false, &archives[0], &root, &mut file, &out, &|| false)
@@ -486,8 +489,8 @@ fn sources_can_be_deleted_once_written() {
     // every mapping must be gone when `write_archive` returns (Windows refuses to
     // delete a mapped file).
     let root = mod_root("round_trip_sources_released");
-    let settings = Settings::get(Game::Sse);
-    write_all(&root, &plan(&root, &settings), &settings, false);
+    let rules = ArchiveRules::get(Game::Sse);
+    write_all(&root, &plan(&root, &rules), &rules, false);
     for relative in [MESH, SCRIPT, SOUND, TEXTURE] {
         std::fs::remove_file(root.join(relative)).unwrap();
     }

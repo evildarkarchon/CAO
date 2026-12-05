@@ -1,12 +1,14 @@
-//! Freezing Archive Finalization's outputs before any mutation.
-//!
-//! Ported from `src/Run/ArchiveFinalizationPlanning.cpp`: source selection,
-//! output naming, the planned Loading Plugin names and the capacity estimate.
-//! Classification, splitting and merging are the packer's.
+//! Freezing Archive Finalization's outputs before any mutation: source
+//! selection, classification, splitting, merging, output naming, planned
+//! Loading Plugin names and the capacity estimate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cao_archive_rules::{
+    ArchiveData, ArchiveName, ArchiveRules, ArchiveType, MergeSettings, NameKind, PackSource,
+    SplitArchives, list_archives, list_plugins,
+};
 use cao_winfs::{OrdinalIgnoreCase, canonical, is_reparse_point};
 
 use super::ArchiveFinalizationChoices;
@@ -14,17 +16,13 @@ use super::plugins::{
     LoadingPluginStrength, existing_entry, find_loading_plugin, has_exact_dummy_bytes,
 };
 use crate::run::staging::has_staging_component;
-use crate::run::{
-    ArchiveMerge, ArchiveName, ArchiveNameKind, ArchiveNamingRules, ArchivePacker,
-    PackedArchiveKind, PackedFile, PlannedArchive,
-};
 
 /// One frozen output and the complete source set its atomic attempt consumes.
 pub(super) struct FinalizationOutput {
     pub mod_root: PathBuf,
     pub archive_path: PathBuf,
     /// The output's contents, whose files are its packed sources.
-    pub archive: PlannedArchive,
+    pub archive: ArchiveData,
     /// The fallback Dummy Plugin destination, when planning found no Loading
     /// Plugin. The attempt rechecks every recognized name before creation and
     /// source deletion, since a plugin may appear or disappear meanwhile.
@@ -45,7 +43,7 @@ pub(super) struct FinalizationPlan {
     pub outputs: Vec<FinalizationOutput>,
     /// The canonical Mod Roots, in run order.
     pub roots: Vec<PathBuf>,
-    pub rules: ArchiveNamingRules,
+    pub rules: ArchiveRules,
     pub compress: bool,
     pub delete_sources: bool,
     pub create_dummies: bool,
@@ -121,8 +119,7 @@ pub(super) enum PlanningStop {
     Failed(String),
 }
 
-/// The counters tried, from 0, when every plugin-derived output name is
-/// taken; C++ gave up after 255.
+/// The counters tried, from 0, when every plugin-derived output name is taken.
 const NAME_COUNTERS: u32 = 255;
 
 /// The fixed staging allowance of the capacity estimate: once per output for
@@ -137,7 +134,7 @@ const CAPACITY_ALLOWANCE: u64 = 65_536;
 /// [`PlanningCancelled`] rather than an incomplete plan.
 ///
 /// A Mod Root whose planning fails, because a directory cannot be read or
-/// the packer refuses it, is left out of the plan and recorded in
+/// Archive planning refuses it, is left out of the plan and recorded in
 /// [`FinalizationPlan::unplanned`]; the other roots are planned as if it
 /// were not there. Planning only reads, so the failed root is unchanged, and
 /// it gets no output, no Loading Plugin maintenance and no pruning.
@@ -149,11 +146,10 @@ const CAPACITY_ALLOWANCE: u64 = 65_536;
 pub(super) fn plan_finalization(
     roots: &[PathBuf],
     choices: &ArchiveFinalizationChoices,
-    packer: &dyn ArchivePacker,
+    rules: &ArchiveRules,
     files_to_not_pack: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<FinalizationPlan, PlanningCancelled> {
-    let rules = packer.rules().clone();
     let check = || {
         if cancelled() {
             Err(PlanningStop::Cancelled)
@@ -162,15 +158,16 @@ pub(super) fn plan_finalization(
         }
     };
     let failed = |error: &dyn std::fmt::Display| PlanningStop::Failed(error.to_string());
-    // Deviation 21: some games never merge Textures, whatever was asked.
-    let merge = ArchiveMerge {
+    // Games whose Textures use a different container (FO4's DX10 BA2) never
+    // merge Textures into the Main Archive, whatever was asked.
+    let merge = MergeSettings {
         incompressible: choices.merge_incompressible,
-        textures: choices.merge_textures && !rules.separate_textures,
+        textures: choices.merge_textures && !rules.keeps_textures_separate(),
     };
     let mut plan = FinalizationPlan {
         outputs: Vec::new(),
         roots: Vec::new(),
-        rules: rules.clone(),
+        rules: *rules,
         compress: choices.compress,
         delete_sources: choices.delete_sources,
         create_dummies: choices.create_dummy_plugins,
@@ -199,24 +196,20 @@ pub(super) fn plan_finalization(
             // Existing Archives can also need plugins in the final pass, even
             // with no new outputs. Count each, without assuming plugin reuse.
             check()?;
-            let existing = packer
-                .list_names(&root, ArchiveNameKind::Archive)
-                .map_err(|error| failed(&error))?;
+            let existing = list_archives(&root, rules).map_err(|error| failed(&error))?;
             dummy_capacity = (existing.len() as u64).saturating_mul(dummy_len);
         }
 
         check()?;
-        let case_twins = case_twins(&root, &rules).map_err(|error| failed(&error))?;
-        let listed = packer
-            .list_names(&root, ArchiveNameKind::Plugin)
-            .map_err(|error| failed(&error))?;
+        let case_twins = case_twins(&root, rules).map_err(|error| failed(&error))?;
+        let listed = list_plugins(&root, rules).map_err(|error| failed(&error))?;
         // Ignore only proven Dummy Plugin names while naming outputs; the
         // files themselves are never removed, so they keep loading the
         // Archives earlier runs packed.
         let mut plugins = Vec::with_capacity(listed.len());
         for plugin in listed {
             check()?;
-            if !has_exact_dummy_bytes(&plugin.full_path(), &rules.dummy_plugin) {
+            if !has_exact_dummy_bytes(&plugin.full_path(), rules.dummy_plugin) {
                 plugins.push(plugin);
             }
         }
@@ -237,23 +230,23 @@ pub(super) fn plan_finalization(
                 suffix: String::new(),
                 ext: ".esp".to_owned(),
                 counter: None,
+                kind: NameKind::Plugin,
             });
         }
 
         let sources = collect_sources(&root, files_to_not_pack, &check)?;
         check()?;
-        let archives = packer
-            .partition(&root, sources, merge)
-            .map_err(|error| failed(&error))?;
+        let archives = SplitArchives::split(&root, sources, rules)
+            .map_err(|error| failed(&error))?
+            .merge(merge);
         for archive in archives {
             check()?;
-            let suffix = match archive.kind {
-                PackedArchiveKind::Textures => rules.texture_suffix.clone(),
-                PackedArchiveKind::Standard | PackedArchiveKind::Incompressible => {
-                    rules.suffix.clone()
-                }
+            let suffix = match archive.archive_type() {
+                ArchiveType::Textures => rules.texture_suffix,
+                ArchiveType::Standard | ArchiveType::Incompressible => rules.suffix,
             }
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
             // Taken under any spelling: in a case-sensitive directory an
             // existing `MyMod.BSA` must still keep `MyMod.bsa` from being
             // created beside it.
@@ -272,8 +265,9 @@ pub(super) fn plan_finalization(
             for plugin in &plugins {
                 check()?;
                 let candidate = ArchiveName {
-                    ext: rules.extension.clone(),
+                    ext: rules.extension.to_owned(),
                     suffix: suffix.clone(),
+                    kind: NameKind::Archive,
                     ..plugin.clone()
                 };
                 if available(&candidate)? {
@@ -283,8 +277,9 @@ pub(super) fn plan_finalization(
             }
             if selected.is_none() {
                 let mut candidate = ArchiveName {
-                    ext: rules.extension.clone(),
+                    ext: rules.extension.to_owned(),
                     suffix: suffix.clone(),
+                    kind: NameKind::Archive,
                     ..plugins[0].clone()
                 };
                 for counter in 0..NAME_COUNTERS {
@@ -306,7 +301,7 @@ pub(super) fn plan_finalization(
             let mut loading_plugin_paths = Vec::new();
             if !create_dummies && delete_sources {
                 check()?;
-                let names = loading_plugin_names(&selected, &rules);
+                let names = loading_plugin_names(&selected, rules);
                 // The strength the attempt requires before deleting
                 // sources, so a planned output can only fail there if
                 // its plugin changes meanwhile.
@@ -322,7 +317,7 @@ pub(super) fn plan_finalization(
                     unloadable.push(UnloadableOutput {
                         mod_root: root.clone(),
                         archive_path,
-                        file_count: archive.files.len(),
+                        file_count: archive.files().len(),
                         plugin_path: names
                             .last()
                             .expect("every game has a plugin extension")
@@ -335,7 +330,7 @@ pub(super) fn plan_finalization(
             reserved.insert(OrdinalIgnoreCase(archive_path.clone()));
             if create_dummies {
                 check()?;
-                loading_plugin_paths = loading_plugin_names(&selected, &rules);
+                loading_plugin_paths = loading_plugin_names(&selected, rules);
                 if find_loading_plugin(&loading_plugin_paths, LoadingPluginStrength::Present, None)
                     .map_err(PlanningStop::Failed)?
                     .is_none()
@@ -419,15 +414,14 @@ pub(super) fn plan_finalization(
 /// packed sources.
 ///
 /// Reserved staging, links and other reparse points are skipped without
-/// being descended into; files directly in the Mod Root are never packed
-/// (bethutil's `default_is_allowed_path`); and Packing Exclusions are
-/// matched against the path within the Mod Root (deviation 16). Each file
-/// carries the size splitting counts.
+/// being descended into; files directly in the Mod Root are never packed;
+/// and Packing Exclusions are matched against the path within the Mod Root.
+/// Each file carries the size splitting counts.
 fn collect_sources(
     root: &Path,
     files_to_not_pack: &[String],
     check: &dyn Fn() -> Result<(), PlanningStop>,
-) -> Result<Vec<PackedFile>, PlanningStop> {
+) -> Result<Vec<PackSource>, PlanningStop> {
     let failed = |path: &Path, error: std::io::Error| {
         PlanningStop::Failed(format!(
             "Cannot inspect finalization input `{}`: {error}",
@@ -463,7 +457,7 @@ fn collect_sources(
                 && relative.components().nth(1).is_some()
                 && !is_packing_excluded(&relative, files_to_not_pack)
             {
-                sources.push(PackedFile {
+                sources.push(PackSource {
                     path,
                     size: metadata.len(),
                 });
@@ -495,14 +489,12 @@ fn is_packing_excluded(relative: &Path, files_to_not_pack: &[String]) -> bool {
 /// extension with, then without, the Archive's suffix. The last is the
 /// suffix-free Dummy Plugin destination. A name repeats when the Archive has
 /// no suffix.
-pub(super) fn loading_plugin_names(
-    archive: &ArchiveName,
-    rules: &ArchiveNamingRules,
-) -> Vec<PathBuf> {
+pub(super) fn loading_plugin_names(archive: &ArchiveName, rules: &ArchiveRules) -> Vec<PathBuf> {
     let mut names = Vec::with_capacity(rules.plugin_extensions.len() * 2);
-    for extension in &rules.plugin_extensions {
+    for &extension in rules.plugin_extensions {
         let mut plugin = ArchiveName {
-            ext: extension.clone(),
+            ext: extension.to_owned(),
+            kind: NameKind::Plugin,
             ..archive.clone()
         };
         names.push(plugin.full_path());
@@ -539,23 +531,25 @@ pub(super) fn estimate_packed_capacity(
     check: &dyn Fn() -> Result<(), PlanningStop>,
 ) -> Result<u64, PlanningStop> {
     let mut estimate: u64 = CAPACITY_ALLOWANCE.saturating_add(dummy_allowance);
-    for source in &output.archive.files {
+    if sizes == SourceSizes::Planned {
+        estimate = estimate.saturating_add(output.archive.size().saturating_mul(2));
+    }
+    for path in output.archive.files() {
         check()?;
         let size = match sizes {
-            SourceSizes::Planned => source.size,
-            SourceSizes::Current => std::fs::metadata(&source.path)
+            SourceSizes::Planned => 0,
+            SourceSizes::Current => std::fs::metadata(path)
                 .map_err(|error| {
                     PlanningStop::Failed(format!(
                         "Cannot size packed source `{}`: {error}",
-                        source.path.display()
+                        path.display()
                     ))
                 })?
                 .len(),
         };
-        let name = source
-            .path
+        let name = path
             .strip_prefix(&output.mod_root)
-            .unwrap_or(&source.path)
+            .unwrap_or(path)
             .to_string_lossy()
             .len() as u64;
         let overhead = CAPACITY_ALLOWANCE.saturating_add(name.saturating_mul(3));
@@ -569,13 +563,13 @@ pub(super) fn estimate_packed_capacity(
 /// in ordinal order, and the groups ordered by their first name. Empty on any
 /// case-insensitive directory, which cannot hold two such names.
 ///
-/// The names are read from the directory itself rather than from the
-/// packer's parsed names, which re-render a counter and drop its leading
-/// zeros, so two different files never look alike.
+/// The names are read from the directory itself rather than from parsed
+/// [`ArchiveName`]s, which re-render a counter and drop its leading zeros, so
+/// two different files never look alike.
 ///
 /// # Errors
 /// `root` cannot be listed.
-fn case_twins(root: &Path, rules: &ArchiveNamingRules) -> std::io::Result<Vec<Vec<String>>> {
+fn case_twins(root: &Path, rules: &ArchiveRules) -> std::io::Result<Vec<Vec<String>>> {
     let recognised = |name: &str| {
         let extension = name.rfind('.').map_or("", |dot| &name[dot..]);
         rules.extension.eq_ignore_ascii_case(extension)

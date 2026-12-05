@@ -6,7 +6,7 @@ mod common;
 
 use std::num::NonZeroU64;
 
-use cao_archive::Game;
+use cao_archive_rules::Game;
 use cao_gui::ui::{MeshesTab, TexturesTab};
 use cao_profiles::ArchiveSize;
 use cao_profiles::{

@@ -136,7 +136,7 @@ pub fn junction(link: &Path, target: &Path) {
 /// The provider most scenarios use: the SSE-like profile, with a fresh
 /// default [`ScriptedToolset`] for each run, whose Asset attempts succeed
 /// with no mutation while Archive extraction and Archive Finalization are
-/// core's own over the fake reader, packer and probes.
+/// core's own over the fake reader, writer and probes.
 pub fn test_configuration() -> Arc<ToolsetConfiguration> {
     toolset_configuration(Arc::new(ScriptedToolset::default()))
 }

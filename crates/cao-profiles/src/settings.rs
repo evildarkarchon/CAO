@@ -1,7 +1,7 @@
 //! The settings model of a profile's `profile.ini`: the game it targets and what
 //! each Asset Kind may do under it.
 
-use cao_archive::Game;
+use cao_archive_rules::Game;
 
 use crate::archive_size::ArchiveSize;
 use crate::closed::{self, ClosedSet};
@@ -10,12 +10,12 @@ use crate::ini::{IniFile, Value};
 use crate::mesh::{MeshFileVersion, MeshStreamVersion, MeshUserVersion};
 use crate::texture::{TextureFormat, UnwantedFormat};
 
-/// The games a Profile may name in `[BSA] bsaGame`, as `cao-archive` names
-/// them, numbered as bethutil's `btu::Game` numbers them, so files stay
-/// readable by older builds.
+/// The games a Profile may name in `[BSA] bsaGame`, mapped to
+/// [`cao_archive_rules::Game`] using the profile INI numbering (3 = TES5,
+/// 4 = SSE, 5 = FO4).
 ///
-/// Only these three exist because `cao-archive` has Archive Rules only for
-/// them; any other number is refused rather than packed by another game's
+/// Only these three exist because `cao-archive-rules` has Archive Rules only
+/// for them; any other number is refused rather than packed by another game's
 /// rules. `bsaGame` keeps its own read and error
 /// ([`ProfileError::UnsupportedBsaGame`]) rather than [`closed::read`]'s.
 impl ClosedSet for Game {
@@ -48,7 +48,7 @@ fn read_game(value: &Value) -> Result<Game, ProfileError> {
     }
 }
 
-/// A profile's `profile.ini`: the per-game settings C++ held in `Profiles`.
+/// A profile's `profile.ini`: the per-game settings for a profile.
 ///
 /// Bools read with `QVariant`'s conversions, so a missing one is `false`, never a
 /// default, and a missing maximum Archive size is not given; a Mesh Target axis and the Texture format are
@@ -64,9 +64,9 @@ pub struct ProfileSettings {
     /// (`[BSA] maxBsaUncompressedSize`), or not given when the key is missing.
     /// The packer groups files by it, as the Profile's Archive Limit, never
     /// past the game's Archive Size Cap; a size not given takes the game's
-    /// default. Those rules live in `cao-archive` (`Settings::for_profile`,
-    /// which takes [`ArchiveSize::requested`]), so the composition root
-    /// applies them.
+    /// default. Those rules live in `cao-archive-rules`
+    /// (`ArchiveRules::for_profile`, which takes [`ArchiveSize::requested`]),
+    /// so the composition root applies them.
     pub max_bsa_uncompressed_size: ArchiveSize,
     /// The game whose archive naming, versions and Loading Plugin rules apply
     /// (`[BSA] bsaGame`).

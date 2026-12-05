@@ -1,9 +1,9 @@
 //! The shipped `profiles/` loading into the options and settings model, and the
-//! model saving back the way C++ CAO saves it.
+//! model saving back cleanly.
 
 mod common;
 
-use cao_archive::Game;
+use cao_archive_rules::Game;
 use cao_profiles::{
     CommonSettings, FormatErrorKind, IniFile, MeshFileVersion, MeshStreamVersion, MeshUserVersion,
     OptimizationMode, Options, ProfileError, ProfileSettings, Profiles, TextureFormat,
@@ -41,7 +41,7 @@ fn the_shipped_tes5_profile_loads_into_the_settings_model() {
 }
 
 #[test]
-fn bsa_game_3_4_and_5_read_as_cao_archives_tes5_sse_and_fo4() {
+fn bsa_game_3_4_and_5_read_as_tes5_sse_and_fo4() {
     for (text, game) in [("3", Game::Tes5), ("4", Game::Sse), ("5", Game::Fo4)] {
         // A Mesh Target and Texture format too, whose missing keys would make the
         // Profile unreadable.
@@ -63,9 +63,9 @@ fn bsa_game_3_4_and_5_read_as_cao_archives_tes5_sse_and_fo4() {
 
 #[test]
 fn any_other_bsa_game_makes_the_profile_unreadable_naming_the_value() {
-    // CAO has Archive Rules only for these three games, so bethutil's other
-    // numbers (TES3 is 0, which text also reads as; TES4 1; FNV 2) and any
-    // other number are refused rather than packed by another game's rules.
+    // CAO has Archive Rules only for TES5 (3), SSE (4), and FO4 (5), so any
+    // other value (including 0, which non-numeric text also parses as) is
+    // refused rather than packed by another game's rules.
     for text in ["0", "1", "2", "6", "-4", "SSE", "4.0"] {
         let ini = IniFile::parse(format!("[BSA]\r\nbsaGame={text}\r\n").as_bytes());
 

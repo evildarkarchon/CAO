@@ -14,7 +14,7 @@
 
 use std::num::NonZeroU64;
 
-use cao_archive::Game;
+use cao_archive_rules::Game;
 use cao_core::admission::Admission;
 use cao_gui_ui::{AnimationsTab, BsaTab, MainWindow, MeshesTab, TexturesTab};
 use cao_optimizers::run_request::WorkGroup;

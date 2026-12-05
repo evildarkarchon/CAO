@@ -18,16 +18,16 @@ use cao_core::execution::{AssetExecutionFailure, AssetExecutionResult, MutationS
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{
     ArchiveExtractionFailure, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
-    ArchiveNameKind, CancellationToken, ModSelection, OptimizationRunResult,
-    RunConfigurationProvider, RunDiagnostic, RunDiagnosticCode, RunFailureCode, RunOutcome,
-    RunPhase, RunPhaseRecord, RunPhaseStatus, RunRequest, RunToolset, SelectedProfile,
+    CancellationToken, ModSelection, OptimizationRunResult, RunConfigurationProvider,
+    RunDiagnostic, RunDiagnosticCode, RunFailureCode, RunOutcome, RunPhase, RunPhaseRecord,
+    RunPhaseStatus, RunRequest, RunToolset, SelectedProfile,
 };
 use cao_core::test_support::{
-    CallbackConfiguration, CountingCleanup, FakeArchivePacker, FakeArchiveReader,
+    CallbackConfiguration, CountingCleanup, FakeArchiveReader, FakeArchiveWriter,
     FakeBackendFactory, FixedConfiguration, Observed, RecordingSink, ScriptedToolset,
     ToolsetConfiguration, entry, execute_run, sse_profile, write_archive,
 };
-use cao_core::{CompletedMutation, Error, OperationFailure};
+use cao_core::{CompletedMutation, Error};
 use common::{canonical, request, scratch_dir, snapshot_tree, write_tree};
 
 /// Executes `request` through `configuration`, observing every fact through
@@ -81,7 +81,7 @@ fn an_apply_run_through_a_toolset_traverses_every_phase_and_succeeds() {
     let finalization = result.archive_finalization().unwrap();
     assert!(finalization.attempts.is_empty(), "{finalization:?}");
     assert!(finalization.mutations.is_empty(), "{finalization:?}");
-    assert!(toolset.packer.writes().is_empty());
+    assert!(toolset.writer.writes().is_empty());
     assert_eq!(cleanup.passes, 1);
 }
 
@@ -203,9 +203,9 @@ fn a_dry_run_through_a_toolset_never_extracts_or_finalizes() {
         [root.join("textures").join("loose.dds")]
     );
 
-    // Archive Finalization plans its outputs through the packer's planning
-    // seams and stops: it never packs, commits, maintains a Loading Plugin
-    // or prunes.
+    // Archive Finalization plans its outputs in-process using Archive Rules
+    // and stops: it never writes, commits, maintains a Loading Plugin or
+    // prunes.
     assert!(result.archive_finalization().is_none());
     assert_eq!(
         result.phase(RunPhase::ArchiveFinalization),
@@ -215,19 +215,7 @@ fn a_dry_run_through_a_toolset_never_extracts_or_finalizes() {
         panic!("one planned output: {:?}", result.planned_archive_work());
     };
     assert_eq!(output.file_count, 1, "only the loose Texture: {output:?}");
-    assert!(
-        toolset.packer.rules_read() > 0,
-        "planning names its outputs by the packer's rules"
-    );
-    assert_eq!(
-        toolset.packer.listed_names(),
-        [
-            (root.clone(), ArchiveNameKind::Archive),
-            (root.clone(), ArchiveNameKind::Plugin)
-        ]
-    );
-    assert_eq!(toolset.packer.partitioned(), std::slice::from_ref(&root));
-    assert!(toolset.packer.writes().is_empty(), "nothing is packed");
+    assert!(toolset.writer.writes().is_empty(), "nothing is packed");
     assert!(root.join("empty").exists(), "nothing is pruned");
     assert_eq!(
         snapshot_tree(&root),
@@ -477,18 +465,18 @@ fn a_fake_backend_runs_behind_the_production_asset_attempt_adapter() {
 }
 
 /// Archive Finalization is the only layer that contains a panic of the
-/// packer: here it panics after writing the second of two outputs. That
-/// output attempt is an Unexpected Exception that forbids continuation,
+/// Archive writer: here it panics after writing the second of two outputs.
+/// That output attempt is an Unexpected Exception that forbids continuation,
 /// while the first, already committed, is kept. The run is Failed with no
 /// Run Failure, and the panicked output is never published.
 #[test]
-fn a_packer_panic_is_an_unexpected_exception_keeping_earlier_attempts() {
+fn a_writer_panic_is_an_unexpected_exception_keeping_earlier_attempts() {
     let parent = canonical(&scratch_dir("toolset-finalization-panic"));
     let (first, second) = (parent.join("mod-a"), parent.join("mod-b"));
     write_tree(&first, &["textures/a.dds"]);
     write_tree(&second, &["textures/b.dds"]);
     let toolset = Arc::new(ScriptedToolset {
-        packer: Arc::new(FakeArchivePacker::panicking_after_write_beyond(1)),
+        writer: Arc::new(FakeArchiveWriter::panicking_after_write_beyond(1)),
         ..ScriptedToolset::default()
     });
 
@@ -529,70 +517,6 @@ fn a_packer_panic_is_an_unexpected_exception_keeping_earlier_attempts() {
     assert!(second.join("textures/b.dds").exists());
 }
 
-/// Core's real Archive Finalization contains a failure of its own work
-/// outside any output attempt: here the packer's name listing panics in
-/// Loading Plugin maintenance, once planning is done. It is one phase-level
-/// Unexpected Exception that forbids continuation, so the run is Failed with
-/// no Run Failure, and nothing is packed. The Texture is a Packing Exclusion,
-/// so it is still attempted but plans no output that could commit before
-/// maintenance. A panicking volume probe is no such failure: it is an
-/// unknown volume (#592).
-#[test]
-fn an_archive_finalization_failure_outside_any_attempt_is_an_unexpected_exception() {
-    let root = canonical(&scratch_dir("toolset-finalization-unexpected"));
-    write_tree(&root, &["textures/asset.dds"]);
-    let toolset = Arc::new(ScriptedToolset {
-        // Planning lists the root's Archives and then its Plugins;
-        // maintenance's first listing panics.
-        packer: Arc::new(FakeArchivePacker::panicking_list_names_beyond(2)),
-        ..ScriptedToolset::default()
-    });
-    let configuration = ToolsetConfiguration::new(
-        sse_profile().with_packing_exclusions(vec!["textures/".to_owned()]),
-        Arc::clone(&toolset),
-    );
-
-    let result = execute(
-        &request(
-            ExecutionMode::Apply,
-            &root,
-            &[
-                RequestedWork::NativeTextureOptimization,
-                RequestedWork::ArchiveCreation,
-            ],
-        ),
-        &configuration,
-        &RecordingSink::default(),
-        &mut CountingCleanup::default(),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Failed);
-    assert!(result.failures().is_empty(), "contained by the phase");
-    assert_eq!(result.asset_attempts().len(), 1, "earlier facts are kept");
-    let finalization = result.archive_finalization().unwrap();
-    assert_eq!(
-        finalization.failure_category(),
-        Some(ArchiveFinalizationFailure::UnexpectedException)
-    );
-    assert!(!finalization.safe_to_continue);
-    assert_eq!(
-        finalization.failure.as_ref().map(OperationFailure::detail),
-        Some("the archive name listing panicked")
-    );
-    assert!(finalization.attempts.is_empty());
-    assert_eq!(
-        result
-            .phase(RunPhase::ArchiveFinalization)
-            .and_then(|record| record.progress())
-            .map(|progress| progress.total()),
-        Some(0),
-        "planning finished, with nothing to pack"
-    );
-    assert!(toolset.packer.writes().is_empty());
-    assert!(root.join("textures/asset.dds").exists());
-}
-
 #[test]
 fn a_sink_observer_can_cancel_once_the_extraction_phase_is_recorded() {
     let root = canonical(&scratch_dir("toolset-cancel-at-extraction"));
@@ -624,13 +548,13 @@ fn a_sink_observer_can_cancel_once_the_extraction_phase_is_recorded() {
     assert!(root.join("content.bsa").exists(), "nothing is extracted");
     assert!(!root.join("textures").exists(), "no entry is published");
     assert!(result.archive_finalization().is_none());
-    assert!(toolset.packer.writes().is_empty());
+    assert!(toolset.writer.writes().is_empty());
 }
 
 /// A scripted run's Toolset is built through the production constructor:
 /// extraction backs its source up, as the production default cleanup does,
 /// and the real Archive Finalization packs the extracted and Loose Assets
-/// through the scripted fake packer.
+/// through the scripted fake writer.
 #[test]
 fn an_apply_run_extracts_and_finalizes_for_real() {
     let root = canonical(&scratch_dir("toolset-core-archive-work"));
@@ -681,7 +605,7 @@ fn an_apply_run_extracts_and_finalizes_for_real() {
             .all(|attempt| attempt.succeeded())
     );
     let mut packed: Vec<_> = toolset
-        .packer
+        .writer
         .writes()
         .into_iter()
         .flat_map(|write| write.names)

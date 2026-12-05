@@ -59,7 +59,7 @@ use cao_core::run::{
     TextureChoices, TextureResizeChoice, WorkChoices, create_run_id,
 };
 use cao_core::test_support::{
-    CallbackConfiguration, CountingCleanup, FakeArchivePacker, FakeArchiveReader, FakeVolumeProbe,
+    CallbackConfiguration, CountingCleanup, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe,
     Observed, RecordingSink, ScriptedCleanup, ScriptedToolset, ToolsetConfiguration, entry,
     execute_run, sse_capabilities, sse_profile, write_archive,
 };
@@ -821,11 +821,11 @@ fn processing_and_evidence_share_the_canonical_mod_root() {
     }
 }
 
-/// A fake packer that panics once it has written an Archive to staging, so
+/// A fake writer that panics once it has written an Archive to staging, so
 /// core's Archive Finalization fails its first output attempt with an
 /// Unexpected Exception that forbids continuation.
-fn panicking_packer() -> Arc<FakeArchivePacker> {
-    Arc::new(FakeArchivePacker::panicking_after_write())
+fn panicking_writer() -> Arc<FakeArchiveWriter> {
+    Arc::new(FakeArchiveWriter::panicking_after_write())
 }
 
 /// Origin: RunExecutorTests::removedConversionRetainsModRoot (both rows). A
@@ -845,10 +845,10 @@ fn a_removed_conversion_keeps_its_attempt_after_a_later_interruption() {
         let token = CancellationToken::new();
         let staged = StagedTemporary::default();
         let toolset = ScriptedToolset {
-            packer: if cancels {
+            writer: if cancels {
                 Arc::default()
             } else {
-                panicking_packer()
+                panicking_writer()
             },
             ..ScriptedToolset::default()
         }
@@ -1080,7 +1080,7 @@ fn applicable_work_reports_its_phases_whether_or_not_there_is_anything_to_do() {
             mode == ExecutionMode::Apply,
             "{row}"
         );
-        assert!(toolset.packer.writes().is_empty(), "{row}");
+        assert!(toolset.writer.writes().is_empty(), "{row}");
         assert!(result.mutation_summaries().is_empty(), "{row}");
         // Nothing to do stages nothing, in either mode.
         assert!(!root.join(".cao-staging").exists(), "{row}");
@@ -1155,19 +1155,19 @@ fn each_work_phase_is_published_before_its_work_starts() {
     // What was last published as the packer wrote each Archive, read after
     // the run rather than asserted inside the packer.
     let published_at_write = Arc::new(Mutex::new(Vec::<Option<RunPhase>>::new()));
-    let packer = FakeArchivePacker {
+    let writer = FakeArchiveWriter {
         after_write: Some(Box::new({
             let (last_published, published_at_write) =
                 (last_published.clone(), published_at_write.clone());
             move |_| published_at_write.lock().unwrap().push(last_published())
         })),
-        ..FakeArchivePacker::default()
+        ..FakeArchiveWriter::default()
     };
     // A failed assertion in the Asset port is contained there, so it surfaces
     // as an unsafe attempt, and the run is not Succeeded.
     let toolset = Arc::new(
         ScriptedToolset {
-            packer: Arc::new(packer),
+            writer: Arc::new(writer),
             ..ScriptedToolset::default()
         }
         .with_assets(move |_, _, _| {
@@ -1567,7 +1567,7 @@ fn mixed_asset_evidence_outlives_every_service() {
         );
         assert_eq!(cleanup.passes, 1);
         staged.assert_removed();
-        (result, toolset.packer.writes())
+        (result, toolset.writer.writes())
     };
     drop(unreadable);
 
@@ -1691,7 +1691,7 @@ fn a_cancelled_finalization_keeps_its_committed_output() {
     );
     let token = CancellationToken::new();
     let staged = StagedArchiveWork::default();
-    let packer = FakeArchivePacker {
+    let writer = FakeArchiveWriter {
         after_write: Some(Box::new({
             let (token, staged, root) = (token.clone(), staged.clone(), root.clone());
             move |_| {
@@ -1699,10 +1699,10 @@ fn a_cancelled_finalization_keeps_its_committed_output() {
                 token.cancel();
             }
         })),
-        ..FakeArchivePacker::default()
+        ..FakeArchiveWriter::default()
     };
     let toolset = Arc::new(ScriptedToolset {
-        packer: Arc::new(packer),
+        writer: Arc::new(writer),
         ..ScriptedToolset::default()
     });
     let mut cleanup = CountingCleanup::default();
@@ -1718,7 +1718,7 @@ fn a_cancelled_finalization_keeps_its_committed_output() {
     );
 
     assert_eq!(
-        toolset.packer.writes().len(),
+        toolset.writer.writes().len(),
         1,
         "the second is never written"
     );
@@ -2009,8 +2009,8 @@ fn recovered_and_run_owned_staging_are_cleaned_even_after_a_later_failure() {
         let leftover = common::crashed_run_leftover(&root, "textures/texture.dds");
         let staged = StagedTemporary::default();
         let toolset = ScriptedToolset {
-            packer: if fails {
-                panicking_packer()
+            writer: if fails {
+                panicking_writer()
             } else {
                 Arc::default()
             },

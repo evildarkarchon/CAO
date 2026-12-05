@@ -100,8 +100,8 @@ impl ArchiveRunRequest {
     }
 
     /// Replaces the profile's raw Archive extension definition, such as
-    /// `.ba2` for a run over FO4's packer; discovery recognizes Archives by
-    /// it.
+    /// `.ba2` for a run over FO4's Archive Rules; discovery recognizes
+    /// Archives by it.
     pub fn with_archive_extension(self, extension: impl Into<String>) -> Self {
         Self {
             archive_extension: extension.into(),

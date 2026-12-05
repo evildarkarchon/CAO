@@ -64,7 +64,7 @@ fn a_panic_after_the_plan_reaching_the_outer_containment_keeps_the_streamed_atte
         },
     );
     let configuration = run.configuration(ScriptedToolset::default());
-    let packer = configuration.toolset.packer.clone();
+    let writer = configuration.toolset.writer.clone();
     let mut cleanup = CountingCleanup::default();
 
     let result = RunExecutor.execute_with_work(
@@ -82,7 +82,7 @@ fn a_panic_after_the_plan_reaching_the_outer_containment_keeps_the_streamed_atte
             // written; the poll before the second output is the first to
             // follow a write, so it panics between the two outputs.
             let panicking_poll = || {
-                if !packer.writes().is_empty() {
+                if !writer.writes().is_empty() {
                     panic!("the cancellation poll panicked");
                 }
                 false
@@ -129,5 +129,57 @@ fn a_panic_after_the_plan_reaching_the_outer_containment_keeps_the_streamed_atte
     // the panic was the phase's own: it escaped no further.
     assert_eq!(result.outcome(), RunOutcome::Failed);
     assert!(result.failures().is_empty(), "{:?}", result.failures());
+    assert_eq!(cleanup.passes, 1);
+}
+
+/// Cancellation observed during planning finishes the phase as cancelled
+/// without recording an output total or mutating the Mod Root.
+#[test]
+fn cancelled_planning_finishes_phase_as_cancelled_without_output_total() {
+    let root = scratch_dir("finalization-planning-cancelled").join("mod");
+    let texture = root.join("textures").join("asset.dds");
+    std::fs::create_dir_all(texture.parent().unwrap()).unwrap();
+    std::fs::write(&texture, b"source bytes").unwrap();
+    let run = ArchiveRunRequest::new(&root);
+    let configuration = run.configuration(ScriptedToolset::default());
+    let mut cleanup = CountingCleanup::default();
+
+    let result = RunExecutor.execute_with_work(
+        &run.request(),
+        RunServices {
+            safety_cleanup: &mut cleanup,
+            observations: None,
+            configuration: Some(&configuration),
+        },
+        &CancellationToken::new(),
+        create_run_id(),
+        move |preparation, choices, toolset, evidence, artifacts, _stop| {
+            let finalization = evidence.open_archive_finalization()?;
+            toolset.finalize_archives(
+                preparation,
+                &choices.archive_finalization,
+                finalization,
+                artifacts,
+                &|| true,
+            )?;
+            Ok(ControlFlow::Continue(()))
+        },
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Cancelled);
+    assert!(result.cancellation_observed());
+    assert!(
+        result
+            .phase(RunPhase::ArchiveFinalization)
+            .and_then(|record| record.progress())
+            .is_none()
+    );
+    let finalization = result
+        .archive_finalization()
+        .expect("the phase finished with a cancelled result");
+    assert!(finalization.cancelled);
+    assert_eq!(finalization.failure, None);
+    assert!(finalization.attempts.is_empty());
+    assert!(texture.exists());
     assert_eq!(cleanup.passes, 1);
 }

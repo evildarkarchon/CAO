@@ -1,16 +1,15 @@
 //! Archive Finalization against real Archives: core's phase over
-//! [`GameArchivePacker`],
+//! [`ArchiveFileWriter`](cao_optimizers::archives::ArchiveFileWriter),
 //! [`ArchiveFileReader`](cao_optimizers::archives::ArchiveFileReader) and
 //! each game's real rules, and the production wiring that runs it.
 //!
-//! These are the real-archive cases of `tests/ArchiveFinalizationTests.cpp`,
-//! each naming its origin: Loading Plugin names per game, Dummy Plugin bytes,
-//! the capacity estimate against what is really published, and FO4's DX10
-//! Textures BA2 (deviation 21). Every other scenario is ported in `cao-core`
-//! against a fake packer.
+//! These are the real-archive cases: Loading Plugin names per game, Dummy
+//! Plugin bytes, the capacity estimate against what is really published, and
+//! FO4's DX10 Textures BA2 (deviation 21). Every other scenario is tested in
+//! `cao-core` against a fake writer.
 //!
 //! Each phase scenario is a whole Apply run that requests only Archive
-//! creation, over a Toolset built from the production reader and packer and
+//! creation, over a Toolset built from the production reader and writer and
 //! a scenario's own volume probe, so the phase runs through the only
 //! interface production uses (#597). With no Archive extraction requested,
 //! every free-space sample is Archive Finalization's, and an existing
@@ -22,16 +21,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use cao_archive::{ArchiveFormat, Fo4Container, Game, ReadArchive, Settings};
+use cao_archive::{ArchiveFormat, Fo4Container, ReadArchive};
+use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::execution::MutationState;
 use cao_core::run::{
     ArchiveFinalizationChoices, ArchiveFinalizationMutationKind, ArchiveFinalizationResult,
-    ArchiveNameKind, ArchivePacker, CancellationToken, MutationKind, RunOutcome, VolumeProbe,
+    CancellationToken, MutationKind, RunOutcome, VolumeProbe,
 };
 use cao_core::test_support::ArchiveRunRequest;
-use cao_optimizers::archives::{GameArchivePacker, VolumeProbes};
+use cao_optimizers::archives::VolumeProbes;
 use cao_optimizers::composition::run_service;
-use common::archive_run::production_seams_for;
+use common::archive_run::production_seams_with_probe;
 use common::{
     app_dir, canonical, profile_options, scratch_dir, serial, start_and_wait, write, write_dds,
 };
@@ -77,14 +77,13 @@ fn finalize_probing(
     settings: ArchiveFinalizationChoices,
     capacity: Arc<dyn VolumeProbe>,
 ) -> ArchiveFinalizationResult {
-    let extension = GameArchivePacker::new(Settings::get(game))
-        .rules()
-        .extension
-        .clone();
+    let rules = ArchiveRules::get(game);
     let archive_run = ArchiveRunRequest::new(root)
-        .with_archive_extension(extension)
+        .with_archive_extension(rules.extension)
         .with_archive_finalization(settings);
-    let configuration = archive_run.seams_configuration(production_seams_for(game, capacity));
+    let configuration = archive_run
+        .seams_configuration(production_seams_with_probe(capacity))
+        .with_archive_rules(rules);
 
     let result = archive_run.execute(&configuration, None, &CancellationToken::new());
 
@@ -101,7 +100,7 @@ fn finalize_probing(
 
 /// The canonical Dummy Plugin of `game`.
 fn dummy(game: Game) -> Vec<u8> {
-    Settings::get(game).dummy_plugin.to_vec()
+    ArchiveRules::get(game).dummy_plugin.to_vec()
 }
 
 /// The size of the file at `path`.
@@ -430,45 +429,7 @@ fn quarantined_files_are_never_packed() {
     }
 }
 
-/// The names core builds render exactly as `cao-archive`'s `FilePath` does,
-/// counters, suffixes and all-digit stems included.
-#[test]
-fn core_names_render_as_file_path_does() {
-    let root = mod_root("name-rendering", "mod");
-    for name in [
-        "Plain.esp",
-        "Counted12.esm",
-        "Suffixed - Textures.esl",
-        "Suffixed - Textures3.esp",
-        "Main7 - Main.esp",
-        "2.esp",
-        "007.esm",
-        "Other - Words.esp",
-    ] {
-        write(&root, name, b"plugin");
-    }
-    for game in [Game::Tes5, Game::Sse, Game::Fo4] {
-        let settings = Settings::get(game);
-        let packer = GameArchivePacker::new(settings);
-        let mut core: Vec<_> = packer
-            .list_names(&root, ArchiveNameKind::Plugin)
-            .unwrap()
-            .into_iter()
-            .map(|name| name.full_path())
-            .collect();
-        let mut archive: Vec<_> = cao_archive::list_plugins(&root, &settings)
-            .unwrap()
-            .into_iter()
-            .map(|name| name.full_path())
-            .collect();
-        core.sort();
-        archive.sort();
-        assert_eq!(core, archive, "{game:?}");
-        assert!(!core.is_empty());
-    }
-}
-
-/// Rust-only, through the production wiring: an SSE Apply run that requests
+/// Through the production wiring: an SSE Apply run that requests
 /// Archive creation packs the Loose Assets into new Archives with a Dummy
 /// Plugin, keeps the profile's Packing Exclusions loose, deletes the packed
 /// sources and prunes the emptied folders.

@@ -55,7 +55,7 @@ use cao_core::run::{
     SourceCleanup, WorkChoices,
 };
 use cao_core::test_support::{
-    CountingCleanup, FakeArchivePacker, FakeArchiveReader, FakeEntry, FakeVolumeProbe, Observed,
+    CountingCleanup, FakeArchiveReader, FakeArchiveWriter, FakeEntry, FakeVolumeProbe, Observed,
     RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, write_archive,
 };
 use common::{canonical, junction, request, scratch_dir, snapshot_tree, write_tree};
@@ -2068,13 +2068,13 @@ fn a_contained_file_link_is_work_and_a_dangling_one_is_diagnosed() {
     assert_eq!(diagnostic.path, dangling);
 }
 
-/// A Toolset doing real Archive work whose fake packer panics once it has
+/// A Toolset doing real Archive work whose fake writer panics once it has
 /// written an Archive to staging: Archive Finalization's first output
 /// attempt then fails with an Unexpected Exception that forbids
 /// continuation, the later failure a real run can meet after extraction.
-fn with_panicking_packer() -> Arc<ScriptedToolset> {
+fn with_panicking_writer() -> Arc<ScriptedToolset> {
     Arc::new(ScriptedToolset {
-        packer: Arc::new(FakeArchivePacker::panicking_after_write()),
+        writer: Arc::new(FakeArchiveWriter::panicking_after_write()),
         ..ScriptedToolset::default()
     })
 }
@@ -2136,7 +2136,7 @@ fn discovery_diagnostics_survive_an_interruption_after_extraction() {
     if !file_symlink(&base.join("source").join("asset.dds"), &link) {
         return;
     }
-    let toolset = with_panicking_packer();
+    let toolset = with_panicking_writer();
 
     let result = execute(&extraction_then_packing(&root), &toolset);
     std::fs::remove_file(&link).unwrap();
@@ -2607,7 +2607,7 @@ fn a_committed_extraction_survives_a_later_cancellation() {
 fn a_committed_extraction_survives_a_later_interruption() {
     let root = canonical(&scratch_dir("archive-interrupted-true"));
     fixture_archive(&root.join("source.bsa"));
-    let toolset = with_panicking_packer();
+    let toolset = with_panicking_writer();
 
     let result = execute(&extraction_then_packing(&root), &toolset);
 

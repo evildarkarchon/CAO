@@ -5,7 +5,7 @@
 
 mod common;
 
-use cao_archive::Game;
+use cao_archive_rules::Game;
 use cao_profiles::{
     MeshFileVersion, MeshStreamVersion, MeshUserVersion, ProfileSettings, Profiles,
 };

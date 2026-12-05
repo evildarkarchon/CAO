@@ -16,8 +16,8 @@
 //! - [`animations`] converts LE Animations by running the app directory's
 //!   `bin/hkxcmd.exe` as a subprocess (#502).
 //! - [`backend`] is the one Asset Execution Backend over every optimizer.
-//! - [`archives`] implements core's archive reader over `cao-archive`, and the
-//!   volume probe over `cao-winfs` (#497).
+//! - [`archives`] implements core's archive reader and writer over
+//!   `cao-archive`, and the volume probe over `cao-winfs` (#497, #498).
 //! - [`profile`] is the one place a Profile becomes run facts: its Archive
 //!   Rules, its Profile Capabilities with the Archive extension those rules
 //!   write, and the backend's `TextureProfile` and Mesh Target, for Preparing

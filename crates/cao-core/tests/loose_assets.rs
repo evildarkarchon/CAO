@@ -64,6 +64,7 @@ mod common;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::execution::{
     AssetExecutionFailure, AssetExecutionResult, ExecutionFailureCategory, MutationState,
 };
@@ -75,7 +76,7 @@ use cao_core::run::{
     RunServices, create_run_id,
 };
 use cao_core::test_support::{
-    CountingCleanup, EventLog, FakeArchivePacker, FakeBackendFactory, GatedScheduler, Observed,
+    CountingCleanup, EventLog, FakeArchiveWriter, FakeBackendFactory, GatedScheduler, Observed,
     RecordingSink, ScriptedToolset, entry, write_archive,
 };
 use cao_core::{AttemptOutcome, CompletedMutation};
@@ -793,16 +794,16 @@ fn a_cancelled_finalization_is_reported() {
     // source per Archive makes two outputs.
     write_tree(&root, &["textures/native.dds", "meshes/packed.nif"]);
     let stop = CancellationToken::new();
-    let packer = FakeArchivePacker {
-        archive_limit: 20,
+    let writer = FakeArchiveWriter {
         after_write: Some(Box::new({
             let stop = stop.clone();
             move |_| stop.cancel()
         })),
-        ..FakeArchivePacker::default()
+        ..FakeArchiveWriter::default()
     };
     let toolset = Arc::new(ScriptedToolset {
-        packer: Arc::new(packer),
+        archive_rules: ArchiveRules::for_test(Game::Sse, 20, None),
+        writer: Arc::new(writer),
         ..ScriptedToolset::default()
     });
 
@@ -823,7 +824,7 @@ fn a_cancelled_finalization_is_reported() {
         panic!("only the first output is attempted: {finalization:?}");
     };
     assert_eq!(packed.outcome.mutation(), MutationState::Committed);
-    assert_eq!(toolset.packer.writes().len(), 1);
+    assert_eq!(toolset.writer.writes().len(), 1);
     assert_eq!(
         result
             .phase(RunPhase::ArchiveFinalization)
@@ -1134,15 +1135,15 @@ fn apply_publishes_diagnostics_between_execution_and_finalization() {
     let link = root.join("linked");
     junction(&link, &outside);
     let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-    let packer = FakeArchivePacker {
+    let writer = FakeArchiveWriter {
         after_write: Some(Box::new({
             let order = order.clone();
             move |_| order.lock().unwrap().push("finalize")
         })),
-        ..FakeArchivePacker::default()
+        ..FakeArchiveWriter::default()
     };
     let toolset = ScriptedToolset {
-        packer: Arc::new(packer),
+        writer: Arc::new(writer),
         ..ScriptedToolset::default()
     }
     .with_assets({
@@ -1239,7 +1240,7 @@ fn a_dry_run_leaves_the_complete_mod_tree_unchanged() {
         Some(&RunPhaseRecord::planned(RunPhase::ArchiveFinalization))
     );
     assert!(result.planned_archive_work().outputs().is_empty());
-    assert!(toolset.packer.writes().is_empty());
+    assert!(toolset.writer.writes().is_empty());
     assert_eq!(snapshot_tree(&root), before);
     assert!(root.join("empty/nested").is_dir());
     let attempts = result.asset_attempts();

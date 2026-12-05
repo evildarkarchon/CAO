@@ -135,9 +135,9 @@ pub(super) fn attempt_output(
                 let verified = catch_unwind(AssertUnwindSafe(|| {
                     progress.boundary != ArchiveFinalizationFailure::PluginCreationFailed
                         && archive_reads_back(seams, &output.archive_path)
-                        && output.archive.files[progress.removed_sources..]
+                        && output.archive.files()[progress.removed_sources..]
                             .iter()
-                            .all(|source| readable_packed_source(&source.path))
+                            .all(|source| readable_packed_source(source))
                 }));
                 // A failed verification keeps the original error and stops
                 // later attempts.
@@ -220,11 +220,11 @@ fn try_attempt(
     let mut directory_pins = SourceDirectoryPins::default();
     let mut source_pins = Vec::new();
     if plan.delete_sources {
-        source_pins.reserve(output.archive.files.len());
-        for source in &output.archive.files {
+        source_pins.reserve(output.archive.files().len());
+        for source in output.archive.files() {
             source_pins.push(
                 SourceFilePin::with_shared_directories(
-                    &source.path,
+                    source,
                     &output.mod_root,
                     &mut directory_pins,
                 )
@@ -239,7 +239,7 @@ fn try_attempt(
         .path()
         .map_err(|error| error.to_string())?
         .to_path_buf();
-    match seams.packer.write(
+    match seams.writer.write(
         &output.archive,
         plan.compress,
         &output.mod_root,

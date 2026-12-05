@@ -36,7 +36,7 @@ export global BsaTab {
     in-out property <bool> separate-incompressible: true;
     // Advanced: the Archive Limit, the maximum uncompressed size in GB, and the
     // game as an index into `games`, the Game combo's items, which Rust builds
-    // from the typed Profile model's game (`cao_archive::Game`).
+    // from the typed Profile model's game (`cao_archive_rules::Game`).
     in-out property <float> archive-limit: 1.96;
     // Whether the Profile gives a maximum size. While it gives none, Rust's
     // rules (`rules.rs`) show the default of the game in the Game combo in `archive-limit`,

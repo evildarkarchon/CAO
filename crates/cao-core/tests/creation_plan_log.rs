@@ -7,11 +7,10 @@
 
 mod common;
 
-use std::sync::Arc;
-
+use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::routing::ExecutionMode;
 use cao_core::run::{CancellationToken, RunOutcome};
-use cao_core::test_support::{ArchiveRunRequest, FakeArchivePacker, ScriptedToolset};
+use cao_core::test_support::{ArchiveRunRequest, ScriptedToolset};
 use common::capture_log;
 use common::{canonical, scratch_dir};
 use log::Level;
@@ -35,13 +34,9 @@ fn a_dry_run_logs_each_archive_and_dummy_plugin_it_would_create() {
     // Room for one mesh per Archive, so the meshes split. The Textures
     // Archive falls back to the same Dummy Plugin as the first mesh Archive,
     // which is reported once.
-    let packer = FakeArchivePacker {
-        archive_limit: 20,
-        ..FakeArchivePacker::default()
-    };
     let run = ArchiveRunRequest::new(&root).with_execution_mode(ExecutionMode::DryRun);
     let configuration = run.configuration(ScriptedToolset {
-        packer: Arc::new(packer),
+        archive_rules: ArchiveRules::for_test(Game::Sse, 20, None),
         ..ScriptedToolset::default()
     });
 

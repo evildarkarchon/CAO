@@ -1,9 +1,8 @@
-//! File-type classification by first path component, as bethutil's
-//! `get_filetype` does it (#461).
+//! File-type classification by first path component and extension.
 
 use std::path::Path;
 
-use cao_archive::{FileType, Game, Settings, file_type};
+use cao_archive_rules::{ArchiveRules, FileType, Game, file_type};
 
 const ROOT: &str = r"C:\Mods\Example";
 
@@ -12,7 +11,7 @@ fn classify(game: Game, relative: &str) -> FileType {
     file_type(
         &Path::new(ROOT).join(relative),
         Path::new(ROOT),
-        &Settings::get(game),
+        &ArchiveRules::get(game),
     )
 }
 
@@ -51,8 +50,8 @@ fn the_first_component_and_the_extension_pick_the_archive_type() {
     }
 }
 
-/// Every row of bethutil's SSE tables (`settings.hpp` at `81f882ed`), as
-/// `(extension, directory, type)`. TES5 shares them; FO4 changes two rows.
+/// Every row of the SSE classification table as `(extension, directory, type)`.
+/// TES5 shares them; FO4 changes two rows.
 const SSE_ROWS: &[(&str, &str, FileType)] = &[
     (".bgem", "materials", FileType::Standard),
     (".bgsm", "materials", FileType::Standard),
@@ -103,7 +102,7 @@ const SSE_ROWS: &[(&str, &str, FileType)] = &[
 ];
 
 #[test]
-fn every_bethutil_table_row_classifies_as_listed() {
+fn every_classification_table_row_classifies_as_listed() {
     for game in [Game::Tes5, Game::Sse, Game::Fo4] {
         for &(extension, directory, expected) in SSE_ROWS {
             // FO4 moves PNG textures into the Main BA2 (no DX10 PNGs).

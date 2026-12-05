@@ -10,6 +10,7 @@
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use cao_archive_rules::list_archives;
 use cao_winfs::{Access, Open, Share, compare_ordinal_ignore_case};
 
 use super::planning::{FinalizationOutput, FinalizationPlan, loading_plugin_names};
@@ -19,9 +20,7 @@ use super::{
 };
 use crate::OperationFailure;
 use crate::execution::MutationState;
-use crate::run::{
-    ArchiveNameKind, ArchivePacker, PublicationPolicy, PublicationState, TemporaryArtifactRegistry,
-};
+use crate::run::{PublicationPolicy, PublicationState, TemporaryArtifactRegistry};
 
 /// How strong the evidence must be before a recognized name counts as
 /// loading an Archive.
@@ -250,7 +249,7 @@ pub(super) fn ensure_output_loading_plugin(
     artifacts: &mut TemporaryArtifactRegistry,
     mutations: &mut Vec<ArchiveFinalizationMutation>,
 ) -> Result<PathBuf, String> {
-    let bytes = &plan.rules.dummy_plugin;
+    let bytes = plan.rules.dummy_plugin;
     let names = &output.loading_plugin_paths;
     let plugin = names
         .last()
@@ -319,13 +318,12 @@ pub(super) fn ensure_output_loading_plugin(
 pub(super) fn maintain_existing_loading_plugins(
     plan: &FinalizationPlan,
     root: &Path,
-    packer: &dyn ArchivePacker,
     artifacts: &mut TemporaryArtifactRegistry,
     cancelled: &dyn Fn() -> bool,
     account: &mut ArchiveFinalizationAccount,
 ) -> Result<bool, String> {
     if plan.create_dummies {
-        create_missing_dummy_plugins(plan, root, packer, artifacts, cancelled, account)
+        create_missing_dummy_plugins(plan, root, artifacts, cancelled, account)
     } else {
         Ok(true)
     }
@@ -337,14 +335,11 @@ pub(super) fn maintain_existing_loading_plugins(
 fn create_missing_dummy_plugins(
     plan: &FinalizationPlan,
     root: &Path,
-    packer: &dyn ArchivePacker,
     artifacts: &mut TemporaryArtifactRegistry,
     cancelled: &dyn Fn() -> bool,
     account: &mut ArchiveFinalizationAccount,
 ) -> Result<bool, String> {
-    let archives = packer
-        .list_names(root, ArchiveNameKind::Archive)
-        .map_err(|error| error.to_string())?;
+    let archives = list_archives(root, &plan.rules).map_err(|error| error.to_string())?;
     for archive in archives {
         if cancelled() {
             account.cancelled = true;
@@ -365,7 +360,7 @@ fn create_missing_dummy_plugins(
                 artifacts,
                 root,
                 destination,
-                &plan.rules.dummy_plugin,
+                plan.rules.dummy_plugin,
                 &mut account.mutations,
             )
             .map(Some)

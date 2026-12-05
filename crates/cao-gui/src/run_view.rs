@@ -10,12 +10,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use cao_archive_rules::ArchiveType;
 use cao_core::routing::SkipReason;
 use cao_core::run::{
-    ByteSize, MutationKind, OptimizationRunResult, OutputPlanBasis, PackedArchiveKind,
-    PhaseSkipReason, PlannedArchiveWork, PlannedOutputArchive, RunDiagnostic,
-    RunDiagnosticSeverity, RunEvent, RunEventPayload, RunFailure, RunId, RunOutcome, RunPhase,
-    RunPhaseStatus, RunProgress,
+    ByteSize, MutationKind, OptimizationRunResult, OutputPlanBasis, PhaseSkipReason,
+    PlannedArchiveWork, PlannedOutputArchive, RunDiagnostic, RunDiagnosticSeverity, RunEvent,
+    RunEventPayload, RunFailure, RunId, RunOutcome, RunPhase, RunPhaseStatus, RunProgress,
 };
 
 /// Presentation facts copied from one run's ordered events.
@@ -419,10 +419,10 @@ fn append_planned_creation(details: &mut Vec<String>, work: &PlannedArchiveWork)
 
 /// Names what a planned output Archive would hold, as the detail rows
 /// spell it.
-fn packed_kind_name(kind: PackedArchiveKind) -> &'static str {
+fn packed_kind_name(kind: ArchiveType) -> &'static str {
     match kind {
-        PackedArchiveKind::Standard => "Standard",
-        PackedArchiveKind::Incompressible => "Incompressible",
-        PackedArchiveKind::Textures => "Textures",
+        ArchiveType::Standard => "Standard",
+        ArchiveType::Incompressible => "Incompressible",
+        ArchiveType::Textures => "Textures",
     }
 }

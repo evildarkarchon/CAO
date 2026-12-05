@@ -25,6 +25,8 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use cao_archive_rules::ArchiveType;
+
 use super::MutableRunEvidence;
 use crate::Error;
 use crate::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
@@ -36,10 +38,10 @@ use crate::run::{
     ArchiveDiscoveryEvidence, ArchiveExtractionFailure, ArchiveExtractionResult,
     ArchiveFinalizationAccount, ArchiveFinalizationAttempt, ArchiveFinalizationFailure,
     ArchiveFinalizationMutation, ArchiveFinalizationMutationKind, ArchiveFinalizationResult,
-    ArchivePrecedence, MutationKind, OptimizationRunResult, OutputPlanBasis, PackedArchiveKind,
-    PhaseSkipReason, PlannedArchiveExtraction, PlannedOutputArchive, RoutedAssetAttempt,
-    RunDiagnostic, RunDiagnosticCode, RunEvidence, RunFailure, RunFailureCode, RunOutcome,
-    RunPhase, RunPhaseRecord, RunPhaseStatus, RunPreparation, RunProgress, SelectedProfile,
+    ArchivePrecedence, MutationKind, OptimizationRunResult, OutputPlanBasis, PhaseSkipReason,
+    PlannedArchiveExtraction, PlannedOutputArchive, RoutedAssetAttempt, RunDiagnostic,
+    RunDiagnosticCode, RunEvidence, RunFailure, RunFailureCode, RunOutcome, RunPhase,
+    RunPhaseRecord, RunPhaseStatus, RunPreparation, RunProgress, SelectedProfile,
 };
 use crate::test_support::{Observed, RecordingSink, sse_capabilities, sse_profile};
 use crate::{AttemptOutcome, CompletedMutation, OperationFailure};
@@ -1720,7 +1722,7 @@ fn planned_output(archive: &str, mod_root: &str, plugin: Option<&str>) -> Planne
     PlannedOutputArchive {
         archive_path: archive.into(),
         mod_root: mod_root.into(),
-        kind: PackedArchiveKind::Textures,
+        kind: ArchiveType::Textures,
         file_count: 5,
         total_bytes: 1024,
         dummy_plugin_path: plugin.map(PathBuf::from),

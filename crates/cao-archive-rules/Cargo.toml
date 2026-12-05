@@ -1,0 +1,25 @@
+[package]
+name = "cao-archive-rules"
+description = "Per-game archive rules, file classification, naming, and split/merge planning for CAO."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[features]
+# `ArchiveRules::for_test`, which sets an Archive Size Cap no game has, so
+# tests can reach the cap with small files. Enable it only from
+# `[dev-dependencies]`, so no caller can skip a game's cap in a release build.
+test-support = []
+
+[dev-dependencies]
+# Enables `test-support` for this crate's own integration tests; Cargo
+# unifies the feature onto the library those tests link.
+cao-archive-rules = { workspace = true, features = ["test-support"] }

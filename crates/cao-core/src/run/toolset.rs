@@ -1,15 +1,15 @@
-//! The Run Toolset: the Asset attempt port and Archive seams one Optimization
-//! Run's work goes through, built by Preparing from the same profile read as
-//! its Routing Policy.
+//! The Run Toolset: the Asset attempt port, Archive seams and Archive Rules
+//! one Optimization Run's work goes through, built by Preparing from the same
+//! profile read as its Routing Policy.
 //!
 //! The configuration provider returns a [`RunToolset`] beside the
 //! [`SelectedProfile`](crate::run::SelectedProfile), built through
-//! [`RunToolset::new`] from the Asset attempt port and the run's
-//! [`ArchiveSeams`]. Core runs Archive extraction and Archive Finalization
-//! over those seams, so one reader serves discovery, extraction and
-//! finalization by construction. The Toolset carries no Work Choices: the
-//! Run Executor hands extraction and Archive Finalization their choices from
-//! the run's Run Request.
+//! [`RunToolset::new`] from the Asset attempt port, the run's
+//! [`ArchiveSeams`] and its [`ArchiveRules`]. Core runs Archive extraction
+//! and Archive Finalization over those seams, so one reader serves discovery,
+//! extraction and finalization by construction. The Toolset carries no Work
+//! Choices: the Run Executor hands extraction and Archive Finalization their
+//! choices from the run's Run Request.
 //!
 //! The Toolset is the only way to the Archive work. The Run Executor reaches
 //! it through crate-private steps, in phase order: Archive discovery's
@@ -17,20 +17,20 @@
 //! Archive ([`RunToolset::extract_archive`]) and Archive Finalization
 //! ([`RunToolset::finalize_archives`]), or, in a Dry Run, its planning-only
 //! step ([`RunToolset::plan_archive_creation`]). Each calls a crate-private
-//! work function over the seams and the run's Capacity Check. The executor
-//! keeps every Run Evidence write except Archive Finalization's, which writes
-//! only its own phase, through the phase handle the executor opens and hands
-//! it; the planning-only step writes none.
+//! work function over the seams, the Archive Rules and the run's Capacity
+//! Check. The executor keeps every Run Evidence write except Archive
+//! Finalization's, which writes only its own phase, through the phase handle
+//! the executor opens and hands it; the planning-only step writes none.
 //!
 //! The Run Executor runs every work phase over it: Archive discovery and the
 //! Capacity Check through the Archive reader and the volume probe, then, in
 //! Apply, Archive extraction over the reader and the Capacity Check for each
 //! planned Archive, one [`AssetAttemptPort`] call per Routed Asset, and, in
-//! Apply, Archive Finalization over the packer, reader and the Capacity Check,
-//! or, in Dry Run, the planning of its outputs over the packer's planning
-//! seams. A Dry Run calls only the read and planning seams
-//! (`ArchiveReader::list_entries`, the volume probe for its Capacity Check,
-//! and `ArchivePacker::rules`, `list_names` and `partition`).
+//! Apply, Archive Finalization over the writer, reader, Archive Rules and the
+//! Capacity Check, or, in Dry Run, the planning of its outputs in-process
+//! using the Archive Rules and the Capacity Check. A Dry Run calls only the
+//! read seams (`ArchiveReader::list_entries` and the volume probe for its
+//! Capacity Check), never extraction, `ArchiveWriter::write` or a commit.
 //! Observation goes only through the Run Observation Sink and cancellation
 //! only through the run's token.
 //!
@@ -55,6 +55,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use cao_archive_rules::ArchiveRules;
+
 use crate::Error;
 use crate::execution::AssetExecutionResult;
 use crate::routing::{ExecutionMode, RoutedAsset};
@@ -63,7 +65,7 @@ use crate::run::capacity::{CapacityCheck, FrozenVolumes};
 use crate::run::finalization::{self, CreationPlanning};
 use crate::run::{
     ArchiveExtractionPlan, ArchiveExtractionResult, ArchiveFinalizationChoices,
-    ArchiveFinalizationHandle, ArchivePacker, ArchivePrecedence, ArchiveReader, CancellationToken,
+    ArchiveFinalizationHandle, ArchivePrecedence, ArchiveReader, ArchiveWriter, CancellationToken,
     RunDiagnostic, RunPreparation, SourceCleanup, TemporaryArtifactRegistry, VolumeProbe,
 };
 
@@ -99,7 +101,7 @@ pub trait AssetAttemptPort {
 }
 
 /// The Archive seams one Optimization Run's Archive work goes through: the
-/// lower seams core assembles extraction and Archive Finalization over.
+/// lower I/O seams core assembles extraction and Archive Finalization over.
 ///
 /// The one `reader` serves Archive discovery, extraction and Archive
 /// Finalization for the whole run.
@@ -113,19 +115,18 @@ pub struct ArchiveSeams {
     /// samples it directly, so every check groups Mod Roots by the volume
     /// identities the run froze.
     pub volume_probe: Arc<dyn VolumeProbe>,
-    /// Packs Loose Assets into Archives during Archive Finalization.
-    pub packer: Arc<dyn ArchivePacker>,
+    /// Writes planned Archives during Archive Finalization.
+    pub writer: Arc<dyn ArchiveWriter>,
 }
 
-/// The Asset attempt port and Archive seams one Optimization Run's work goes
-/// through, built by Preparing from the same profile read as its Routing
-/// Policy.
+/// The Asset attempt port, Archive seams and Archive Rules one Optimization
+/// Run's work goes through, built by Preparing from the same profile read as
+/// its Routing Policy.
 ///
 /// It is owned by the run for its whole traversal and used only on the Run
-/// Worker, so its ports need not be `Send`. A Dry Run calls only the read and
-/// planning seams (`ArchiveReader::list_entries`, the volume probe for its
-/// Capacity Check, and `ArchivePacker::rules`, `list_names` and `partition`),
-/// never extraction, `write` or a commit.
+/// Worker, so its ports need not be `Send`. A Dry Run calls only the read
+/// seams (`ArchiveReader::list_entries` and the volume probe for its Capacity
+/// Check), never extraction, `ArchiveWriter::write` or a commit.
 ///
 /// Its fields are private: every Toolset is built by [`RunToolset::new`],
 /// so its single reader serves Archive discovery, extraction and Archive
@@ -136,6 +137,8 @@ pub struct RunToolset {
     /// The seams core assembles Archive discovery, extraction and Archive
     /// Finalization over.
     seams: ArchiveSeams,
+    /// The game's Archive Rules (classification, naming, splitting and merging).
+    archive_rules: ArchiveRules,
     /// The volume identities every Capacity Check of the run shares, so each
     /// Mod Root's volume is looked up at most once per run.
     volumes: FrozenVolumes,
@@ -146,8 +149,8 @@ pub struct RunToolset {
 
 impl RunToolset {
     /// A Run Toolset of a run in `mode`, the Run Request's Execution Mode,
-    /// whose Asset attempts go through `asset_attempt` and whose Archive work
-    /// core assembles over `seams`.
+    /// whose Asset attempts go through `asset_attempt`, whose Archive I/O
+    /// goes through `seams`, and whose Archive planning uses `archive_rules`.
     ///
     /// `mode` must be the Execution Mode of the Run Request the Toolset is
     /// loaded for: every Capacity Check of the run is built with it, and so
@@ -157,18 +160,20 @@ impl RunToolset {
     /// The Run Executor extracts each planned Archive over the seams' reader
     /// and the run's Capacity Check with the Run Request's Archive extraction
     /// choice, logging each success to the Application Log, and runs Archive
-    /// Finalization over the packer, reader and the run's Capacity Check with
-    /// the Run Request's Archive Finalization choices. The seams' single
-    /// reader therefore serves Archive discovery, extraction and finalization
-    /// alike.
+    /// Finalization over the writer, reader, Archive Rules and the run's
+    /// Capacity Check with the Run Request's Archive Finalization choices.
+    /// The seams' single reader therefore serves Archive discovery,
+    /// extraction and finalization alike.
     pub fn new(
         asset_attempt: Box<dyn AssetAttemptPort>,
         seams: ArchiveSeams,
+        archive_rules: ArchiveRules,
         mode: ExecutionMode,
     ) -> Self {
         Self {
             asset_attempt,
             seams,
+            archive_rules,
             volumes: FrozenVolumes::default(),
             mode,
         }
@@ -239,9 +244,8 @@ impl RunToolset {
             artifacts,
         );
         if attempt.succeeded() {
-            // The Application Log line C++ `BSAOptimizer::extract` wrote. It
-            // is logged from this module so its module path, which the debug
-            // Application Log layout prints, stays `cao_core::run::toolset`.
+            // Logged from this module so the debug Application Log layout
+            // records `cao_core::run::toolset`.
             log::info!(
                 "BSA successfully extracted: {}",
                 plan.archive_path.display()
@@ -251,9 +255,10 @@ impl RunToolset {
     }
 
     /// Runs Archive Finalization with [`finalization::finalize_archives`]
-    /// over the seams and the run's Capacity Check with `choices`, the Run
-    /// Request's Archive Finalization choices, handing it `phase`, the
-    /// just-opened Archive Finalization phase, which it plans and finishes.
+    /// over the seams, the run's Archive Rules and Capacity Check with
+    /// `choices`, the Run Request's Archive Finalization choices, handing it
+    /// `phase`, the just-opened Archive Finalization phase, which it plans
+    /// and finishes.
     ///
     /// Archive Finalization contains its own panics as an Unexpected
     /// Exception, so callers need no second layer.
@@ -271,6 +276,7 @@ impl RunToolset {
     ) -> Result<(), Error> {
         finalization::finalize_archives(
             &self.seams,
+            &self.archive_rules,
             &self.capacity_check(),
             choices,
             preparation,
@@ -281,15 +287,14 @@ impl RunToolset {
     }
 
     /// Plans a Dry Run's Archive creation with
-    /// [`finalization::plan_archive_creation`] over the seams' packer with
-    /// `choices`, the Run Request's Archive Finalization choices: the
+    /// [`finalization::plan_archive_creation`] using the run's Archive Rules
+    /// and `choices`, the Run Request's Archive Finalization choices: the
     /// planning-only step a Dry Run takes in place of
     /// [`Self::finalize_archives`].
     ///
-    /// It reaches only the packer's `rules`, `list_names` and `partition`,
-    /// never `write` or a commit, and needs no phase handle: the caller
-    /// records the Planned phase and the plan. Planning panics are contained
-    /// and returned as a failed plan.
+    /// It never calls `ArchiveWriter::write` or commits anything, and needs no
+    /// phase handle: the caller records the Planned phase and the plan.
+    /// Planning panics are contained and returned as a failed plan.
     ///
     /// The plan carries the warning, if any, of a shortage the Apply run's
     /// Capacity Check would fail its Archive creation on, found through the
@@ -302,7 +307,7 @@ impl RunToolset {
         cancelled: &dyn Fn() -> bool,
     ) -> CreationPlanning {
         finalization::plan_archive_creation(
-            &self.seams,
+            &self.archive_rules,
             &self.capacity_check(),
             choices,
             preparation,

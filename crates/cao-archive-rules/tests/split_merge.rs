@@ -1,19 +1,18 @@
 //! Splitting a Mod Root's sources into Archives (strict `>`, an Asset past the
-//! Archive Limit packed alone) and merging the open partitions (strict `<`, as
-//! bethutil's `merge` does) (#461, #628).
+//! Archive Limit packed alone) and merging the open partitions (strict `<`).
 
 use std::path::Path;
 
-use cao_archive::{
-    ArchiveData, ArchiveError, ArchiveType, ArchiveVersion, Game, MergeSettings, PackSource,
-    Settings, SplitArchives,
+use cao_archive_rules::{
+    ArchiveData, ArchiveRules, ArchiveRulesError, ArchiveType, ArchiveVersion, Game, MergeSettings,
+    PackSource, SplitArchives,
 };
 
 const ROOT: &str = r"C:\Mods\Example";
 
 /// `game`'s rules with a 100-byte Archive Limit, so boundaries are easy to reach.
-fn small(game: Game) -> Settings {
-    Settings::for_profile(game, Some(100))
+fn small(game: Game) -> ArchiveRules {
+    ArchiveRules::for_profile(game, Some(100))
 }
 
 fn source(relative: &str, size: u64) -> PackSource {
@@ -23,8 +22,8 @@ fn source(relative: &str, size: u64) -> PackSource {
     }
 }
 
-fn split(settings: &Settings, sources: Vec<PackSource>) -> SplitArchives {
-    SplitArchives::split(Path::new(ROOT), sources, settings).unwrap()
+fn split(rules: &ArchiveRules, sources: Vec<PackSource>) -> SplitArchives {
+    SplitArchives::split(Path::new(ROOT), sources, rules).unwrap()
 }
 
 /// Each Archive as its type and its files relative to [`ROOT`].
@@ -139,7 +138,7 @@ fn a_skyrim_asset_of_1_gib_or_more_within_the_cap_is_planned_alone() {
     const SIZE: u64 = 3 << 29; // 1.5 GiB
     for game in [Game::Tes5, Game::Sse] {
         let archives = split(
-            &Settings::for_profile(game, None),
+            &ArchiveRules::for_profile(game, None),
             vec![source(r"meshes\big.nif", SIZE)],
         )
         .merge(NO_MERGE);
@@ -158,15 +157,15 @@ fn an_asset_past_a_bsas_size_cap_is_an_error_naming_the_cap() {
     // the Archive Limit but packs alone; a 1000-byte one cannot fit even an
     // Archive of its own once the BSA's header and records are counted.
     for game in [Game::Tes5, Game::Sse] {
-        let settings = Settings::for_test(game, 100, Some(1000));
+        let rules = ArchiveRules::for_test(game, 100, Some(1000));
         let error = SplitArchives::split(
             Path::new(ROOT),
             vec![source(r"meshes\a.nif", 150), source(r"meshes\b.nif", 1000)],
-            &settings,
+            &rules,
         )
         .unwrap_err();
         let message = error.to_string();
-        let ArchiveError::AssetTooLarge { path, size, cap } = error else {
+        let ArchiveRulesError::AssetTooLarge { path, size, cap } = error else {
             panic!("expected AssetTooLarge, got {error:?}");
         };
         assert_eq!(path, Path::new(ROOT).join(r"meshes\b.nif"), "{game:?}");
@@ -222,7 +221,7 @@ fn sources_are_sorted_before_splitting() {
 #[test]
 fn sorting_is_by_component_then_by_utf16_code_unit() {
     let archives = split(
-        &Settings::get(Game::Sse),
+        &ArchiveRules::get(Game::Sse),
         vec![
             source("meshes\\a-b.nif", 1),
             source("meshes\\a\\b.nif", 1),
@@ -233,7 +232,7 @@ fn sorting_is_by_component_then_by_utf16_code_unit() {
     .merge(NO_MERGE);
     // `a` is a prefix of `a-b`, so the directory sorts first even though `-` is
     // below `\`. U+1F600 is a surrogate pair (0xD83D...) and sorts below U+FF5E
-    // in UTF-16, as MSVC's `path` compares, though not in code point order.
+    // in UTF-16 code-unit order.
     assert_eq!(
         layout(&archives),
         [(
@@ -250,9 +249,9 @@ fn sorting_is_by_component_then_by_utf16_code_unit() {
 
 #[test]
 fn each_type_fills_its_own_partition_and_loose_files_are_skipped() {
-    let sets = small(Game::Sse);
+    let rules = small(Game::Sse);
     let archives = split(
-        &sets,
+        &rules,
         vec![
             source(r"meshes\a.nif", 10),
             source(r"sound\a.wav", 10),
@@ -282,7 +281,7 @@ fn partitions_take_the_games_versions() {
         ]
     };
     let versions = |game| -> Vec<_> {
-        split(&Settings::get(game), sources())
+        split(&ArchiveRules::get(game), sources())
             .merge(NO_MERGE)
             .iter()
             .map(ArchiveData::version)
@@ -293,15 +292,15 @@ fn partitions_take_the_games_versions() {
     assert_eq!(versions(Game::Sse), [Sse, Sse, Sse]);
     assert_eq!(versions(Game::Fo4), [Fo4, Fo4, Fo4Dx]);
     assert_eq!(
-        split(&Settings::get(Game::Fo4), sources()).merge(NO_MERGE)[0].archive_limit(),
+        split(&ArchiveRules::get(Game::Fo4), sources()).merge(NO_MERGE)[0].archive_limit(),
         4_194_304_000
     );
 }
 
 /// `game`'s rules with a roomy 1000-byte limit and a `cap`-byte size cap, so
 /// only the cap, which counts the written layout, can split or block a merge.
-fn capped(game: Game, cap: u64) -> Settings {
-    Settings::for_test(game, 1000, Some(cap))
+fn capped(game: Game, cap: u64) -> ArchiveRules {
+    ArchiveRules::for_test(game, 1000, Some(cap))
 }
 
 #[test]
@@ -402,7 +401,6 @@ fn incompressible_merges_only_when_the_total_is_strictly_under_the_limit() {
 
 /// A mod with no sound, strings or scripts has nothing incompressible to
 /// merge, so its Standard Archive stays Standard and is compressed as asked.
-/// bethutil merged the empty partition too, and `+=` took its type (BE-5).
 #[test]
 fn merging_an_empty_incompressible_partition_keeps_standard_compressible() {
     let archives =
@@ -435,8 +433,7 @@ fn textures_merge_only_when_the_total_is_strictly_under_the_limit() {
     )
     .merge(merge);
     // A merged Archive keeps Standard's type and version: FO4 puts the DDS into
-    // the GNRL Main BA2. Archive Finalization never asks for this under FO4
-    // (deviation 21, core side), so the bethutil rule stays as it was.
+    // the GNRL Main BA2 when callers explicitly ask for texture merging.
     assert_eq!(
         layout(&under),
         [(

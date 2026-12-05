@@ -83,11 +83,10 @@ pub struct ScanCancelled;
 /// `selection`, the selected folder.
 ///
 /// A plugin is a file whose name ends, in any case, in one of
-/// `plugin_extensions` (each with its dot, as `cao-archive`'s per-game tables
-/// list them). The walk skips the `.cao-staging` namespace (deviation 17) and
-/// does not follow directory links or junctions, as Qt's `QDirIterator`
-/// without `FollowSymlinks` did not; a folder it cannot read is passed over.
-/// An empty `custom` is logged as C++ logged it.
+/// `plugin_extensions` (each with its dot, as `cao-archive-rules`'s per-game
+/// tables list them). The walk skips the `.cao-staging` namespace (deviation
+/// 17) and does not follow directory links or junctions; a folder it cannot
+/// read is passed over. An empty `custom` is logged.
 ///
 /// # Errors
 /// [`ScanCancelled`] as soon as `cancelled` reports true; it is polled for

@@ -1,9 +1,8 @@
-//! The 49-byte Dummy Plugins against bethutil's `btu::bsa::dummy` arrays at
-//! `81f882ed`, as the #461 research note transcribes them.
+//! The 49-byte canonical Dummy Plugins for TES5, SSE, and FO4.
 
-use cao_archive::{Game, Settings};
+use cao_archive_rules::{ArchiveRules, Game};
 
-/// Parses the space-separated hex the research note uses.
+/// Parses space-separated hex bytes.
 fn hex(text: &str) -> Vec<u8> {
     text.split_whitespace()
         .map(|byte| u8::from_str_radix(byte, 16).unwrap())
@@ -16,8 +15,8 @@ fn record_flags(plugin: &[u8]) -> u32 {
 }
 
 #[test]
-fn tes5_dummy_matches_bethutil_and_is_not_light() {
-    let dummy = Settings::get(Game::Tes5).dummy_plugin;
+fn tes5_dummy_has_expected_header_and_is_not_light() {
+    let dummy = ArchiveRules::get(Game::Tes5).dummy_plugin;
     assert_eq!(
         dummy.as_slice(),
         hex(
@@ -29,8 +28,8 @@ fn tes5_dummy_matches_bethutil_and_is_not_light() {
 }
 
 #[test]
-fn sse_dummy_matches_bethutil_and_carries_the_esl_flag() {
-    let dummy = Settings::get(Game::Sse).dummy_plugin;
+fn sse_dummy_has_expected_header_and_carries_the_esl_flag() {
+    let dummy = ArchiveRules::get(Game::Sse).dummy_plugin;
     assert_eq!(
         dummy.as_slice(),
         hex(
@@ -42,8 +41,8 @@ fn sse_dummy_matches_bethutil_and_carries_the_esl_flag() {
 }
 
 #[test]
-fn fo4_dummy_matches_bethutil_and_carries_the_esl_flag() {
-    let dummy = Settings::get(Game::Fo4).dummy_plugin;
+fn fo4_dummy_has_expected_header_and_carries_the_esl_flag() {
+    let dummy = ArchiveRules::get(Game::Fo4).dummy_plugin;
     assert_eq!(
         dummy.as_slice(),
         hex(

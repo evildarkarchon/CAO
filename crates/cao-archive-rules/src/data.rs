@@ -1,18 +1,14 @@
-//! bethutil's `ArchiveData`: the files planned into one output Archive, and the
-//! split and merge rules that partition a Mod Root's sources between Archives.
-//!
-//! Sources: `src/bsa/archive_data.cpp` and `merge` in `src/bsa/pack.cpp` at
-//! bethutil `81f882ed`, and the splitter in C++ CAO's `planFinalization`
-//! (`src/Run/ArchiveFinalizationPlanning.cpp`), which replaced bethutil's `split`.
+//! Planned output Archives and the split and merge rules that partition a Mod
+//! Root's sources between Archives.
 
 use std::collections::BTreeSet;
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::error::ArchiveError;
-use crate::settings::{ArchiveVersion, FileType, Settings, file_type};
+use crate::error::ArchiveRulesError;
+use crate::settings::{ArchiveRules, ArchiveVersion, FileType, file_type};
 
-/// What an output Archive holds (`btu::bsa::ArchiveType`).
+/// What an output Archive holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArchiveType {
     /// Standard files, compressed when compression is on.
@@ -29,17 +25,15 @@ pub enum ArchiveType {
 pub struct PackSource {
     /// The file, inside the Mod Root being packed.
     pub path: PathBuf,
-    /// The file's size on disk in bytes (C++ read `fs::file_size`).
+    /// The file's size on disk in bytes.
     pub size: u64,
 }
 
-/// The files planned into one output Archive (`btu::bsa::ArchiveData`).
+/// The files planned into one output Archive.
 ///
-/// bethutil tracks a "compressed" and an "uncompressed" size, but CAO never
-/// overrides them, so both are always the summed source sizes; this holds one.
-///
-/// A BSA whose game has a [`Settings::size_cap`] also counts the most bytes
-/// its written file can take ([`CappedLayout`]), and never plans past the cap.
+/// A BSA whose game has an [`ArchiveRules::size_cap`] also counts the most
+/// bytes its written file can take ([`CappedLayout`]), and never plans past
+/// the cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveData {
     size: u64,
@@ -51,18 +45,18 @@ pub struct ArchiveData {
 }
 
 impl ArchiveData {
-    /// An empty Archive of `archive_type`, in the container `settings` gives that
-    /// type, grouping up to [`Settings::archive_limit`] source bytes and, for a
-    /// BSA, limited to [`Settings::size_cap`] written bytes.
-    pub fn new(settings: &Settings, archive_type: ArchiveType) -> Self {
-        let version = settings.version_for(archive_type);
+    /// An empty Archive of `archive_type`, in the container `rules` gives that
+    /// type, grouping up to [`ArchiveRules::archive_limit`] source bytes and,
+    /// for a BSA, limited to [`ArchiveRules::size_cap`] written bytes.
+    pub fn new(rules: &ArchiveRules, archive_type: ArchiveType) -> Self {
+        let version = rules.version_for(archive_type);
         Self {
             size: 0,
-            archive_limit: settings.archive_limit(),
+            archive_limit: rules.archive_limit(),
             archive_type,
             version,
             files: Vec::new(),
-            layout: settings
+            layout: rules
                 .size_cap()
                 .and_then(|cap| CappedLayout::new(cap, version)),
         }
@@ -100,8 +94,8 @@ impl ArchiveData {
     }
 
     /// Whether `other` may join this Archive in a merge: their summed source
-    /// sizes are strictly under the limit (bethutil's test), and the merged
-    /// BSA's layout fits its game's size cap.
+    /// sizes are strictly under the limit, and the merged BSA's layout fits
+    /// its game's size cap.
     fn can_absorb(&self, other: &Self) -> bool {
         let layout_fits = match (&self.layout, &other.layout) {
             (Some(layout), Some(other)) => layout.merged_bound(other) <= layout.cap,
@@ -136,20 +130,18 @@ impl ArchiveData {
         &self.files
     }
 
-    /// Whether it has no files. A zero-byte file still counts, as bethutil's
-    /// `merge` erases by file count.
+    /// Whether it has no files. A zero-byte file still counts as non-empty.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
-    /// Moves `other`'s files into this Archive (bethutil's `operator+=`), leaving
-    /// `other` empty and Standard as bethutil's `clear` does.
+    /// Moves `other`'s files into this Archive, leaving `other` empty and
+    /// Standard.
     ///
-    /// Absorbing an Incompressible Archive makes this one Incompressible; absorbing
-    /// any other different type makes it Standard. The version never changes, so a
-    /// merged Archive keeps Standard's container.
+    /// Absorbing an Incompressible Archive makes this one Incompressible;
+    /// absorbing any other different type makes it Standard. The version never
+    /// changes, so a merged Archive keeps Standard's container.
     fn absorb(&mut self, other: &mut Self) {
-        // bethutil throws here; `merge` only calls this after its own size check.
         debug_assert!(self.size + other.size <= self.archive_limit);
         self.size += other.size;
         self.files.append(&mut other.files);
@@ -168,22 +160,21 @@ impl ArchiveData {
     }
 }
 
-/// Which open partitions [`SplitArchives::merge`] folds into the Standard one
-/// (`btu::bsa::MergeSettings`).
+/// Which open partitions [`SplitArchives::merge`] folds into the Standard one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MergeSettings {
-    /// Merge the open Textures partition (`MergeTextures`).
+    /// Merge the open Textures partition.
     pub textures: bool,
-    /// Merge the open Incompressible partition (`MergeIncompressible`).
+    /// Merge the open Incompressible partition.
     pub incompressible: bool,
 }
 
-/// A Mod Root's sources split into Archives: the partitions that filled up, plus
-/// one open partition per type, which [`SplitArchives::merge`] may combine.
+/// A Mod Root's sources split into Archives: the partitions that filled up,
+/// plus one open partition per type, which [`SplitArchives::merge`] may
+/// combine.
 ///
-/// The open partitions are separate fields, so bethutil's precondition that
-/// `merge` sees exactly the last three Archives in Standard, Incompressible,
-/// Textures order holds by construction.
+/// The open partitions are separate fields so merging always operates on the
+/// open Standard, Incompressible, and Textures partitions by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitArchives {
     full: Vec<ArchiveData>,
@@ -197,24 +188,22 @@ impl SplitArchives {
     /// open partition per type, each filled in order until the next file no
     /// longer fits it.
     ///
-    /// Sources are sorted first, by component and then by UTF-16 code unit as
-    /// MSVC's `std::filesystem::path` compares, because the order decides which
-    /// files share an Archive. Each is classified with [`file_type`]; anything not
-    /// Standard, Texture or Incompressible is skipped. A file that would take its
-    /// type's open partition past the Archive Limit, or a BSA past its game's
-    /// Archive Size Cap, closes that partition and starts a new one. A file
-    /// larger than the Archive Limit by itself gets that new partition to
-    /// itself, and the next file starts another.
+    /// Sources are sorted first, component by component in UTF-16 code unit
+    /// order, because the order decides which files share an Archive. Each is
+    /// classified with [`file_type`]; anything not Standard, Texture or
+    /// Incompressible is skipped. A file that would take its type's open
+    /// partition past the Archive Limit, or a BSA past its game's Archive Size
+    /// Cap, closes that partition and starts a new one. A file larger than the
+    /// Archive Limit by itself gets that new partition to itself, and the next
+    /// file starts another.
     ///
-    /// Selecting `sources` (skipping root-level files, staging, links and Packing
-    /// Exclusions) is the caller's job.
+    /// Selecting `sources` (skipping root-level files, staging, links and
+    /// Packing Exclusions) is the caller's job.
     ///
     /// # Errors
     ///
-    /// [`ArchiveError::AssetTooLarge`] when one file is too large for even a
-    /// BSA of its own under its game's Archive Size Cap. bethutil's own `split`
-    /// dropped a file past the Archive Limit; CAO packs it alone instead, and
-    /// fails only where the game could not load the result.
+    /// [`ArchiveRulesError::AssetTooLarge`] when one file is too large for
+    /// even a BSA of its own under its game's Archive Size Cap.
     ///
     /// A BSA file record's 1 GiB limit is deliberately not checked here: it
     /// bounds a file's stored bytes, which compression may bring under it, so
@@ -222,17 +211,17 @@ impl SplitArchives {
     pub fn split(
         root: &Path,
         mut sources: Vec<PackSource>,
-        settings: &Settings,
-    ) -> Result<Self, ArchiveError> {
-        sources.sort_by_cached_key(|source| msvc_sort_key(&source.path));
+        rules: &ArchiveRules,
+    ) -> Result<Self, ArchiveRulesError> {
+        sources.sort_by_cached_key(|source| path_sort_key(&source.path));
         let mut split = Self {
             full: Vec::new(),
-            standard: ArchiveData::new(settings, ArchiveType::Standard),
-            incompressible: ArchiveData::new(settings, ArchiveType::Incompressible),
-            textures: ArchiveData::new(settings, ArchiveType::Textures),
+            standard: ArchiveData::new(rules, ArchiveType::Standard),
+            incompressible: ArchiveData::new(rules, ArchiveType::Incompressible),
+            textures: ArchiveData::new(rules, ArchiveType::Textures),
         };
         for PackSource { path, size } in sources {
-            let partition = match file_type(&path, root, settings) {
+            let partition = match file_type(&path, root, rules) {
                 FileType::Standard => &mut split.standard,
                 FileType::Incompressible => &mut split.incompressible,
                 FileType::Texture => &mut split.textures,
@@ -241,31 +230,31 @@ impl SplitArchives {
             if partition.add_file(path.clone(), size) {
                 continue;
             }
-            let fresh = ArchiveData::new(settings, partition.archive_type);
+            let fresh = ArchiveData::new(rules, partition.archive_type);
             split.full.push(std::mem::replace(partition, fresh));
             if !partition.add_file(path.clone(), size) {
                 // An empty partition takes any file past the Archive Limit, so
                 // only its BSA layout's size cap can refuse one; the fallback
                 // is never reached.
                 let cap = partition.size_cap().unwrap_or(u64::MAX);
-                return Err(ArchiveError::AssetTooLarge { path, size, cap });
+                return Err(ArchiveRulesError::AssetTooLarge { path, size, cap });
             }
         }
         Ok(split)
     }
 
-    /// Merges the open partitions as `merge` asks (bethutil's `merge`), then drops
-    /// empty Archives. Returns the full partitions in the order they filled, then
-    /// what is left of the open Standard, Incompressible and Textures partitions.
+    /// Merges the open partitions as `merge` asks, then drops empty Archives.
+    /// Returns the full partitions in the order they filled, then what is left
+    /// of the open Standard, Incompressible and Textures partitions.
     ///
-    /// - Incompressible joins Standard when their sizes sum to strictly less than
-    ///   the limit and, for a BSA under a size cap, their merged layout fits it.
-    ///   The merged Archive is then Incompressible, so it is written
+    /// - Incompressible joins Standard when their sizes sum to strictly less
+    ///   than the limit and, for a BSA under a size cap, their merged layout
+    ///   fits it. The merged Archive is then Incompressible, so it is written
     ///   uncompressed. An empty Incompressible partition joins nothing: the
     ///   Standard Archive stays Standard and is compressed as asked.
-    /// - Textures then join Standard on the same strict test. The merged Archive
-    ///   keeps Standard's container: under FO4 the DDS files go into the `GNRL`
-    ///   BA2. Callers that must not do that do not ask for it.
+    /// - Textures then join Standard on the same strict test. The merged
+    ///   Archive keeps Standard's container: under FO4 the DDS files go into
+    ///   the `GNRL` BA2. Callers that must not do that do not ask for it.
     pub fn merge(self, merge: MergeSettings) -> Vec<ArchiveData> {
         let Self {
             mut full,
@@ -275,7 +264,7 @@ impl SplitArchives {
         } = self;
         // Absorbing an empty partition would still make Standard
         // Incompressible, and so uncompressed, for a mod with no sound,
-        // strings or scripts at all (audit BE-5).
+        // strings or scripts at all.
         if merge.incompressible
             && !incompressible.is_empty()
             && standard.can_absorb(&incompressible)
@@ -297,12 +286,12 @@ impl SplitArchives {
 /// A BSA is its 36-byte header, one record per folder (16 bytes in v104, 24 in
 /// v105) with the folder's name as a length-prefixed, null-terminated string,
 /// one 16-byte record per file, every file name null-terminated, and then the
-/// file data. Writing never stores a file in more bytes than its source (see
-/// `write.rs`: a file compression would grow is stored as it is), so the source
-/// size bounds each file's data. Folder names are counted as the absolute
-/// parent paths, which are longer than the Mod-Root-relative names written, so
-/// the bound is safe without the Mod Root; it is the same whether an Archive is
-/// planned whole, merged, or rebuilt file by file for writing.
+/// file data. Writing never stores a file in more bytes than its source (a
+/// file compression would grow is stored as it is), so the source size bounds
+/// each file's data. Folder names are counted as the absolute parent paths,
+/// which are longer than the Mod-Root-relative names written, so the bound is
+/// safe without the Mod Root; it is the same whether an Archive is planned
+/// whole, merged, or rebuilt file by file for writing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CappedLayout {
     cap: u64,
@@ -384,10 +373,9 @@ fn name_bytes(name: &Path) -> u64 {
     name.to_string_lossy().len() as u64
 }
 
-/// The sort key that orders paths as MSVC's `std::filesystem::path::compare`:
-/// component by component, each compared as UTF-16 code units. That differs from
-/// [`Path`]'s own order only for code points above U+FFFF.
-fn msvc_sort_key(path: &Path) -> Vec<Vec<u16>> {
+/// The deterministic sort key that orders paths component by component, each
+/// compared as UTF-16 code units.
+fn path_sort_key(path: &Path) -> Vec<Vec<u16>> {
     path.components()
         .map(|component| component.as_os_str().encode_wide().collect())
         .collect()

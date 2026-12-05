@@ -1,28 +1,27 @@
-//! bethutil's per-game archive tables (`btu::bsa::Settings`), hand-ported for the
-//! three shipped games, plus file-type classification by first path component.
-//!
-//! Source: `include/btu/bsa/settings.hpp` at bethutil `81f882ed` (#461).
+//! Per-game Archive Rules for the three supported games, plus file-type
+//! classification by first path component.
 
 use std::path::{Component, Path};
 
 use crate::name::split_file_name;
 
-/// A game whose archive rules CAO applies, as a profile's `[BSA] bsaGame` names it.
-/// `cao-profiles` reads `bsaGame` straight into this enum, so a game has one name.
+/// A game whose Archive Rules CAO applies, as a profile's `[BSA] bsaGame`
+/// names it. `cao-profiles` reads `bsaGame` straight into this enum, so a game
+/// has one name.
 ///
 /// CAO has Archive Rules for these three games only, so `cao-profiles` rejects
 /// any other `bsaGame` rather than packing by another game's rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Game {
-    /// Skyrim Legendary Edition (`btu::Game::SLE`, `bsaGame=3`).
+    /// Skyrim Legendary Edition (`bsaGame=3`).
     Tes5,
-    /// Skyrim Special Edition (`btu::Game::SSE`, `bsaGame=4`).
+    /// Skyrim Special Edition (`bsaGame=4`).
     Sse,
-    /// Fallout 4 (`btu::Game::FO4`, `bsaGame=5`).
+    /// Fallout 4 (`bsaGame=5`).
     Fo4,
 }
 
-/// The container an Archive is written as (`btu::bsa::ArchiveVersion`).
+/// The container format an Archive is written as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArchiveVersion {
     /// BSA v104 with zlib, as Skyrim LE reads.
@@ -35,7 +34,7 @@ pub enum ArchiveVersion {
     Fo4Dx,
 }
 
-/// A file kind `file_type` sorts a path into (`btu::bsa::FileTypes`).
+/// A file kind [`file_type`] sorts a path into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileType {
     /// Packed into a compressed Standard Archive.
@@ -44,23 +43,23 @@ pub enum FileType {
     Texture,
     /// Packed into an Incompressible Archive, which is never compressed.
     Incompressible,
-    /// Matches no rule, so it is never packed and stays loose (bethutil's
-    /// `Blacklist`, renamed because the glossary avoids that word).
+    /// Matches no rule, so it is never packed and stays loose.
     Unpackable,
     /// A plugin of the game (`.esp` and friends); never packed.
     Plugin,
-    /// An Archive of the game (`btu::bsa::FileTypes::BSA`); never packed.
+    /// An Archive of the game; never packed.
     Archive,
 }
 
-/// One classification rule: an extension allowed under some top-level directories
-/// (`btu::bsa::AllowedPath`).
+/// One classification rule: an extension allowed under some top-level
+/// directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AllowedPath {
     /// The extension, with its dot, in lowercase.
     pub extension: &'static str,
-    /// The lowercase first path components, relative to the Mod Root, this rule
-    /// accepts. `root` stands for the Mod Root itself; see [`AllowedPath::check`].
+    /// The lowercase first path components, relative to the Mod Root, this
+    /// rule accepts. `root` stands for the Mod Root itself; see
+    /// [`AllowedPath::check`].
     pub directories: &'static [&'static str],
 }
 
@@ -74,18 +73,16 @@ impl AllowedPath {
 
     /// Whether `path`, inside the Mod Root `root`, matches this rule.
     ///
-    /// The extension is compared without regard to ASCII case. The directory is the
-    /// lowercased first component of `path` relative to `root`, or `root` when
-    /// `path` *is* `root`. A root-level file's first component is its own name, so
-    /// the `.jpg`/`root` rule only matches under a folder literally named `root`;
-    /// that quirk is bethutil's and is kept.
+    /// The extension is compared without regard to ASCII case. The directory
+    /// is the lowercased first component of `path` relative to `root`, or
+    /// `root` when `path` *is* `root`. A root-level file's first component is
+    /// its own name, so the `.jpg`/`root` rule only matches under a folder
+    /// literally named `root`.
     pub fn check(&self, path: &Path, root: &Path) -> bool {
         if !extension_of(path).eq_ignore_ascii_case(self.extension) {
             return false;
         }
         let Ok(relative) = path.strip_prefix(root) else {
-            // bethutil's `lexically_relative` yields a `..` first component here,
-            // which no rule lists.
             return false;
         };
         match relative.components().next() {
@@ -100,48 +97,48 @@ impl AllowedPath {
     }
 }
 
-/// Classifies `path`, inside the Mod Root `root`, under `settings`' rules
-/// (bethutil's `get_filetype`).
+/// Classifies `path`, inside the Mod Root `root`, under `rules`.
 ///
-/// Rules are tried in bethutil's order: Standard, Texture, Incompressible, then a
-/// plugin extension, then the Archive extension; anything else is
-/// [`FileType::Unpackable`] and stays loose. The plugin and Archive checks compare
-/// the extension without regard to ASCII case, and ignore the directory.
-pub fn file_type(path: &Path, root: &Path, settings: &Settings) -> FileType {
-    let matches = |rules: &[AllowedPath]| rules.iter().any(|rule| rule.check(path, root));
-    if matches(settings.standard_files) {
+/// Rules are tried in order: Standard, Texture, Incompressible, then a plugin
+/// extension, then the Archive extension; anything else is
+/// [`FileType::Unpackable`] and stays loose. The plugin and Archive checks
+/// compare the extension without regard to ASCII case, and ignore the
+/// directory.
+pub fn file_type(path: &Path, root: &Path, rules: &ArchiveRules) -> FileType {
+    let matches = |allowed: &[AllowedPath]| allowed.iter().any(|rule| rule.check(path, root));
+    if matches(rules.standard_files) {
         return FileType::Standard;
     }
-    if matches(settings.texture_files) {
+    if matches(rules.texture_files) {
         return FileType::Texture;
     }
-    if matches(settings.incompressible_files) {
+    if matches(rules.incompressible_files) {
         return FileType::Incompressible;
     }
     let extension = extension_of(path);
-    if settings
+    if rules
         .plugin_extensions
         .iter()
         .any(|plugin| extension.eq_ignore_ascii_case(plugin))
     {
         return FileType::Plugin;
     }
-    if extension.eq_ignore_ascii_case(settings.extension) {
+    if extension.eq_ignore_ascii_case(rules.extension) {
         return FileType::Archive;
     }
     FileType::Unpackable
 }
 
-/// The extension of `path`'s file name with its dot, as `std::filesystem::path::
-/// extension` gives it; empty when the name has none or is not Unicode.
+/// The extension of `path`'s file name with its dot, or empty when the name
+/// has none or is not Unicode.
 pub(crate) fn extension_of(path: &Path) -> &str {
     path.file_name()
         .and_then(|name| name.to_str())
         .map_or("", |name| split_file_name(name).1)
 }
 
-/// The 49-byte Dummy Plugins: a `TES4` record holding a `HEDR` and an empty `CNAM`
-/// (`btu::bsa::dummy`). SSE's and FO4's carry the ESL flag (`0x200`).
+/// The 49-byte Dummy Plugins: a `TES4` record holding a `HEDR` and an empty
+/// `CNAM`. SSE's and FO4's carry the ESL flag (`0x200`).
 mod dummy {
     pub const TES5: [u8; 49] = [
         0x54, 0x45, 0x53, 0x34, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -165,7 +162,7 @@ mod dummy {
     ];
 }
 
-/// SSE's Standard files; every game starts from these.
+/// SSE's (and TES5's) Standard files.
 const STANDARD_SSE: &[AllowedPath] = &[
     AllowedPath::new(".bgem", &["materials"]),
     AllowedPath::new(".bgsm", &["materials"]),
@@ -177,8 +174,6 @@ const STANDARD_SSE: &[AllowedPath] = &[
     AllowedPath::new(".dtl", &["meshes"]),
     AllowedPath::new(".egm", &["meshes"]),
     AllowedPath::new(".jpg", &["root"]),
-    // bethutil lists `.hkb` twice; the duplicate is harmless and kept.
-    AllowedPath::new(".hkb", &["meshes"]),
     AllowedPath::new(".hkb", &["meshes"]),
     AllowedPath::new(".hkx", &["meshes"]),
     AllowedPath::new(".lst", &["meshes"]),
@@ -188,10 +183,9 @@ const STANDARD_SSE: &[AllowedPath] = &[
     AllowedPath::new(".tri", &["meshes"]),
 ];
 
-/// FO4's Standard files: SSE's, plus `.png` textures (FO4 has no PNG texture rule)
-/// and `.uvd` visibility data, appended in bethutil's order. Spelled out in full
-/// because `const` slices cannot be concatenated; keep it in step with
-/// [`STANDARD_SSE`].
+/// FO4's Standard files: SSE's, plus `.png` textures (FO4's DX10 BA2 holds DDS
+/// only) and `.uvd` visibility data. Spelled out in full because `const`
+/// slices cannot be concatenated; keep it in step with [`STANDARD_SSE`].
 const STANDARD_FO4: &[AllowedPath] = &[
     AllowedPath::new(".bgem", &["materials"]),
     AllowedPath::new(".bgsm", &["materials"]),
@@ -203,8 +197,6 @@ const STANDARD_FO4: &[AllowedPath] = &[
     AllowedPath::new(".dtl", &["meshes"]),
     AllowedPath::new(".egm", &["meshes"]),
     AllowedPath::new(".jpg", &["root"]),
-    // bethutil lists `.hkb` twice; the duplicate is harmless and kept.
-    AllowedPath::new(".hkb", &["meshes"]),
     AllowedPath::new(".hkb", &["meshes"]),
     AllowedPath::new(".hkx", &["meshes"]),
     AllowedPath::new(".lst", &["meshes"]),
@@ -251,31 +243,32 @@ const INCOMPRESSIBLE: &[AllowedPath] = &[
     AllowedPath::new(".xwm", &["music", "sound"]),
 ];
 
-/// The 2000 MiB btu maximum for TES5 and SSE: their default Archive Limit.
+/// Default Archive Limit for TES5 and SSE (2000 MiB).
 const BSA_MAX_SIZE: u64 = 2000 * 1024 * 1024;
-/// The 4000 MiB btu maximum for FO4: its default Archive Limit.
+/// Default Archive Limit for FO4 (4000 MiB).
 const BA2_MAX_SIZE: u64 = 4000 * 1024 * 1024;
 /// The 2 GiB cap on TES5 and SSE BSAs, the practical limit Skyrim loads; no
 /// Profile, copied or shipped, packs a BSA past it. FO4's BA2 has no such cap:
 /// its 4000 MiB is only the Creation Kit's limit, which users work around.
 const BSA_SIZE_CAP: u64 = 2 * 1024 * 1024 * 1024;
 
-/// A Profile's Archive Rules: one game's archive tables
-/// (`btu::bsa::Settings`) with the Profile's Archive Limit.
+/// A Profile's Archive Rules: one game's archive tables with the Profile's
+/// Archive Limit.
 ///
 /// The game's tables are public fields so callers can read them. The Archive
 /// Limit and the Archive Size Cap are private, read through
-/// [`Settings::archive_limit`] and [`Settings::size_cap`], so the only way to
-/// choose a limit is [`Settings::for_profile`], which keeps it within the cap.
+/// [`ArchiveRules::archive_limit`] and [`ArchiveRules::size_cap`], so the only
+/// way to choose a limit is [`ArchiveRules::for_profile`], which keeps it
+/// within the cap.
 ///
 /// No caller outside the crate can build or adjust one by hand:
 ///
 /// ```compile_fail
-/// use cao_archive::{Game, Settings};
-/// let uncapped = Settings { extension: ".bsa", ..Settings::get(Game::Sse) };
+/// use cao_archive_rules::{ArchiveRules, Game};
+/// let uncapped = ArchiveRules { extension: ".bsa", ..ArchiveRules::get(Game::Sse) };
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Settings {
+pub struct ArchiveRules {
     /// The game these rules belong to.
     pub game: Game,
     /// The Archive Limit: the most source bytes one Archive groups together;
@@ -283,12 +276,12 @@ pub struct Settings {
     archive_limit: u64,
     /// The Archive Size Cap: the most bytes one written Archive of this game
     /// may ever take, whatever a Profile asks for; `None` when the container
-    /// has no practical limit. [`Settings::for_profile`] never lets
+    /// has no practical limit. [`ArchiveRules::for_profile`] never lets
     /// `archive_limit` past it.
     size_cap: Option<u64>,
     /// The container for Standard and Incompressible Archives, and for merged ones.
     pub format: ArchiveVersion,
-    /// The container for Textures Archives; `None` means [`Settings::format`].
+    /// The container for Textures Archives; `None` means [`ArchiveRules::format`].
     pub texture_format: Option<ArchiveVersion>,
     /// The name suffix for Standard and Incompressible Archives (`Name - Main.ba2`).
     pub suffix: Option<&'static str>,
@@ -298,8 +291,7 @@ pub struct Settings {
     pub extension: &'static str,
     /// The plugin extensions, in the order Loading Plugin names are tried.
     pub plugin_extensions: &'static [&'static str],
-    /// The canonical Dummy Plugin bytes. bethutil holds an `optional`, but every
-    /// ported game has one.
+    /// The canonical Dummy Plugin bytes for this game.
     pub dummy_plugin: &'static [u8; 49],
     /// The Standard classification rules.
     pub standard_files: &'static [AllowedPath],
@@ -309,9 +301,9 @@ pub struct Settings {
     pub incompressible_files: &'static [AllowedPath],
 }
 
-impl Settings {
-    /// The rules bethutil's `Settings::get` returns for `game`, before any profile
-    /// adjustment: the same as [`Settings::for_profile`] with no limit.
+impl ArchiveRules {
+    /// The default Archive Rules for `game`, before any profile adjustment:
+    /// the same as [`ArchiveRules::for_profile`] with no limit.
     pub fn get(game: Game) -> Self {
         let sse = Self {
             game: Game::Sse,
@@ -360,23 +352,22 @@ impl Settings {
     /// Limit.
     ///
     /// `requested_limit` is the Profile's maximum Archive size in whole bytes,
-    /// or `None` when it gives none, which takes the game's default (its table
-    /// maximum: 2000 MiB for TES5 and SSE, 4000 MiB for FO4). Either is clamped
-    /// to the game's Archive Size Cap (2 GiB for TES5 and SSE; FO4 has none).
-    /// The table maximum is not a floor: a Profile may ask for smaller
-    /// Archives.
+    /// or `None` when it gives none, which takes the game's default (2000 MiB
+    /// for TES5 and SSE, 4000 MiB for FO4). Either is clamped to the game's
+    /// Archive Size Cap (2 GiB for TES5 and SSE; FO4 has none). The default is
+    /// not a floor: a Profile may ask for smaller Archives.
     ///
     /// A requested `0` is taken as it is, an Archive Limit every file is past,
     /// so each file is packed alone; rejecting it is the Profile reader's job.
     pub fn for_profile(game: Game, requested_limit: Option<u64>) -> Self {
-        let mut settings = Self::get(game);
+        let mut rules = Self::get(game);
         if let Some(limit) = requested_limit {
-            settings.archive_limit = limit;
+            rules.archive_limit = limit;
         }
-        if let Some(cap) = settings.size_cap {
-            settings.archive_limit = settings.archive_limit.min(cap);
+        if let Some(cap) = rules.size_cap {
+            rules.archive_limit = rules.archive_limit.min(cap);
         }
-        settings
+        rules
     }
 
     /// For tests only: `game`'s rules with an Archive Limit of `archive_limit`
@@ -386,8 +377,8 @@ impl Settings {
     /// It ignores the game's Archive Size Cap: `archive_limit` may pass it,
     /// and `size_cap` replaces it, even with `None`. Rules built here can plan
     /// a BSA the game cannot load, so only tests may use them; every other
-    /// caller goes through [`Settings::for_profile`]. Only the `test-support`
-    /// feature, enabled from `[dev-dependencies]`, compiles it.
+    /// caller goes through [`ArchiveRules::for_profile`]. Only the
+    /// `test-support` feature, enabled from `[dev-dependencies]`, compiles it.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn for_test(game: Game, archive_limit: u64, size_cap: Option<u64>) -> Self {
@@ -417,15 +408,16 @@ impl Settings {
     /// (FO4's DX10 BA2 beside its `GNRL` Main BA2), so DDS files can never be
     /// merged into the Standard Archive.
     ///
-    /// The packer's `separate_textures` naming rule and the GUI's "Separate
-    /// textures BSA" rule both read this, so they always agree.
+    /// Archive Finalization and the GUI's "Separate textures BSA" rule both
+    /// read this, so they always agree.
     pub fn keeps_textures_separate(&self) -> bool {
         self.version_for(crate::ArchiveType::Textures)
             != self.version_for(crate::ArchiveType::Standard)
     }
 
-    /// The container an Archive of `archive_type` is written as: bethutil's
-    /// `texture_format.value_or(format)` for Textures, otherwise `format`.
+    /// The container an Archive of `archive_type` is written as:
+    /// `texture_format` (falling back to `format`) for Textures, otherwise
+    /// `format`.
     pub fn version_for(&self, archive_type: crate::ArchiveType) -> ArchiveVersion {
         match archive_type {
             crate::ArchiveType::Textures => self.texture_format.unwrap_or(self.format),

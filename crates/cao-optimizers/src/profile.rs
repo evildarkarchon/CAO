@@ -1,14 +1,14 @@
 //! The one place a Profile becomes run facts.
 //!
 //! From a Profile's settings (`profile.ini`), this module derives its Archive
-//! Rules (`cao-archive`'s [`Settings`], built once per read), its Profile
-//! Capabilities with the Archive extension those rules write, and the
+//! Rules (`cao-archive-rules`'s [`ArchiveRules`], built once per read), its
+//! Profile Capabilities with the Archive extension those rules write, and the
 //! backend's `TextureProfile` (its per-run texture settings) and Mesh Target.
-//! Preparing compiles a run's routing and builds its packer and work from
+//! Preparing compiles a run's routing and builds its Toolset and work from
 //! these, and the GUI gates its asset tabs from the same Profile
 //! Capabilities, so the two never disagree about what a Profile supports.
 
-use cao_archive::Settings;
+use cao_archive_rules::ArchiveRules;
 use cao_core::routing::{ProfileCapabilities, ProfileCapability};
 use cao_profiles::{ClosedSet, ProfileSettings};
 use directxtex::DXGI_FORMAT;
@@ -18,15 +18,15 @@ use crate::textures::TextureProfile;
 
 /// A Profile's Archive Rules: its game's tables with its Archive Limit, its
 /// `maxBsaUncompressedSize` or the game's default when it gives none, never
-/// past the game's Archive Size Cap (see [`Settings::for_profile`]).
+/// past the game's Archive Size Cap (see [`ArchiveRules::for_profile`]).
 ///
 /// Build it once per Profile read and derive every Archive fact from that
 /// one value: a run takes it with its Profile Capabilities from
-/// [`rules_and_capabilities`], and builds its packer (`GameArchivePacker::new`)
-/// from it, so the packer and the Archive extension the capabilities declare
-/// cannot disagree.
-pub fn archive_rules(settings: &ProfileSettings) -> Settings {
-    Settings::for_profile(
+/// [`rules_and_capabilities`], and hands it directly to
+/// [`RunToolset::new`](cao_core::run::RunToolset::new), so Archive Finalization
+/// and the Archive extension the capabilities declare cannot disagree.
+pub fn archive_rules(settings: &ProfileSettings) -> ArchiveRules {
+    ArchiveRules::for_profile(
         settings.bsa_game,
         settings.max_bsa_uncompressed_size.requested(),
     )
@@ -35,8 +35,8 @@ pub fn archive_rules(settings: &ProfileSettings) -> Settings {
 /// A profile's [`archive_rules`] and the Profile Capabilities its settings
 /// declare, built from that one rules value, so the capabilities' Archive
 /// extension is the one those rules write. A run hands the rules to its
-/// packer and compiles its routing from the capabilities.
-pub fn rules_and_capabilities(settings: &ProfileSettings) -> (Settings, ProfileCapabilities) {
+/// Toolset and compiles its routing from the capabilities.
+pub fn rules_and_capabilities(settings: &ProfileSettings) -> (ArchiveRules, ProfileCapabilities) {
     let rules = archive_rules(settings);
     let capabilities = capabilities_with(settings, &rules);
     (rules, capabilities)
@@ -53,7 +53,10 @@ pub fn profile_capabilities(settings: &ProfileSettings) -> ProfileCapabilities {
 /// `archive_rules` write. This is the one place profile settings become
 /// capabilities; it is private so every caller gets `archive_rules` from
 /// [`rules_and_capabilities`], and so from the same `settings`.
-fn capabilities_with(settings: &ProfileSettings, archive_rules: &Settings) -> ProfileCapabilities {
+fn capabilities_with(
+    settings: &ProfileSettings,
+    archive_rules: &ArchiveRules,
+) -> ProfileCapabilities {
     let textures = settings.textures_enabled;
     let meshes = settings.meshes_enabled;
     let archives = settings.bsa_enabled;

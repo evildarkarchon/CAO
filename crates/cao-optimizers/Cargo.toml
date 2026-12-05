@@ -17,8 +17,10 @@ publish.workspace = true
 unsafe_code = "deny"
 
 [dependencies]
-# The archive reader core's extraction reads through (#497).
+# The archive reader and writer core's extraction and finalization use (#497, #498).
 cao-archive.workspace = true
+# Pure per-game Archive Rules, passed from Profiles to `cao-core` and `cao-archive`.
+cao-archive-rules.workspace = true
 cao-core.workspace = true
 cao-profiles.workspace = true
 # The volume probe of the Capacity Check, its free space and volume identity

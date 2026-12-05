@@ -1,8 +1,5 @@
-//! Writing one planned Archive (bethutil's `write` and `write_archive`) with
-//! `ba2`, setting explicitly every option whose `ba2` default differs from
-//! `rsm-bsa`'s (#461).
-//!
-//! Sources: `src/bsa/pack.cpp` and `src/bsa/archive.cpp` at bethutil `81f882ed`.
+//! Writing one planned Archive with `ba2`, setting explicitly every header
+//! and compression option CAO requires.
 
 use std::fs::File as FsFile;
 use std::io::{BufWriter, Write};
@@ -12,12 +9,12 @@ use ba2::prelude::*;
 use ba2::{CompressionResult, fo4, tes4};
 use rayon::prelude::*;
 
-use crate::data::{ArchiveData, ArchiveType};
+use cao_archive_rules::{ArchiveData, ArchiveType, ArchiveVersion};
+
 use crate::error::ArchiveError;
-use crate::settings::ArchiveVersion;
 
 /// Writes `data`'s files, which live under the Mod Root `root`, as a new Archive
-/// at `out_path` (bethutil's `write(compress, data, root)`).
+/// at `out_path`.
 ///
 /// Nothing is written for an Archive with no files. Otherwise:
 ///
@@ -35,9 +32,10 @@ use crate::settings::ArchiveVersion;
 /// Every file is read and compressed into memory before the first byte is
 /// written, so peak memory is about the stored size of the whole Archive,
 /// with every source mapped at once: for a BSA at most its game's Archive
-/// Size Cap ([`crate::Settings::size_cap`], 2 GiB), and for a BA2, which has
-/// no cap, up to its Archive Limit ([`crate::Settings::archive_limit`]) or
-/// more for a single file past it.
+/// Size Cap ([`cao_archive_rules::ArchiveRules::size_cap`], 2 GiB), and for a
+/// BA2, which has no cap, up to its Archive Limit
+/// ([`cao_archive_rules::ArchiveRules::archive_limit`]) or more for a single
+/// file past it.
 ///
 /// The output is created new, never overwriting an existing file. On any error
 /// after creating it, the partial output is removed. Every source mapping is
@@ -51,9 +49,8 @@ use crate::settings::ArchiveVersion;
 /// - [`ArchiveError::Tes4`] or [`ArchiveError::Fo4`] when a file cannot be read
 ///   or compressed (for example, a DDS that DirectXTex cannot load), or the
 ///   Archive cannot be written.
-/// - [`ArchiveError::ArchiveTooLarge`] (**deviation 8**) when a BSA would not fit
-///   its 32-bit sizes and offsets, which `rsm-bsa` silently wrapped. BA2s have
-///   64-bit offsets and no such limit.
+/// - [`ArchiveError::ArchiveTooLarge`] when a BSA would not fit its 32-bit
+///   sizes and offsets. BA2s have 64-bit offsets and no such limit.
 /// - [`ArchiveError::ArchiveOverSizeCap`] when a BSA would pass its game's size
 ///   cap, which planning never lets happen; see [`check_size_cap`]. Nothing is
 ///   written.
@@ -128,9 +125,8 @@ impl PreparedArchive {
                 }
                 tes4_write(archive, options, out, out_path)
             }
-            // BA2 data offsets are 64-bit, so a BA2 past 4 GiB is valid (C++
-            // wrote one too) and deviation 8 does not apply; any `ba2` error is
-            // reported as it is.
+            // BA2 data offsets are 64-bit, so a BA2 past 4 GiB is valid; any
+            // `ba2` error is reported as it is.
             Self::Fo4(archive, options) => {
                 archive
                     .write(out, options)
@@ -298,7 +294,7 @@ fn smaller_stored(
 }
 
 /// The name a source is stored under: its path relative to `root`, with
-/// backslashes, as C++ took `lexically_relative(root).u8string()`.
+/// backslashes.
 fn archive_key(path: &Path, root: &Path) -> Result<String, ArchiveError> {
     let relative = path
         .strip_prefix(root)
@@ -340,10 +336,9 @@ fn tes4_archive(files: Vec<(String, tes4::File<'static>)>) -> tes4::Archive<'sta
 
 /// Writes a TES4 archive to `out`; `out_path` names it in errors.
 ///
-/// **Deviation 8:** `ba2` keeps every TES4 offset in a `u32` and reports
-/// `IntegralOverflow` past 4 GiB (or `IntegralTruncation` for a file of 1 GiB or
-/// more, whose size bits would collide with the entry flags), where `rsm-bsa`
-/// silently wrapped and wrote a corrupt BSA. Both become
+/// `ba2` keeps every TES4 offset in a `u32` and reports `IntegralOverflow`
+/// past 4 GiB (or `IntegralTruncation` for a file of 1 GiB or more, whose size
+/// bits would collide with the entry flags). Both become
 /// [`ArchiveError::ArchiveTooLarge`]. `ba2` writes every file entry before any
 /// file data, so the overflow is found before any data is written.
 fn tes4_write<W: Write>(
