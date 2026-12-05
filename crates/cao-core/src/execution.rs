@@ -1617,7 +1617,7 @@ mod tests {
                 .join(format!("execution-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(cao_winfs::canonical(&dir).unwrap())
         }
 
         fn path(&self) -> &Path {
@@ -1806,12 +1806,11 @@ mod tests {
         assert_eq!(dry.stage().unwrap(), None);
 
         let dir = ScratchDir::new("target-stage-idempotent");
-        let destination = absolute(&dir.path().join("asset.dds"));
+        let destination = dir.path().join("asset.dds");
         std::fs::write(&destination, b"original").unwrap();
-        let root = absolute(dir.path());
         let mut artifacts = TemporaryArtifactRegistry::new(create_run_id());
         let captured = artifacts
-            .capture_publication_target(&root, &destination)
+            .capture_publication_target(dir.path(), &destination)
             .unwrap();
 
         let mut apply = ExecutionTarget::apply_captured(
