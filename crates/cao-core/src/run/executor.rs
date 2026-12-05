@@ -32,7 +32,7 @@ use crate::Error;
 use crate::routing::{ExecutionMode, RoutingPolicyRequest};
 use crate::run::mod_selection::resolve_mod_roots;
 use crate::run::{
-    CancellationToken, MutableRunEvidence, OptimizationRunResult, PhaseSkipReason,
+    BoundToolset, CancellationToken, MutableRunEvidence, OptimizationRunResult, PhaseSkipReason,
     RunConfigurationProvider, RunEvidence, RunFailure, RunFailureCode, RunId, RunObservationSink,
     RunOutcome, RunPhase, RunPhaseRecord, RunPreparation, RunRequest, RunToolset, SelectedProfile,
     TemporaryArtifactRegistry, WorkChoices, run_worker_panic_detail, take_panic_message,
@@ -77,7 +77,7 @@ pub(crate) trait RunWork:
     FnOnce(
     &RunPreparation,
     &WorkChoices,
-    RunToolset,
+    BoundToolset,
     &mut MutableRunEvidence<'_>,
     &mut TemporaryArtifactRegistry,
     &CancellationToken,
@@ -89,7 +89,7 @@ impl<F> RunWork for F where
     F: FnOnce(
         &RunPreparation,
         &WorkChoices,
-        RunToolset,
+        BoundToolset,
         &mut MutableRunEvidence<'_>,
         &mut TemporaryArtifactRegistry,
         &CancellationToken,
@@ -223,7 +223,7 @@ fn prepare_run(
 fn execute_toolset(
     preparation: &RunPreparation,
     choices: &WorkChoices,
-    mut toolset: RunToolset,
+    mut toolset: BoundToolset,
     evidence: &mut MutableRunEvidence<'_>,
     artifacts: &mut TemporaryArtifactRegistry,
     stop: &CancellationToken,
@@ -546,6 +546,7 @@ impl RunExecutor {
         } else if let (Some(prepared), true, Some(toolset)) =
             (&preparation, request.has_requested_work(), toolset)
         {
+            let toolset = toolset.bind_mode(prepared.policy().execution_mode());
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 run_work(
                     prepared,

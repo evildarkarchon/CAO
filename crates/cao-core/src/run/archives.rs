@@ -26,7 +26,7 @@ use cao_winfs::{
 
 use crate::execution::MutationState;
 use crate::run::artifacts::reserved_device_name;
-use crate::run::capacity::{CapacityCheck, CapacityStage, CapacityVerdict};
+use crate::run::capacity::{CapacityCheck, ExtractionCapacityVerdict};
 use crate::run::source_pin::SourceFilePin;
 use crate::run::staging::{has_staging_component, pin_directory};
 use crate::run::{
@@ -959,13 +959,10 @@ pub(crate) fn preflight(
     // A probe that panics is unknown capacity, which never fails the check;
     // it must not escape the run as Run Work Escaped. The check decides what
     // a shortage means; the preflight only records it.
-    let capacity_warning = match capacity.check(CapacityStage::BeforeExtraction, &demand) {
-        CapacityVerdict::Fits => None,
-        CapacityVerdict::Warn(warning) => Some(warning),
-        CapacityVerdict::FailRun(failure) => return Preflight::Failed(failure),
-        CapacityVerdict::FailWork(_) => {
-            unreachable!("before extraction no Archive work has started, so none can fail alone")
-        }
+    let capacity_warning = match capacity.before_extraction(&demand) {
+        ExtractionCapacityVerdict::Fits => None,
+        ExtractionCapacityVerdict::Warn(warning) => Some(warning),
+        ExtractionCapacityVerdict::FailRun(failure) => return Preflight::Failed(failure),
     };
 
     Preflight::Planned {

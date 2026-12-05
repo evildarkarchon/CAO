@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use cao_archive_rules::ArchiveRules;
 use cao_core::Error;
-use cao_core::routing::ExecutionMode;
 use cao_core::run::{
     ArchiveSeams, AssetAttemptAdapter, AssetBackendFactory, BackendCreation, BackendCreationError,
     CancellationToken, MeshChoices, OptimizationRunService, RunConfigurationProvider,
@@ -202,9 +201,9 @@ impl RunConfigurationProvider for ProfileConfigurationProvider {
             hkxcmd: self.hkxcmd.clone(),
         };
         // Core's Archive work reads its Archive choices from the request
-        // itself, so none of them enters the Toolset. Its Execution Mode
-        // does: every Capacity Check of the run is built with it.
-        let toolset = work.toolset(Arc::new(profile), request.execution_mode());
+        // itself, and the Run Executor binds the run's Execution Mode once
+        // after Preparing, so neither enters the Toolset here.
+        let toolset = work.toolset(Arc::new(profile));
         Ok((selected, toolset))
     }
 }
@@ -227,9 +226,9 @@ struct RunWorkSettings {
 }
 
 impl RunWorkSettings {
-    /// The production Run Toolset of one run in `mode`, the Run Request's
-    /// Execution Mode, over the profile its Preparing read.
-    fn toolset(&self, profile: Arc<PreparedProfile>, mode: ExecutionMode) -> RunToolset {
+    /// The mode-agnostic production Run Toolset over the profile Preparing
+    /// read.
+    fn toolset(&self, profile: Arc<PreparedProfile>) -> RunToolset {
         // One reader serves discovery, extraction and finalization for the
         // whole run: the Toolset holds only this one.
         // Every production run wires Archive Finalization, so that an Apply
@@ -252,7 +251,6 @@ impl RunWorkSettings {
             })),
             seams,
             archive_rules,
-            mode,
         )
     }
 }

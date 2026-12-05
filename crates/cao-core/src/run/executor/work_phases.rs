@@ -1,17 +1,16 @@
 //! The Run Executor's work phases: Archive-first discovery, definitive routing,
 //! Asset attempts and Archive Finalization.
 //!
-//! Ported from `src/Run/AssetRun.h` and `src/Run/ArchiveFirstAssetDiscovery.h`.
-//! The executor calls [`run_work_phases`] with its Run Toolset; the
-//! function walks each Mod Root for Archives, extracts the enabled ones in
-//! Apply through [`RunToolset::extract_archive`] or, in a Dry Run, records
-//! each extraction as Planned Archive Work, routes the Effective Asset
-//! Tree once, offers every Routed Asset to the Asset attempt port in Texture,
-//! Mesh, Animation order, recording each completed attempt before reporting
-//! it, and in Apply runs Archive Finalization through
-//! [`RunToolset::finalize_archives`], or in Dry Run plans it through
-//! [`RunToolset::plan_archive_creation`]. The Toolset runs each over its
-//! seams, so this module never reaches into them.
+//! The executor calls [`run_work_phases`] with its mode-bound Run Toolset;
+//! the function walks each Mod Root for Archives, runs Archive discovery's
+//! preflight through [`BoundToolset::preflight_archives`], runs Extracting
+//! Archives through [`BoundToolset::extract_archives`], routes the Effective
+//! Asset Tree once, offers every Routed Asset to the Asset attempt port in
+//! Texture, Mesh, Animation order, recording each completed attempt before
+//! reporting it, and runs Archive Finalization through
+//! [`BoundToolset::finalize_archives`]. The Toolset owns both Apply and Dry
+//! Run behavior for Archive extraction and Archive Finalization, so this
+//! module never branches on Execution Mode or reaches into the Archive seams.
 //!
 //! Loose Assets take precedence over Archived Assets, and Archive Precedence
 //! decides between Archives in one Mod Root. Before the first extraction, a
@@ -31,17 +30,15 @@ use super::Stop;
 use crate::Error;
 use crate::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
 use crate::routing::{
-    AssetKind, AssetRouter, ExecutionMode, OptimizerTarget, RoutingDecision, RoutingLedger,
-    SkipReason,
+    AssetKind, AssetRouter, OptimizerTarget, RoutingDecision, RoutingLedger, SkipReason,
 };
 use crate::run::archives::{Preflight, RootArchives, archive_order_key, relative_game_path};
-use crate::run::finalization::CreationPlanning;
+use crate::run::capacity::record_capacity_warning;
 use crate::run::{
-    ArchiveExtractionPlan, ArchiveFinalizationChoices, AssetInitializationCancelled, ByteSize,
-    CancellationToken, MutableRunEvidence, OutputPlanBasis, PlannedArchiveExtraction,
-    PlannedOutputArchive, RoutedAssetAttempt, RunDiagnostic, RunDiagnosticCode, RunFailure,
-    RunFailureCode, RunPhase, RunPhaseRecord, RunPreparation, RunToolset, SourceCleanup,
-    TemporaryArtifactRegistry, WorkChoices, is_staging_name, take_panic_message,
+    ArchiveExtractionPlan, AssetInitializationCancelled, BoundToolset, CancellationToken,
+    MutableRunEvidence, RoutedAssetAttempt, RunDiagnostic, RunDiagnosticCode, RunPhase,
+    RunPhaseRecord, RunPreparation, TemporaryArtifactRegistry, WorkChoices, is_staging_name,
+    take_panic_message,
 };
 
 /// Walks Mod Roots for regular files under the scope rules both discovery passes share.
@@ -237,34 +234,23 @@ struct DiscoveredArchives {
 ///
 /// An Asset attempt's panic is contained here, as an unsafe Operation
 /// Failure with unknown mutation. Archive extraction and Archive
-/// Finalization contain their own panics, so they are called without a
-/// second layer, as is Archive Finalization's planning-only step. Archive
-/// Finalization runs only in Apply, once its executed phase is recorded; a
-/// Dry Run records it as Planned and only plans its outputs. Errors are Run
-/// Evidence invariant violations, which the executor raises after Safety
-/// Cleanup.
+/// Finalization contain their own panics and own their Apply vs Dry Run
+/// behavior behind [`BoundToolset`], so they are called without a second
+/// layer. Errors are Run Evidence invariant violations, which the executor
+/// raises after Safety Cleanup.
 ///
-/// Each work Run Phase runs in its own function returning a [`PhaseFlow`];
+/// Each work Run Phase runs in its own function or [`BoundToolset`] step;
 /// this function only chains them, stopping at the first `Break` and
 /// returning its [`Stop`].
 pub(super) fn run_work_phases(
     preparation: &RunPreparation,
     choices: &WorkChoices,
-    toolset: &mut RunToolset,
+    toolset: &mut BoundToolset,
     evidence: &mut MutableRunEvidence<'_>,
     artifacts: &mut TemporaryArtifactRegistry,
     stop: &CancellationToken,
 ) -> Result<ControlFlow<Stop>, Error> {
     let policy = preparation.policy();
-    let mode = policy.execution_mode();
-    // The provider builds the Toolset, and only it knows which mode it gave
-    // it; every Capacity Check of the run decides from that mode, so a
-    // provider wired with the wrong one would apply the other mode's rule.
-    debug_assert_eq!(
-        toolset.mode(),
-        mode,
-        "the Run Toolset's Execution Mode must be the Run Request's"
-    );
     let router = AssetRouter::new(policy.clone());
     // Both discovery passes share one walker, so each excluded linked entry
     // is diagnosed once across them.
@@ -281,16 +267,17 @@ pub(super) fn run_work_phases(
         ControlFlow::Continue(archives) => archives,
         ControlFlow::Break(stopped) => return Ok(ControlFlow::Break(stopped)),
     };
-    if let stopped @ ControlFlow::Break(_) = extract_archives(
-        mode,
-        &archives.plans,
-        choices.archive_extraction,
-        toolset,
-        evidence,
-        artifacts,
-        stop,
-    )? {
-        return Ok(stopped);
+    if toolset
+        .extract_archives(
+            &archives.plans,
+            choices.archive_extraction,
+            evidence,
+            artifacts,
+            stop,
+        )?
+        .is_break()
+    {
+        return Ok(ControlFlow::Break(Stop::Halted));
     }
     let ledger = match build_effective_asset_tree(
         preparation,
@@ -307,17 +294,20 @@ pub(super) fn run_work_phases(
     {
         return Ok(stopped);
     }
-    // Archive Finalization is the last work phase, so whether it stopped
-    // short changes nothing that follows; its stop is returned as it is.
-    finalize_archives(
+    evidence.publish_diagnostics();
+    // An observer of those diagnostics may cancel; the run then stops before
+    // entering Archive Finalization rather than recording a phase it skips.
+    if stop.is_cancelled() {
+        return Ok(ControlFlow::Break(Stop::Halted));
+    }
+    toolset.finalize_archives(
         preparation,
-        mode,
         &choices.archive_finalization,
-        toolset,
         evidence,
         artifacts,
         stop,
-    )
+    )?;
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Runs the Discovering Archives phase: the Archive pass over every Mod Root
@@ -330,7 +320,7 @@ pub(super) fn run_work_phases(
 /// capacity warning is recorded after the collisions, and the run continues.
 fn discover_archives(
     preparation: &RunPreparation,
-    toolset: &RunToolset,
+    toolset: &BoundToolset,
     evidence: &mut MutableRunEvidence<'_>,
     router: &AssetRouter,
     discovery: &mut Discovery<'_>,
@@ -423,128 +413,6 @@ fn discover_archives(
     }))
 }
 
-/// Runs the Extracting Archives phase. Apply opens it with its plan and
-/// extracts each planned Archive in order through
-/// [`RunToolset::extract_archive`], over `toolset`'s seams and the run's
-/// Capacity Check with `cleanup`, the Run Request's Archive extraction
-/// choice, retaining every completed attempt
-/// before it is reported. A Dry Run records the phase as Planned instead,
-/// opening no handle, through [`plan_archive_extractions`].
-///
-/// Cancellation is observed before and after the phase is recorded, between
-/// attempts and after the last one. An attempt in flight always finishes, so
-/// cancellation never leaves a partial Archive. Extraction contains its own
-/// panics, classified by how far the attempt got, so it is called without a
-/// second layer. Extraction stops after any attempt whose Attempt Outcome is
-/// not safe to continue, so `PartialOrUnknown` mutation stops it even when
-/// the attempt claims otherwise. Returns `Continue` when every plan was
-/// attempted and the run may continue.
-///
-/// Attempts are recorded through the open phase's handle, which this call
-/// owns, so the phase closes when it returns.
-fn extract_archives(
-    mode: ExecutionMode,
-    plans: &[ArchiveExtractionPlan],
-    cleanup: SourceCleanup,
-    toolset: &RunToolset,
-    evidence: &mut MutableRunEvidence<'_>,
-    artifacts: &mut TemporaryArtifactRegistry,
-    stop: &CancellationToken,
-) -> PhaseFlow {
-    if stop.is_cancelled() {
-        return Ok(ControlFlow::Break(Stop::Halted));
-    }
-    // A Dry Run plans Archive extraction, so only Apply opens its handle.
-    if mode == ExecutionMode::DryRun {
-        return plan_archive_extractions(plans, cleanup, evidence, stop);
-    }
-    let mut extraction = evidence.open_archive_extraction(plans.len())?;
-    if stop.is_cancelled() {
-        return Ok(ControlFlow::Break(Stop::Halted));
-    }
-
-    // Cancellation stops before the definitive pass, and an unsafe attempt
-    // never reaches routing or finalization.
-    if plans.is_empty() {
-        // No attempt ran, so there is none to re-sample cancellation after:
-        // the checks around this phase's record observe it.
-        return Ok(ControlFlow::Continue(()));
-    }
-    for plan in plans {
-        // Cancellation observed between attempts stops extraction.
-        if stop.is_cancelled() {
-            return Ok(ControlFlow::Break(Stop::Halted));
-        }
-        let mut attempt = toolset.extract_archive(plan, cleanup, artifacts);
-        // The attempt's own continuation claim is retained in its Attempt
-        // Outcome for diagnosis, but the stop follows the shared verdict, so
-        // partial mutation stops the run regardless.
-        let unsafe_attempt = !attempt.safe_to_continue();
-        attempt.mod_root = plan.mod_root.clone();
-        extraction.record(attempt)?;
-        if unsafe_attempt {
-            // The attempt left unknown mutation or claimed it was unsafe to
-            // continue.
-            return Ok(ControlFlow::Break(Stop::Halted));
-        }
-    }
-    // Re-sampled after the final attempt and its progress record, so
-    // cancellation during the last Archive still skips the definitive pass.
-    Ok(if stop.is_cancelled() {
-        ControlFlow::Break(Stop::Halted)
-    } else {
-        ControlFlow::Continue(())
-    })
-}
-
-/// Runs a Dry Run's Extracting Archives phase: records it as Planned, then
-/// retains one Planned Archive Work fact for each of `plans`, in order, and
-/// logs what the Apply run would extract. It attempts nothing and never
-/// reaches the extraction seams, so no Archive, staging or Mod Root changes.
-///
-/// `cleanup` decides whether each Archive would be deleted afterwards. With
-/// no plans, as when the run requests other work but no Archive extraction,
-/// the phase is still Planned and holds no fact, as an Apply run executes it
-/// with no attempt.
-///
-/// Cancellation observed once the Planned record is published stops before
-/// any fact is retained, as an Apply run stops before its first attempt;
-/// otherwise it is re-sampled after the last fact.
-fn plan_archive_extractions(
-    plans: &[ArchiveExtractionPlan],
-    cleanup: SourceCleanup,
-    evidence: &mut MutableRunEvidence<'_>,
-    stop: &CancellationToken,
-) -> PhaseFlow {
-    evidence.record_phase(RunPhaseRecord::planned(RunPhase::ExtractingArchives))?;
-    if stop.is_cancelled() {
-        return Ok(ControlFlow::Break(Stop::Halted));
-    }
-    for plan in plans {
-        // The files the extraction would add are the entries the Archive
-        // wins, not its whole manifest.
-        log::info!(
-            "would extract {} into {} ({} files)",
-            plan.archive_path.display(),
-            plan.mod_root.display(),
-            plan.merge_entries.len()
-        );
-        evidence.record_planned_extraction(PlannedArchiveExtraction {
-            archive_path: plan.archive_path.clone(),
-            mod_root: plan.mod_root.clone(),
-            entry_count: plan.entries.len(),
-            winner_count: plan.merge_entries.len(),
-            estimated_capacity_bytes: plan.estimated_capacity_bytes,
-            deletes_source_archive: cleanup == SourceCleanup::Remove,
-        })?;
-    }
-    Ok(if stop.is_cancelled() {
-        ControlFlow::Break(Stop::Halted)
-    } else {
-        ControlFlow::Continue(())
-    })
-}
-
 /// Runs the Building Effective Asset Tree phase: the definitive pass over
 /// every Mod Root, after extraction, then the definitive routing of the
 /// paths it found, which it hands to Processing Assets as the Routing Ledger.
@@ -612,7 +480,7 @@ fn build_effective_asset_tree(
 /// one stop whose reason the executor needs.
 fn process_assets(
     preparation: &RunPreparation,
-    toolset: &mut RunToolset,
+    toolset: &mut BoundToolset,
     evidence: &mut MutableRunEvidence<'_>,
     ledger: RoutingLedger,
     artifacts: &mut TemporaryArtifactRegistry,
@@ -701,160 +569,6 @@ fn process_assets(
     } else {
         ControlFlow::Continue(())
     })
-}
-
-/// Runs the Archive Finalization phase, once the Run Diagnostics retained so
-/// far are published. Apply executes it over `toolset`'s seams with
-/// `choices`, the Run Request's Archive Finalization choices, through the
-/// handle its executed record opens; Dry Run plans it with the same choices
-/// ([`plan_archive_finalization`]).
-///
-/// Cancellation is observed after that publication, before the phase is
-/// recorded, and again before Apply finalizes or Dry Run plans. As the last
-/// work phase it returns `Break` only to report that finalization or its
-/// planning did not finish.
-fn finalize_archives(
-    preparation: &RunPreparation,
-    mode: ExecutionMode,
-    choices: &ArchiveFinalizationChoices,
-    toolset: &RunToolset,
-    evidence: &mut MutableRunEvidence<'_>,
-    artifacts: &mut TemporaryArtifactRegistry,
-    stop: &CancellationToken,
-) -> PhaseFlow {
-    evidence.publish_diagnostics();
-    // An observer of those diagnostics may cancel; the run then stops before
-    // entering Archive Finalization rather than recording a phase it skips.
-    if stop.is_cancelled() {
-        return Ok(ControlFlow::Break(Stop::Halted));
-    }
-
-    // The execution mode selects the final work phase's record: Apply
-    // executes Archive Finalization over the Run Toolset's seams, and Dry
-    // Run plans it. The immutable policy decides: Dry Run never finalizes,
-    // whatever the Toolset holds.
-    if mode == ExecutionMode::DryRun {
-        return plan_archive_finalization(preparation, choices, toolset, evidence, stop);
-    }
-    let finalization = evidence.open_archive_finalization()?;
-    // Archive Finalization is a separate mutation boundary: observe
-    // cancellation before it. The unplanned handle is then dropped, which
-    // records nothing, so the phase reports no result.
-    if stop.is_cancelled() {
-        return Ok(ControlFlow::Break(Stop::Halted));
-    }
-    // Finalization reaches only its own facts, never the whole evidence, and
-    // owns the phase it runs. It contains its own panics as an Unexpected
-    // Exception, so it is called without a second layer.
-    toolset.finalize_archives(preparation, choices, finalization, artifacts, &|| {
-        stop.is_cancelled()
-    })?;
-    Ok(ControlFlow::Continue(()))
-}
-
-/// Records a Dry Run's Archive Finalization as Planned, then plans its
-/// output Archives through `toolset`'s planning-only step with `choices` and
-/// records each as Planned Archive Work, marked as an estimate made from the
-/// Mod Roots as they are now: a Dry Run plans before any extraction or Loose
-/// Asset optimization an Apply run would do first. Each recorded output and
-/// each distinct Dummy Plugin it would need gets a "would create" line in
-/// the Application Log.
-///
-/// Without an Archive creation request the phase is still Planned, with no
-/// planned output. Nothing is packed, committed or cleaned, no Loading
-/// Plugin is maintained and no directory pruned.
-///
-/// A shortage the Apply run's Capacity Check would fail Archive creation on
-/// is recorded as a [`RunDiagnosticCode::CapacityShortage`] warning, and
-/// logged, before the outputs; it neither fails the Dry Run nor drops any
-/// planned output.
-///
-/// A Mod Root planning could not plan is recorded as a
-/// [`RunDiagnosticCode::ArchiveCreationUnplanned`] warning, and the other
-/// roots' outputs are still recorded: an Apply run would leave that root out
-/// the same way.
-///
-/// Cancellation is observed before planning and by planning itself; either
-/// stops with nothing planned, as an Apply run stops with no output total. A
-/// contained planning panic is recorded as the run's Run Failure. Both
-/// return `Break`.
-fn plan_archive_finalization(
-    preparation: &RunPreparation,
-    choices: &ArchiveFinalizationChoices,
-    toolset: &RunToolset,
-    evidence: &mut MutableRunEvidence<'_>,
-    stop: &CancellationToken,
-) -> PhaseFlow {
-    evidence.record_phase(RunPhaseRecord::planned(RunPhase::ArchiveFinalization))?;
-    if stop.is_cancelled() {
-        return Ok(ControlFlow::Break(Stop::Halted));
-    }
-    let outputs = match toolset.plan_archive_creation(preparation, choices, &|| stop.is_cancelled())
-    {
-        CreationPlanning::NotRequested => return Ok(ControlFlow::Continue(())),
-        CreationPlanning::Planned {
-            outputs,
-            capacity_warning,
-            unplanned,
-            plan_warnings,
-        } => {
-            // As at Discovering Archives, the warning neither fails the Dry
-            // Run nor drops a planned output: every one is recorded below.
-            if let Some(warning) = capacity_warning {
-                record_capacity_warning(evidence, warning);
-            }
-            // Planning already logged each root it left out; the evidence
-            // carries it as a warning, as an Apply run carries it as a
-            // contained PlanningFailed.
-            for warning in unplanned {
-                evidence.record_diagnostic(warning);
-            }
-            // So did each output nothing would load and each root with names
-            // that differ only in case; an Apply run records the same
-            // warnings.
-            for warning in plan_warnings {
-                evidence.record_diagnostic(warning);
-            }
-            outputs
-        }
-        CreationPlanning::Cancelled => return Ok(ControlFlow::Break(Stop::Halted)),
-        CreationPlanning::Failed(detail) => {
-            evidence.record_failure(RunFailure::new(
-                RunFailureCode::ArchiveCreationPlanningFailed,
-                RunPhase::ArchiveFinalization,
-                detail,
-            ));
-            return Ok(ControlFlow::Break(Stop::Halted));
-        }
-    };
-    evidence.record_output_plan_basis(OutputPlanBasis::EstimateFromModRootsAsTheyAre)?;
-    // Outputs that share a fallback Loading Plugin name, such as an
-    // Archive and its Textures Archive, would need one Dummy Plugin, so each
-    // is reported once.
-    for (output, first_plugin) in PlannedOutputArchive::with_first_dummy_plugins(&outputs) {
-        // Recorded before it is reported, so the log never names an output
-        // the evidence refused.
-        evidence.record_planned_output(output.clone())?;
-        log::info!(
-            "would create {} ({} files, {})",
-            output.archive_path.display(),
-            output.file_count,
-            ByteSize(output.total_bytes)
-        );
-        if let Some(plugin) = first_plugin {
-            log::info!("would create Dummy Plugin {}", plugin.display());
-        }
-    }
-    Ok(ControlFlow::Continue(()))
-}
-
-/// Records a Dry Run's capacity `warning`, the
-/// [`RunDiagnosticCode::CapacityShortage`] its Capacity Check returned, in
-/// `evidence`, and logs it to the Application Log as a warning; neither fails
-/// the run.
-fn record_capacity_warning(evidence: &mut MutableRunEvidence<'_>, warning: RunDiagnostic) {
-    log::warn!("{}: {}", warning.path.display(), warning.detail);
-    evidence.record_diagnostic(warning);
 }
 
 /// Reports whether routing recognizes the path as an Archive, enabled or not.

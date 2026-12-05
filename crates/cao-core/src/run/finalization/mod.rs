@@ -1,24 +1,27 @@
 //! Archive Finalization: the Run Phase that packs Loose Assets into new
 //! Archives and maintains their Loading Plugins under Apply, and under Dry
 //! Run plans its output Archives, runs the Apply run's Capacity Check over
-//! them without failing, and stops ([`plan_archive_creation`]).
+//! them without failing, and stops.
 //!
-//! Archive Rules (`cao-archive-rules`) run directly in-process for
-//! classification, naming, splitting and merging; Archives are written only
-//! through the [`ArchiveWriter`](crate::run::ArchiveWriter) seam and read back
-//! only through the [`ArchiveReader`](crate::run::ArchiveReader), so none of
-//! this needs `ba2`.
+//! Both modes share one entry point ([`finalize_archives`]), one planning
+//! step, and one before-creation Capacity Check. Archive Rules
+//! (`cao-archive-rules`) run directly in-process for classification, naming,
+//! splitting and merging; Archives are written only through the
+//! [`ArchiveWriter`](crate::run::ArchiveWriter) seam and read back only
+//! through the [`ArchiveReader`](crate::run::ArchiveReader), so none of this
+//! needs `ba2`.
 //!
-//! When the Routing Policy requests Archive creation, the phase freezes an
-//! output plan for every Mod Root without mutating anything, checks staging
-//! capacity per volume, then runs one atomic attempt per output: write and
-//! no-replace publication of the Archive, its Loading Plugin, then packed
-//! source cleanup. Loading Plugins of existing Archives are maintained after
-//! the last output. Empty directories are pruned whether or not Archive
-//! creation is requested. The phase records its output total, each attempt
-//! before the next output starts, and one final phase-level account into Run
-//! Evidence through the handle that opened its phase, which reaches nothing
-//! else. Run Evidence is the only holder of the attempts.
+//! Under Apply, when the Routing Policy requests Archive creation, the phase
+//! freezes an output plan for every Mod Root without mutating anything,
+//! checks staging capacity per volume, then runs one atomic attempt per
+//! output: write and no-replace publication of the Archive, its Loading
+//! Plugin, then packed source cleanup. Loading Plugins of existing Archives
+//! are maintained after the last output. Empty directories are pruned whether
+//! or not Archive creation is requested. Under Dry Run, the phase records
+//! itself as Planned, runs the same planning and before-creation Capacity
+//! Check without mutating or pruning anything, records the resulting warnings
+//! and Planned Archive Work, and writes its "would create" Application Log
+//! lines.
 
 mod attempt;
 mod planning;
@@ -35,14 +38,16 @@ use cao_archive_rules::ArchiveRules;
 use cao_winfs::is_reparse_point;
 
 use crate::execution::MutationState;
-use crate::routing::RequestedWork;
+use crate::routing::{ExecutionMode, RequestedWork};
 use crate::run::capacity::{
-    CapacityCheck, CapacityShortage, CapacityStage, CapacityVerdict, Demand,
+    CapacityCheck, CapacityShortage, CreationCapacityVerdict, Demand, record_capacity_warning,
 };
 use crate::run::staging::has_staging_component;
 use crate::run::{
-    ArchiveFinalizationHandle, ArchiveSeams, PlannedOutputArchive, RunDiagnostic,
-    RunDiagnosticCode, RunPhase, RunPreparation, TemporaryArtifactRegistry, take_panic_message,
+    ArchiveFinalizationHandle, ArchiveSeams, ByteSize, CancellationToken, MutableRunEvidence,
+    OutputPlanBasis, PlannedOutputArchive, RunDiagnostic, RunDiagnosticCode, RunFailure,
+    RunFailureCode, RunPhase, RunPhaseRecord, RunPreparation, TemporaryArtifactRegistry,
+    take_panic_message,
 };
 use crate::{AttemptOutcome, Error, OperationFailure};
 
@@ -271,15 +276,13 @@ impl Default for ArchiveFinalizationChoices {
     }
 }
 
-/// Runs the Archive Finalization Run Phase over the preparation's Mod Roots,
-/// writing its facts through `phase`, the handle that opened it. Archive
-/// Finalization's only mutating entry point: the Run Toolset calls it once
-/// per Apply run, and a Dry Run calls [`plan_archive_creation`] instead.
+/// Runs the Archive Finalization Run Phase over the preparation's Mod Roots
+/// in `mode`, writing its facts into `evidence`. This is Archive
+/// Finalization's only entry point: the mode-bound Run Toolset calls it once
+/// per run for both Apply and Dry Run.
 ///
-/// It plans in-process using `rules` (`cao-archive-rules`) and runs I/O over
-/// the run's seams: `seams.writer` writes planned Archives, `seams.reader`
-/// verifies a committed Archive is readable, and `capacity`, the run's
-/// Capacity Check, is the phase's only other filesystem seam. [`CapacityCheck`]
+/// Both modes plan in-process using `rules` (`cao-archive-rules`) and run the
+/// same before-creation Capacity Check through `capacity`. [`CapacityCheck`]
 /// is the only caller of `seams.volume_probe`: the phase never samples the
 /// probe itself, so every check and recheck groups Mod Roots by the volume
 /// identities the run froze. `choices` are the run's Archive Finalization
@@ -290,24 +293,32 @@ impl Default for ArchiveFinalizationChoices {
 /// matched as a case-insensitive substring of the `/`-separated path within
 /// the Mod Root.
 ///
-/// `phase` must have just opened the executed Archive Finalization phase,
-/// unplanned; the phase is finished through it. `cancelled` is polled
-/// between outputs and between Mod Roots, and inside an output attempt only
-/// while its Archive is written, before anything is published (audit BE-8),
-/// so an attempt is still atomic; cancelled planning finishes the phase as cancelled without an
-/// output total. A failure or panic of the phase's own work finishes it
-/// once as a phase-level `UnexpectedException` that keeps every attempt
+/// Under Apply, the phase opens an executed Archive Finalization handle; if
+/// `stop` is already cancelled once that phase record is published, the
+/// unplanned handle drops so the phase reports no result. Otherwise `cancelled`
+/// is polled during planning, between outputs, between Mod Roots, and inside
+/// an output attempt while its Archive is written, before anything is
+/// published (audit BE-8). A failure or panic of the phase's own work finishes
+/// it once as a phase-level `UnexpectedException` that keeps every attempt
 /// already recorded and forbids continuation. A Mod Root planning could not
 /// plan is left out while the others are finalized, and the phase then fails
-/// with `PlanningFailed`, which is safe to continue, unless it already
-/// failed some other way. The caller owns `artifacts` through Safety
-/// Cleanup.
+/// with `PlanningFailed`, which is safe to continue, unless it already failed
+/// some other way.
+///
+/// Under Dry Run, the phase records itself as Planned and stops if `stop` is
+/// cancelled or Archive creation is not requested. Otherwise it plans and
+/// checks capacity without touching `seams.writer`, `seams.reader`,
+/// `artifacts`, or the filesystem: a capacity shortage is logged and recorded
+/// as a warning without dropping any planned output, unplanned roots and plan
+/// warnings are recorded as diagnostics, every planned output is recorded as
+/// Planned Archive Work under [`OutputPlanBasis::EstimateFromModRootsAsTheyAre`],
+/// each output and each distinct Dummy Plugin gets a "would create"
+/// Application Log line, and a contained planning panic is recorded as an
+/// [`RunFailureCode::ArchiveCreationPlanningFailed`] Run Failure.
 ///
 /// # Errors
 /// Only a Run Evidence invariant violation, returned unchanged so the Run
-/// Executor still performs Safety Cleanup. The phase is then left
-/// unfinished: its streamed attempts stay in the evidence with default
-/// phase-level fields.
+/// Executor still performs Safety Cleanup.
 ///
 /// [`SelectedProfile::packing_exclusions`]: crate::run::SelectedProfile::packing_exclusions
 #[expect(
@@ -318,19 +329,70 @@ pub(crate) fn finalize_archives(
     seams: &ArchiveSeams,
     rules: &ArchiveRules,
     capacity: &CapacityCheck<'_>,
+    mode: ExecutionMode,
     choices: &ArchiveFinalizationChoices,
     preparation: &RunPreparation,
-    mut phase: ArchiveFinalizationHandle<'_, '_>,
+    evidence: &mut MutableRunEvidence<'_>,
     artifacts: &mut TemporaryArtifactRegistry,
+    stop: &CancellationToken,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), Error> {
+    match mode {
+        ExecutionMode::Apply => finalize_apply(
+            seams,
+            rules,
+            capacity,
+            choices,
+            preparation,
+            evidence,
+            artifacts,
+            stop,
+            cancelled,
+        ),
+        ExecutionMode::DryRun => finalize_dry_run(
+            rules,
+            capacity,
+            choices,
+            preparation,
+            evidence,
+            stop,
+            cancelled,
+        ),
+    }
+}
+
+/// Runs Archive Finalization under Apply: opens the executed phase handle,
+/// observes cancellation before planning, and contains any work panic so
+/// streamed attempts survive in the finished phase result.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the Apply phase's inputs, plus the cancellation token checked at phase entry"
+)]
+fn finalize_apply(
+    seams: &ArchiveSeams,
+    rules: &ArchiveRules,
+    capacity: &CapacityCheck<'_>,
+    choices: &ArchiveFinalizationChoices,
+    preparation: &RunPreparation,
+    evidence: &mut MutableRunEvidence<'_>,
+    artifacts: &mut TemporaryArtifactRegistry,
+    stop: &CancellationToken,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), Error> {
+    let mut phase = evidence.open_archive_finalization()?;
+    // Archive Finalization is a separate mutation boundary: observe
+    // cancellation before it. The unplanned handle is then dropped, which
+    // records nothing, so the phase reports no result.
+    if stop.is_cancelled() {
+        return Ok(());
+    }
     // The handle and the account are owned here, outside the panic
     // containment, and only lent to the contained work: a panic after
     // planning then still finishes the phase that holds every attempt
     // streamed so far, with every mutation fact established.
     let mut account = ArchiveFinalizationAccount::default();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run_phase(
+        run_apply_phase(
             seams,
             rules,
             capacity,
@@ -359,122 +421,71 @@ pub(crate) fn finalize_archives(
     phase.finish(account)
 }
 
-/// What planning a Dry Run's Archive creation produced.
-#[derive(Debug)]
-pub(crate) enum CreationPlanning {
-    /// The Routing Policy requests no Archive creation, so nothing was
-    /// planned.
-    NotRequested,
-    /// The output Archives an Apply run over the Mod Roots as they are now
-    /// would create, in plan order. Empty when nothing would be packed.
-    Planned {
-        /// The planned output Archives, in plan order.
-        outputs: Vec<PlannedOutputArchive>,
-        /// The Dry Run's warning, ready to record, of the shortage the Apply
-        /// run's Capacity Check would fail its Archive creation on before
-        /// any root mutates: the same check over the same
-        /// [`creation_demand`], so `None` exactly when that Apply run would
-        /// pass it.
-        capacity_warning: Option<RunDiagnostic>,
-        /// One warning per Mod Root planning could not plan, in run order:
-        /// the roots an Apply run would leave out with
-        /// [`ArchiveFinalizationFailure::PlanningFailed`].
-        unplanned: Vec<RunDiagnostic>,
-        /// The plan's own warnings, as [`plan_warnings`] lists them: the
-        /// same ones an Apply run records over the same Mod Roots.
-        plan_warnings: Vec<RunDiagnostic>,
-    },
-    /// Cancellation was observed while planning; nothing was planned.
-    Cancelled,
-    /// Planning panicked, with this message: the failure an Apply run
-    /// reports as the phase's Unexpected Exception. A Mod Root that merely
-    /// could not be planned is one of [`Self::Planned`]'s `unplanned`.
-    Failed(String),
-}
-
-/// Plans Archive Finalization's outputs for a Dry Run, from the same inputs
-/// as [`finalize_archives`]: the preparation's Mod Roots and Packing
-/// Exclusions, `choices`, and `rules`.
-///
-/// It stops where [`finalize_archives`] would start mutating: it never
-/// writes, commits or cleans an output, maintains no existing Loading
-/// Plugin and prunes no directory, so it never touches [`ArchiveWriter`].
-/// `cancelled` is polled as planning polls it under Apply.
-///
-/// It then runs the Capacity Check the Apply run would run before mutating,
-/// through `capacity`, the run's Capacity Check, over the same
-/// [`creation_demand`], and returns the warning it gives beside the outputs
-/// rather than failing: the Dry Run itself needs no space. The check only
-/// reads the volume probe, whose panics it contains.
-///
-/// Planning has no panic containment of its own, and a Dry Run has no
-/// attempt-phase handle to finish as an Unexpected Exception, so a planning
-/// panic is contained here and returned as [`CreationPlanning::Failed`] with
-/// its message.
-///
-/// [`ArchiveWriter`]: crate::run::ArchiveWriter
-pub(crate) fn plan_archive_creation(
+/// Runs Archive Finalization under Dry Run: records the phase as Planned,
+/// plans outputs and runs the before-creation Capacity Check without mutating
+/// anything, and records warnings, Planned Archive Work and Application Log
+/// lines.
+fn finalize_dry_run(
     rules: &ArchiveRules,
     capacity: &CapacityCheck<'_>,
     choices: &ArchiveFinalizationChoices,
     preparation: &RunPreparation,
-    cancelled: &dyn Fn() -> bool,
-) -> CreationPlanning {
-    if !preparation
-        .policy()
-        .requests(RequestedWork::ArchiveCreation)
+    evidence: &mut MutableRunEvidence<'_>,
+    stop: &CancellationToken,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), Error> {
+    evidence.record_phase(RunPhaseRecord::planned(RunPhase::ArchiveFinalization))?;
+    if stop.is_cancelled()
+        || !preparation
+            .policy()
+            .requests(RequestedWork::ArchiveCreation)
     {
-        return CreationPlanning::NotRequested;
+        return Ok(());
     }
-    let exclusions = checked_packing_exclusions(preparation);
-    let planned = catch_unwind(AssertUnwindSafe(|| {
-        let plan = plan_finalization(
-            preparation.mod_roots(),
-            choices,
-            rules,
-            &exclusions,
-            cancelled,
-        )?;
-        // The plan is held, not finalized, so the demand comes from the
-        // frozen plan exactly as an Apply run's does before it mutates.
-        let verdict = capacity.check(
-            CapacityStage::BeforeCreation,
-            &creation_demand(capacity, &plan).phase,
-        );
-        Ok((
-            planned_outputs(&plan),
-            verdict,
-            unplanned_warnings(&plan),
-            plan_warnings(&plan),
-        ))
-    }));
-    match planned {
-        Ok(Ok((outputs, verdict, unplanned, plan_warnings))) => {
-            // Matched outside the containment above, so an impossible arm
-            // panics rather than passing as a planning failure.
-            let capacity_warning = match verdict {
-                CapacityVerdict::Fits => None,
-                CapacityVerdict::Warn(warning) => Some(warning),
-                // The Run Toolset's mode-aware Archive steps are expected to
-                // remove these arms by sharing one entry point with
-                // `finalize_archives`: card 3, "The Run Toolset's Archive
-                // work knows its mode", of the 2026-10-30 architecture
-                // review, deferred by #652.
-                CapacityVerdict::FailRun(_) | CapacityVerdict::FailWork(_) => unreachable!(
-                    "Archive creation is planned only in a Dry Run, whose Capacity Check warns \
-                     before creation"
-                ),
-            };
-            CreationPlanning::Planned {
-                outputs,
-                capacity_warning,
-                unplanned,
-                plan_warnings,
-            }
+    let plan = match catch_unwind(AssertUnwindSafe(|| {
+        plan_creation(preparation, choices, rules, cancelled)
+    })) {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(PlanningCancelled)) => return Ok(()),
+        Err(payload) => {
+            evidence.record_failure(RunFailure::new(
+                RunFailureCode::ArchiveCreationPlanningFailed,
+                RunPhase::ArchiveFinalization,
+                take_panic_message(payload),
+            ));
+            return Ok(());
         }
-        Ok(Err(PlanningCancelled)) => CreationPlanning::Cancelled,
-        Err(payload) => CreationPlanning::Failed(take_panic_message(payload)),
+    };
+    match run_checked_creation(&plan, capacity, &mut FinalizationSink::DryRun { evidence }) {
+        Ok(()) => Ok(()),
+        Err(Escape::Evidence(error)) => Err(error),
+        Err(Escape::Work(detail)) => {
+            evidence.record_failure(RunFailure::new(
+                RunFailureCode::ArchiveCreationPlanningFailed,
+                RunPhase::ArchiveFinalization,
+                detail,
+            ));
+            Ok(())
+        }
     }
+}
+
+/// Plans Archive creation from `preparation`, `choices`, and `rules`: the one
+/// planning step shared by Apply and Dry Run.
+fn plan_creation(
+    preparation: &RunPreparation,
+    choices: &ArchiveFinalizationChoices,
+    rules: &ArchiveRules,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FinalizationPlan, PlanningCancelled> {
+    let exclusions = checked_packing_exclusions(preparation);
+    plan_finalization(
+        preparation.mod_roots(),
+        choices,
+        rules,
+        &exclusions,
+        cancelled,
+    )
 }
 
 /// One line per unplanned Mod Root, naming it and what failed, for the
@@ -591,15 +602,15 @@ fn planned_outputs(plan: &FinalizationPlan) -> Vec<PlannedOutputArchive> {
         .collect()
 }
 
-/// The phase's work, which plans the phase and streams each output attempt
-/// through `phase`. `account` accumulates in the caller, so an escaping
-/// failure or panic keeps every mutation fact established; the caller
-/// finishes the phase with it.
+/// The Apply phase's work, which plans the phase and streams each output
+/// attempt through `phase`. `account` accumulates in the caller, so an
+/// escaping failure or panic keeps every mutation fact established; the
+/// caller finishes the phase with it.
 #[expect(
     clippy::too_many_arguments,
     reason = "the phase's inputs, plus the handle and account its caller keeps across a panic"
 )]
-fn run_phase(
+fn run_apply_phase(
     seams: &ArchiveSeams,
     rules: &ArchiveRules,
     capacity: &CapacityCheck<'_>,
@@ -619,14 +630,7 @@ fn run_phase(
         phase.plan(0).map_err(Escape::Evidence)?;
         prune_empty_directories(preparation.mod_roots(), cancelled, account);
     } else {
-        let exclusions = checked_packing_exclusions(preparation);
-        let plan = match plan_finalization(
-            preparation.mod_roots(),
-            choices,
-            rules,
-            &exclusions,
-            cancelled,
-        ) {
+        let plan = match plan_creation(preparation, choices, rules, cancelled) {
             Ok(plan) => plan,
             Err(PlanningCancelled) => {
                 // Planning made no mutation and has no trustworthy output
@@ -642,7 +646,17 @@ fn run_phase(
         for warning in plan_warnings(&plan) {
             phase.retain_diagnostic(warning);
         }
-        finalize_plan(seams, capacity, &plan, artifacts, cancelled, phase, account)?;
+        run_checked_creation(
+            &plan,
+            capacity,
+            &mut FinalizationSink::Apply {
+                seams,
+                artifacts,
+                cancelled,
+                phase,
+                account,
+            },
+        )?;
         // Recorded after the other roots are finalized, and only when the
         // phase found no failure of its own: a shortage, plugin failure or
         // Unexpected Exception says more about the run, and every unplanned
@@ -657,28 +671,111 @@ fn run_phase(
     Ok(())
 }
 
-/// Publishes each planned output in one atomic attempt, then maintains
-/// Loading Plugins for existing Archives and prunes empty directories.
-///
-/// A volume must fit its whole phase before any root mutates: planned
-/// source deletion is never counted as space before it happens. Each
-/// attempt rechecks capacity first; a known shortage there stops the phase
-/// before mutation, with no plugin maintenance or pruning. An unsafe
-/// attempt stops later outputs. Plugin maintenance runs per Mod Root after
-/// every output, even with no outputs, rechecking only the plugin
-/// allowance the remaining roots still need. Pruning waits for all of it
-/// and is skipped after cancellation.
-fn finalize_plan(
-    seams: &ArchiveSeams,
-    capacity: &CapacityCheck<'_>,
+/// Where [`run_checked_creation`] records its before-creation Capacity Check
+/// verdict and executes or records the frozen plan.
+enum FinalizationSink<'s, 'e, 'a> {
+    Apply {
+        seams: &'s ArchiveSeams,
+        artifacts: &'s mut TemporaryArtifactRegistry,
+        cancelled: &'s (dyn Fn() -> bool + Sync),
+        phase: &'s mut ArchiveFinalizationHandle<'e, 'a>,
+        account: &'s mut ArchiveFinalizationAccount,
+    },
+    DryRun {
+        evidence: &'s mut MutableRunEvidence<'a>,
+    },
+}
+
+impl FinalizationSink<'_, '_, '_> {
+    /// Checks for cancellation observed between recording the Apply output
+    /// total and running the before-creation Capacity Check.
+    fn stopped_before_check(&mut self) -> bool {
+        match self {
+            Self::Apply {
+                cancelled, account, ..
+            } => {
+                if cancelled() {
+                    account.cancelled = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::DryRun { .. } => false,
+        }
+    }
+
+    /// Logs and records a before-creation capacity warning.
+    fn record_capacity_warning(&mut self, warning: RunDiagnostic) {
+        match self {
+            Self::Apply { phase, .. } => {
+                log::warn!("{}: {}", warning.path.display(), warning.detail);
+                phase.retain_diagnostic(warning);
+            }
+            Self::DryRun { evidence } => record_capacity_warning(evidence, warning),
+        }
+    }
+
+    /// Records a before-creation capacity shortage that stops Archive
+    /// creation before any Mod Root mutates.
+    fn record_shortage(
+        &mut self,
+        shortage: CapacityShortage,
+        plan: &FinalizationPlan,
+    ) -> Result<(), Escape> {
+        match self {
+            Self::Apply { phase, account, .. } => {
+                let archive = plan
+                    .outputs
+                    .iter()
+                    .find(|output| output.mod_root == shortage.root)
+                    .map(|output| output.archive_path.as_path());
+                record_shortage(shortage, archive, phase, account)
+            }
+            Self::DryRun { .. } => Ok(()),
+        }
+    }
+
+    /// Runs the post-check phase work: Apply publishes outputs, maintains
+    /// Loading Plugins and prunes; Dry Run records diagnostics, Planned
+    /// Archive Work and Application Log lines.
+    fn run(
+        &mut self,
+        plan: &FinalizationPlan,
+        capacity: &CapacityCheck<'_>,
+        dummy_demand: &Demand,
+    ) -> Result<(), Escape> {
+        match self {
+            Self::Apply {
+                seams,
+                artifacts,
+                cancelled,
+                phase,
+                account,
+            } => execute_apply_plan(
+                seams,
+                capacity,
+                plan,
+                dummy_demand,
+                artifacts,
+                *cancelled,
+                phase,
+                account,
+            ),
+            Self::DryRun { evidence } => record_dry_run_plan(plan, evidence),
+        }
+    }
+}
+
+/// Runs the before-creation Capacity Check once over `plan` for both Apply
+/// and Dry Run, then dispatches the verdict and post-check work through
+/// `sink` with no impossible arms.
+fn run_checked_creation(
     plan: &FinalizationPlan,
-    artifacts: &mut TemporaryArtifactRegistry,
-    cancelled: &(dyn Fn() -> bool + Sync),
-    phase: &mut ArchiveFinalizationHandle<'_, '_>,
-    account: &mut ArchiveFinalizationAccount,
+    capacity: &CapacityCheck<'_>,
+    sink: &mut FinalizationSink<'_, '_, '_>,
 ) -> Result<(), Escape> {
-    if cancelled() {
-        account.cancelled = true;
+    if sink.stopped_before_check() {
         return Ok(());
     }
     // Each root's volume is frozen the first time the Capacity Check asks
@@ -693,22 +790,81 @@ fn finalize_plan(
     // A Mod Root with no planned writes cannot run out of staging space
     // during this phase, so only roots with demand are checked, in root
     // order.
-    match capacity.check(CapacityStage::BeforeCreation, &phase_demand) {
-        CapacityVerdict::Fits => {}
-        CapacityVerdict::FailWork(shortage) => {
-            let archive = plan
-                .outputs
-                .iter()
-                .find(|output| output.mod_root == shortage.root)
-                .map(|output| output.archive_path.as_path());
-            return record_shortage(shortage, archive, phase, account);
+    match capacity.before_creation(&phase_demand) {
+        CreationCapacityVerdict::Fits => {}
+        CreationCapacityVerdict::Warn(warning) => sink.record_capacity_warning(warning),
+        CreationCapacityVerdict::FailWork(shortage) => {
+            return sink.record_shortage(shortage, plan);
         }
-        verdict @ (CapacityVerdict::FailRun(_) | CapacityVerdict::Warn(_)) => unreachable!(
-            "Archive Finalization runs only in an Apply run, whose shortage before creation \
-             fails only the phase's work, never {verdict:?}"
-        ),
     }
+    sink.run(plan, capacity, &dummy_demand)
+}
 
+/// Records a Dry Run's unplanned roots, plan warnings, output plan basis,
+/// planned outputs and "would create" Application Log lines.
+fn record_dry_run_plan(
+    plan: &FinalizationPlan,
+    evidence: &mut MutableRunEvidence<'_>,
+) -> Result<(), Escape> {
+    // Planning already logged each root it left out; the evidence carries it
+    // as a warning, as an Apply run carries it as a contained PlanningFailed.
+    for warning in unplanned_warnings(plan) {
+        evidence.record_diagnostic(warning);
+    }
+    // So did each output nothing would load and each root with names that
+    // differ only in case; an Apply run records the same warnings.
+    for warning in plan_warnings(plan) {
+        evidence.record_diagnostic(warning);
+    }
+    let outputs = planned_outputs(plan);
+    evidence
+        .record_output_plan_basis(OutputPlanBasis::EstimateFromModRootsAsTheyAre)
+        .map_err(Escape::Evidence)?;
+    // Outputs that share a fallback Loading Plugin name, such as an Archive
+    // and its Textures Archive, would need one Dummy Plugin, so each is
+    // reported once.
+    for (output, first_plugin) in PlannedOutputArchive::with_first_dummy_plugins(&outputs) {
+        // Recorded before it is reported, so the log never names an output
+        // the evidence refused.
+        evidence
+            .record_planned_output(output.clone())
+            .map_err(Escape::Evidence)?;
+        log::info!(
+            "would create {} ({} files, {})",
+            output.archive_path.display(),
+            output.file_count,
+            ByteSize(output.total_bytes)
+        );
+        if let Some(plugin) = first_plugin {
+            log::info!("would create Dummy Plugin {}", plugin.display());
+        }
+    }
+    Ok(())
+}
+
+/// Publishes each planned output in one atomic attempt, then maintains
+/// Loading Plugins for existing Archives and prunes empty directories.
+///
+/// Each attempt rechecks capacity first; a known shortage there stops the
+/// phase before mutation, with no plugin maintenance or pruning. An unsafe
+/// attempt stops later outputs. Plugin maintenance runs per Mod Root after
+/// every output, even with no outputs, rechecking only the plugin allowance
+/// the remaining roots still need. Pruning waits for all of it and is skipped
+/// after cancellation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the Apply execution inputs, plus the handle and account its caller keeps across a panic"
+)]
+fn execute_apply_plan(
+    seams: &ArchiveSeams,
+    capacity: &CapacityCheck<'_>,
+    plan: &FinalizationPlan,
+    dummy_demand: &Demand,
+    artifacts: &mut TemporaryArtifactRegistry,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    phase: &mut ArchiveFinalizationHandle<'_, '_>,
+    account: &mut ArchiveFinalizationAccount,
+) -> Result<(), Escape> {
     for (index, _) in plan.outputs.iter().enumerate() {
         if cancelled() {
             account.cancelled = true;
@@ -720,7 +876,7 @@ fn finalize_plan(
             artifacts,
             seams,
             capacity,
-            &dummy_demand,
+            dummy_demand,
             &mut account.mutations,
             cancelled,
         ) else {

@@ -10,7 +10,7 @@ use cao_archive_rules::{ArchiveRules, Game};
 use crate::CompletedMutation;
 use crate::Error;
 use crate::execution::AssetExecutionResult;
-use crate::routing::{ExecutionMode, RoutedAsset};
+use crate::routing::RoutedAsset;
 use crate::run::{
     ArchiveSeams, AssetAttemptAdapter, AssetAttemptPort, AssetBackendFactory,
     AssetInitializationCancelled, CancellationToken, OptimizationRunResult,
@@ -155,11 +155,11 @@ impl ScriptedToolset {
     }
 
     /// A fresh Run Toolset over this script, as a provider returns for one
-    /// run in `mode`, built through the production [`RunToolset::new`] over
-    /// the fake Archive seams and `self.archive_rules`. A scripted fake
-    /// backend, or a scripted adapter, is created afresh for each Toolset.
-    pub fn toolset(self: &Arc<Self>, mode: ExecutionMode) -> RunToolset {
-        self.toolset_over(self.fake_seams(), self.archive_rules, mode)
+    /// run, built through the production [`RunToolset::new`] over the fake
+    /// Archive seams and `self.archive_rules`. A scripted fake backend, or a
+    /// scripted adapter, is created afresh for each Toolset.
+    pub fn toolset(self: &Arc<Self>) -> RunToolset {
+        self.toolset_over(self.fake_seams(), self.archive_rules)
     }
 
     /// The Archive seams over this script's shared fakes: `reader`,
@@ -174,14 +174,12 @@ impl ScriptedToolset {
     }
 
     /// A fresh Run Toolset whose Asset attempts follow this script and whose
-    /// Archive work goes over `seams` and `archive_rules`, for a run in
-    /// `mode`. It is built through the production [`RunToolset::new`], as
-    /// [`Self::toolset`] is.
+    /// Archive work goes over `seams` and `archive_rules`. It is built
+    /// through the production [`RunToolset::new`], as [`Self::toolset`] is.
     pub fn toolset_over(
         self: &Arc<Self>,
         seams: ArchiveSeams,
         archive_rules: ArchiveRules,
-        mode: ExecutionMode,
     ) -> RunToolset {
         let backend: Option<Box<dyn AssetAttemptPort>> = match &self.assets {
             AssetAttempts::FakeBackend(factory) => {
@@ -197,7 +195,6 @@ impl ScriptedToolset {
             }),
             seams,
             archive_rules,
-            mode,
         )
     }
 
@@ -272,21 +269,19 @@ impl ProviderLoads {
         }
     }
 
-    /// Counts one load and returns the profile with a fresh Run Toolset whose
-    /// Asset attempts follow `assets` and whose Archive work goes over
-    /// `seams`, built with `request`'s Execution Mode as the production
-    /// provider builds it.
+    /// Counts one load and returns the profile with a fresh mode-agnostic Run
+    /// Toolset whose Asset attempts follow `assets` and whose Archive work
+    /// goes over `seams`.
     fn load(
         &self,
         assets: &Arc<ScriptedToolset>,
         seams: ArchiveSeams,
         archive_rules: ArchiveRules,
-        request: &RunRequest,
     ) -> Result<(SelectedProfile, RunToolset), Error> {
         self.count.fetch_add(1, Ordering::SeqCst);
         Ok((
             self.profile.clone(),
-            assets.toolset_over(seams, archive_rules, request.execution_mode()),
+            assets.toolset_over(seams, archive_rules),
         ))
     }
 }
@@ -341,12 +336,11 @@ pub fn execute_run(
 }
 
 impl RunConfigurationProvider for ToolsetConfiguration {
-    fn load(&self, request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
+    fn load(&self, _request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
         self.loads.load(
             &self.toolset,
             self.toolset.fake_seams(),
             self.toolset.archive_rules,
-            request,
         )
     }
 }
@@ -407,8 +401,8 @@ impl SeamsConfiguration {
 }
 
 impl RunConfigurationProvider for SeamsConfiguration {
-    fn load(&self, request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
+    fn load(&self, _request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
         self.loads
-            .load(&self.assets, (self.seams)(), self.archive_rules, request)
+            .load(&self.assets, (self.seams)(), self.archive_rules)
     }
 }

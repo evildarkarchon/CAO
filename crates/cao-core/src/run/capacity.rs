@@ -5,9 +5,10 @@
 //! what a shortage means: per-volume accounting, sampling the
 //! [`VolumeProbe`] with its panic rule, the per-run freeze of volume
 //! identities, the shortage's wording, and the verdict. A caller builds a
-//! [`Demand`] of each Mod Root's estimated bytes, names the
-//! [`CapacityStage`] it checks at, and records the [`CapacityVerdict`] the
-//! [`CapacityCheck`] returns.
+//! [`Demand`] of each Mod Root's estimated bytes, calls the check method for
+//! its stage ([`CapacityCheck::before_extraction`],
+//! [`CapacityCheck::before_creation`] or [`CapacityCheck::recheck_at`]), and
+//! records the narrow verdict it returns.
 //!
 //! The rule is decided here, in one place, so that changing it is a
 //! one-module change: a shortage before any Archive is extracted is a Run
@@ -23,51 +24,54 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::routing::ExecutionMode;
 use crate::run::{
-    RunDiagnostic, RunDiagnosticCode, RunFailure, RunFailureCode, RunPhase, VolumeProbe,
-    take_panic_message,
+    MutableRunEvidence, RunDiagnostic, RunDiagnosticCode, RunFailure, RunFailureCode, RunPhase,
+    VolumeProbe, take_panic_message,
 };
 
-/// Where in an Optimization Run a Capacity Check runs, which with the run's
-/// Execution Mode decides what a shortage means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CapacityStage {
-    /// Archive discovery's preflight, before any Archive is extracted.
-    BeforeExtraction,
-    /// Archive Finalization's phase-wide check before any Mod Root mutates,
-    /// and a Dry Run's planning check over the same creation demand.
-    BeforeCreation,
-    /// A check just before one piece of Archive work: an Archive
-    /// extraction attempt, an output attempt, or one Mod Root's Loading
-    /// Plugin maintenance. A shortage fails only the work it guards.
-    Recheck,
-}
-
-/// What a Capacity Check found, decided from its [`CapacityStage`] and the
-/// run's Execution Mode, for the caller to record without deciding it.
-///
-/// | Stage             | Apply     | Dry Run   |
-/// |-------------------|-----------|-----------|
-/// | Before extraction | Fail run  | Warn      |
-/// | Before creation   | Fail work | Warn      |
-/// | Recheck           | Fail work | Fail work |
-///
-/// A Dry Run never reaches a recheck; giving it *Fail work* keeps the
-/// verdict total without an impossible arm.
+/// What a Capacity Check before any Archive is extracted found, decided from
+/// the run's Execution Mode, for Archive discovery's preflight to record
+/// without deciding it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CapacityVerdict {
+pub(crate) enum ExtractionCapacityVerdict {
     /// The work fits, or free space is unknown.
     Fits,
-    /// The run fails before extracting anything: a ready-to-record Archive
-    /// Insufficient Capacity Run Failure at Discovering Archives, attributed
-    /// to the Mod Root that ran short.
+    /// An Apply run fails before extracting anything: a ready-to-record
+    /// Archive Insufficient Capacity Run Failure at Discovering Archives,
+    /// attributed to the Mod Root that ran short.
     FailRun(RunFailure),
-    /// Only the guarded Archive work fails; its module turns the shortage
-    /// into its own Insufficient Capacity Operation Failure.
+    /// A Dry Run previews the Apply run's shortage: a ready-to-record
+    /// warning-level [`RunDiagnosticCode::CapacityShortage`] at Discovering
+    /// Archives whose detail names the root's volume.
+    Warn(RunDiagnostic),
+}
+
+/// What a Capacity Check before Archive creation found, decided from the
+/// run's Execution Mode, for Archive Finalization to record without deciding
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CreationCapacityVerdict {
+    /// The work fits, or free space is unknown.
+    Fits,
+    /// An Apply run fails only the guarded Archive creation work; Archive
+    /// Finalization turns the shortage into its own Insufficient Capacity
+    /// Operation Failure.
     FailWork(CapacityShortage),
     /// A Dry Run previews the Apply run's shortage: a ready-to-record
-    /// warning-level [`RunDiagnosticCode::CapacityShortage`] whose phase
-    /// follows the stage and whose detail names the root's volume.
+    /// warning-level [`RunDiagnosticCode::CapacityShortage`] at Archive
+    /// Finalization whose detail names the root's volume.
     Warn(RunDiagnostic),
+}
+
+/// Records a Dry Run's capacity `warning`, the
+/// [`RunDiagnosticCode::CapacityShortage`] its Capacity Check returned, in
+/// `evidence`, and logs it to the Application Log as a warning; neither fails
+/// the run.
+pub(crate) fn record_capacity_warning(
+    evidence: &mut MutableRunEvidence<'_>,
+    warning: RunDiagnostic,
+) {
+    log::warn!("{}: {}", warning.path.display(), warning.detail);
+    evidence.record_diagnostic(warning);
 }
 
 /// Checks estimated Archive work against the free space on each affected
@@ -83,8 +87,9 @@ pub(crate) enum CapacityVerdict {
 /// Unknown free space never fails a check, and a root on an unknown volume is
 /// checked against the whole demand.
 ///
-/// A check is built with its run's Execution Mode, so callers name only the
-/// [`CapacityStage`] and get back a [`CapacityVerdict`].
+/// A check is built with its run's Execution Mode, so callers invoke the
+/// stage-specific check method and get back a narrow verdict with no
+/// impossible arms.
 pub(crate) struct CapacityCheck<'p> {
     probe: &'p dyn VolumeProbe,
     volumes: FrozenVolumes,
@@ -125,55 +130,18 @@ impl<'p> CapacityCheck<'p> {
         Demand::default()
     }
 
-    /// The verdict at `stage` over `demand`: [`CapacityVerdict::Fits`]
-    /// unless a root with demand of its own is known to run short, and
-    /// otherwise the verdict for the first such root, in the order roots were
-    /// added to `demand`.
-    pub(crate) fn check(&self, stage: CapacityStage, demand: &Demand) -> CapacityVerdict {
-        self.verdict(stage, self.first_shortage(demand))
-    }
-
-    /// The verdict at `stage` for `root` alone, tested against the whole of
-    /// `demand` on its volume, so other roots' demand sharing that volume is
-    /// charged to it as well.
-    pub(crate) fn check_at(
-        &self,
-        stage: CapacityStage,
-        demand: &Demand,
-        root: &Path,
-    ) -> CapacityVerdict {
-        self.verdict(stage, self.shortage_at(demand, root))
-    }
-
-    /// [`Self::check_at`] at [`CapacityStage::Recheck`]: the shortage that
-    /// fails the one piece of Archive work guarded, or `None` when it fits or
-    /// free space is unknown.
-    ///
-    /// The verdict still comes from the stage table, so a recheck that ever
-    /// meant more than failing its work would panic here rather than be
-    /// silently recorded as a work failure by every caller.
-    pub(crate) fn recheck_at(&self, demand: &Demand, root: &Path) -> Option<CapacityShortage> {
-        match self.check_at(CapacityStage::Recheck, demand, root) {
-            CapacityVerdict::Fits => None,
-            CapacityVerdict::FailWork(shortage) => Some(shortage),
-            // A recheck runs only once Archive work may have mutated a Mod
-            // Root, where the table never fails the run or merely warns.
-            verdict @ (CapacityVerdict::FailRun(_) | CapacityVerdict::Warn(_)) => {
-                unreachable!("a recheck fails only the work it guards, never {verdict:?}")
-            }
-        }
-    }
-
-    /// What `shortage`, found at `stage`, means in this check's run: the
-    /// whole stage × mode rule, in one table.
-    fn verdict(&self, stage: CapacityStage, shortage: Option<CapacityShortage>) -> CapacityVerdict {
-        let Some(shortage) = shortage else {
-            return CapacityVerdict::Fits;
+    /// Archive discovery's preflight verdict over `demand`, before any
+    /// Archive is extracted: [`ExtractionCapacityVerdict::Fits`] unless a
+    /// root with demand of its own is known to run short, in which case an
+    /// Apply run fails before extracting anything and a Dry Run warns.
+    pub(crate) fn before_extraction(&self, demand: &Demand) -> ExtractionCapacityVerdict {
+        let Some(shortage) = self.first_shortage(demand) else {
+            return ExtractionCapacityVerdict::Fits;
         };
-        match (stage, self.mode) {
+        match self.mode {
             // An Apply run must not start extracting what it cannot fit, so
             // no Mod Root is left half-extracted.
-            (CapacityStage::BeforeExtraction, ExecutionMode::Apply) => CapacityVerdict::FailRun(
+            ExecutionMode::Apply => ExtractionCapacityVerdict::FailRun(
                 RunFailure::new(
                     RunFailureCode::ArchiveInsufficientCapacity,
                     RunPhase::DiscoveringArchives,
@@ -184,18 +152,37 @@ impl<'p> CapacityCheck<'p> {
             ),
             // A Dry Run needs no space, so it only previews the shortage and
             // still reports its whole plan.
-            (CapacityStage::BeforeExtraction, ExecutionMode::DryRun) => {
-                CapacityVerdict::Warn(self.warning(RunPhase::DiscoveringArchives, &shortage))
-            }
-            (CapacityStage::BeforeCreation, ExecutionMode::DryRun) => {
-                CapacityVerdict::Warn(self.warning(RunPhase::ArchiveFinalization, &shortage))
-            }
+            ExecutionMode::DryRun => ExtractionCapacityVerdict::Warn(
+                self.warning(RunPhase::DiscoveringArchives, &shortage),
+            ),
+        }
+    }
+
+    /// Archive Finalization's phase-wide verdict over `demand`, before any
+    /// Mod Root mutates: [`CreationCapacityVerdict::Fits`] unless a root with
+    /// demand of its own is known to run short, in which case an Apply run
+    /// fails only the Archive creation work and a Dry Run warns.
+    pub(crate) fn before_creation(&self, demand: &Demand) -> CreationCapacityVerdict {
+        let Some(shortage) = self.first_shortage(demand) else {
+            return CreationCapacityVerdict::Fits;
+        };
+        match self.mode {
             // Once extraction may have run, the rest of the run is still safe
             // to continue, so a shortage fails only the work it guards.
-            (CapacityStage::BeforeCreation, ExecutionMode::Apply) | (CapacityStage::Recheck, _) => {
-                CapacityVerdict::FailWork(shortage)
-            }
+            ExecutionMode::Apply => CreationCapacityVerdict::FailWork(shortage),
+            // A Dry Run needs no space, so it only previews the shortage and
+            // still reports its whole plan.
+            ExecutionMode::DryRun => CreationCapacityVerdict::Warn(
+                self.warning(RunPhase::ArchiveFinalization, &shortage),
+            ),
         }
+    }
+
+    /// A check just before one piece of Archive work at `root`, tested
+    /// against the whole of `demand` on its volume: the shortage that fails
+    /// the guarded work, or `None` when it fits or free space is unknown.
+    pub(crate) fn recheck_at(&self, demand: &Demand, root: &Path) -> Option<CapacityShortage> {
+        self.shortage_at(demand, root)
     }
 
     /// Tests `root` against the whole of `demand` on its volume: the
@@ -624,39 +611,11 @@ mod tests {
         assert_eq!(probe.lookups("a"), 2);
     }
 
-    /// The verdict a check in `mode` over `probe` gives for `stage`, through
-    /// both entry points: the first short root of a demand of 300 bytes at
-    /// `root`, and `root` itself against that demand. Both must agree.
-    fn verdict_of(
-        probe: &TableProbe,
-        mode: ExecutionMode,
-        stage: CapacityStage,
-        root: &str,
-    ) -> CapacityVerdict {
-        let check = CapacityCheck::sharing(probe, &FrozenVolumes::default(), mode);
-        let demand = demand_of(&check, &[(root, 300)]);
-        let verdict = check.check(stage, &demand);
-        assert_eq!(check.check_at(stage, &demand, Path::new(root)), verdict);
-        verdict
-    }
-
     /// #655: the Capacity Check decides what a shortage means from the stage
-    /// it runs at and the run's Execution Mode, one verdict per cell. A Dry
-    /// Run never reaches a recheck; its cell fails the work so the verdict
-    /// stays total.
+    /// it runs at and the run's Execution Mode, through a narrow verdict per
+    /// stage.
     #[test]
     fn each_stage_and_mode_has_its_own_verdict() {
-        use CapacityStage::{BeforeCreation, BeforeExtraction, Recheck};
-        use ExecutionMode::{Apply, DryRun};
-
-        /// What one cell's verdict must be, before its contents are checked.
-        #[derive(Debug, PartialEq)]
-        enum Expected {
-            FailRun,
-            FailWork,
-            Warn(RunPhase),
-        }
-
         let probe = TableProbe::default()
             .with_volume("a", "c")
             .with_available("a", 250);
@@ -665,49 +624,53 @@ mod tests {
             required: 300,
             available: 250,
         };
-        for (stage, mode, expected) in [
-            (BeforeExtraction, Apply, Expected::FailRun),
-            (
-                BeforeExtraction,
-                DryRun,
-                Expected::Warn(RunPhase::DiscoveringArchives),
-            ),
-            (BeforeCreation, Apply, Expected::FailWork),
-            (
-                BeforeCreation,
-                DryRun,
-                Expected::Warn(RunPhase::ArchiveFinalization),
-            ),
-            (Recheck, Apply, Expected::FailWork),
-            (Recheck, DryRun, Expected::FailWork),
-        ] {
-            let cell = format!("{stage:?} in {mode:?}");
-            match verdict_of(&probe, mode, stage, "a") {
-                CapacityVerdict::FailRun(failure) => {
-                    assert_eq!(expected, Expected::FailRun, "{cell}");
-                    assert_eq!(
-                        failure.code,
-                        RunFailureCode::ArchiveInsufficientCapacity,
-                        "{cell}"
-                    );
-                    assert_eq!(failure.phase, RunPhase::DiscoveringArchives, "{cell}");
-                    assert_eq!(failure.path, Path::new("a"), "{cell}");
-                    assert_eq!(failure.detail, shortage.to_string(), "{cell}");
-                    assert_eq!(failure.capacity_shortage.as_deref(), Some(&shortage));
-                }
-                CapacityVerdict::FailWork(found) => {
-                    assert_eq!(expected, Expected::FailWork, "{cell}");
-                    assert_eq!(found, shortage, "{cell}");
-                }
-                CapacityVerdict::Warn(warning) => {
-                    assert_eq!(expected, Expected::Warn(warning.phase), "{cell}");
-                    assert_eq!(warning.code, RunDiagnosticCode::CapacityShortage);
-                    assert_eq!(warning.path, Path::new("a"), "{cell}");
-                    assert_eq!(warning.capacity_shortage.as_ref(), Some(&shortage));
-                }
-                CapacityVerdict::Fits => panic!("{cell}: a known shortage fits"),
+
+        let apply = CapacityCheck::sharing(&probe, &FrozenVolumes::default(), ExecutionMode::Apply);
+        let dry_run =
+            CapacityCheck::sharing(&probe, &FrozenVolumes::default(), ExecutionMode::DryRun);
+        let demand = demand_of(&apply, &[("a", 300)]);
+
+        match apply.before_extraction(&demand) {
+            ExtractionCapacityVerdict::FailRun(failure) => {
+                assert_eq!(failure.code, RunFailureCode::ArchiveInsufficientCapacity);
+                assert_eq!(failure.phase, RunPhase::DiscoveringArchives);
+                assert_eq!(failure.path, Path::new("a"));
+                assert_eq!(failure.detail, shortage.to_string());
+                assert_eq!(failure.capacity_shortage.as_deref(), Some(&shortage));
             }
+            other => panic!("BeforeExtraction in Apply must FailRun, got {other:?}"),
         }
+
+        match dry_run.before_extraction(&demand) {
+            ExtractionCapacityVerdict::Warn(warning) => {
+                assert_eq!(warning.code, RunDiagnosticCode::CapacityShortage);
+                assert_eq!(warning.phase, RunPhase::DiscoveringArchives);
+                assert_eq!(warning.path, Path::new("a"));
+                assert_eq!(warning.capacity_shortage.as_ref(), Some(&shortage));
+            }
+            other => panic!("BeforeExtraction in DryRun must Warn, got {other:?}"),
+        }
+
+        assert_eq!(
+            apply.before_creation(&demand),
+            CreationCapacityVerdict::FailWork(shortage.clone())
+        );
+
+        match dry_run.before_creation(&demand) {
+            CreationCapacityVerdict::Warn(warning) => {
+                assert_eq!(warning.code, RunDiagnosticCode::CapacityShortage);
+                assert_eq!(warning.phase, RunPhase::ArchiveFinalization);
+                assert_eq!(warning.path, Path::new("a"));
+                assert_eq!(warning.capacity_shortage.as_ref(), Some(&shortage));
+            }
+            other => panic!("BeforeCreation in DryRun must Warn, got {other:?}"),
+        }
+
+        assert_eq!(
+            apply.recheck_at(&demand, Path::new("a")),
+            Some(shortage.clone())
+        );
+        assert_eq!(dry_run.recheck_at(&demand, Path::new("a")), Some(shortage));
     }
 
     /// A recheck hands its caller the shortage that fails the guarded work,
@@ -745,19 +708,25 @@ mod tests {
             .with_volume("roomy", "c")
             .with_available("roomy", 300)
             .panicking_at("panicking");
-        for stage in [
-            CapacityStage::BeforeExtraction,
-            CapacityStage::BeforeCreation,
-            CapacityStage::Recheck,
-        ] {
-            for mode in [ExecutionMode::Apply, ExecutionMode::DryRun] {
-                for root in ["roomy", "unknown", "panicking"] {
-                    assert_eq!(
-                        verdict_of(&probe, mode, stage, root),
-                        CapacityVerdict::Fits,
-                        "{root} at {stage:?} in {mode:?}"
-                    );
-                }
+        for mode in [ExecutionMode::Apply, ExecutionMode::DryRun] {
+            let check = CapacityCheck::sharing(&probe, &FrozenVolumes::default(), mode);
+            for root in ["roomy", "unknown", "panicking"] {
+                let demand = demand_of(&check, &[(root, 300)]);
+                assert_eq!(
+                    check.before_extraction(&demand),
+                    ExtractionCapacityVerdict::Fits,
+                    "before_extraction for {root} in {mode:?}"
+                );
+                assert_eq!(
+                    check.before_creation(&demand),
+                    CreationCapacityVerdict::Fits,
+                    "before_creation for {root} in {mode:?}"
+                );
+                assert_eq!(
+                    check.recheck_at(&demand, Path::new(root)),
+                    None,
+                    "recheck_at for {root} in {mode:?}"
+                );
             }
         }
     }
@@ -776,12 +745,10 @@ mod tests {
             ("known", "volume volume-1"),
             ("unknown", "the volume holding this Mod Root"),
         ] {
-            let CapacityVerdict::Warn(warning) = verdict_of(
-                &probe,
-                ExecutionMode::DryRun,
-                CapacityStage::BeforeExtraction,
-                root,
-            ) else {
+            let check =
+                CapacityCheck::sharing(&probe, &FrozenVolumes::default(), ExecutionMode::DryRun);
+            let demand = demand_of(&check, &[(root, 300)]);
+            let ExtractionCapacityVerdict::Warn(warning) = check.before_extraction(&demand) else {
                 panic!("a Dry Run warns of a shortage before extraction");
             };
 

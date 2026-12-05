@@ -9,8 +9,8 @@
 //! outputs is the cancellation poll, and only the crate supplies it:
 //! production polls the run's token, which cannot panic. So this scenario
 //! drives the phase through the executor's crate-private work seam,
-//! [`RunExecutor::execute_with_work`], whose work opens Archive Finalization
-//! and runs it over the real Run Toolset with a poll that panics once the
+//! [`RunExecutor::execute_with_work`], whose work runs Archive Finalization
+//! over the real mode-bound Run Toolset with a poll that panics once the
 //! first output has been written. Everything else, Preparing included, is a
 //! production run over the fakes.
 
@@ -76,8 +76,7 @@ fn a_panic_after_the_plan_reaching_the_outer_containment_keeps_the_streamed_atte
         },
         &CancellationToken::new(),
         create_run_id(),
-        move |preparation, choices, toolset, evidence, artifacts, _stop| {
-            let finalization = evidence.open_archive_finalization()?;
+        move |preparation, choices, toolset, evidence, artifacts, stop| {
             // Planning and the first output poll before anything is
             // written; the poll before the second output is the first to
             // follow a write, so it panics between the two outputs.
@@ -87,11 +86,12 @@ fn a_panic_after_the_plan_reaching_the_outer_containment_keeps_the_streamed_atte
                 }
                 false
             };
-            toolset.finalize_archives(
+            toolset.finalize_archives_with_cancel(
                 preparation,
                 &choices.archive_finalization,
-                finalization,
+                evidence,
                 artifacts,
+                stop,
                 &panicking_poll,
             )?;
             Ok(ControlFlow::Continue(()))
@@ -153,13 +153,13 @@ fn cancelled_planning_finishes_phase_as_cancelled_without_output_total() {
         },
         &CancellationToken::new(),
         create_run_id(),
-        move |preparation, choices, toolset, evidence, artifacts, _stop| {
-            let finalization = evidence.open_archive_finalization()?;
-            toolset.finalize_archives(
+        move |preparation, choices, toolset, evidence, artifacts, stop| {
+            toolset.finalize_archives_with_cancel(
                 preparation,
                 &choices.archive_finalization,
-                finalization,
+                evidence,
                 artifacts,
+                stop,
                 &|| true,
             )?;
             Ok(ControlFlow::Continue(()))
