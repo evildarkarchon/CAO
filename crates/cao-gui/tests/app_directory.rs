@@ -1,7 +1,5 @@
-//! Deviation 1 (Rust-only): profiles resolve against the app directory `main`
-//! derives from the exe, never against the working directory. C++ CAO opened
-//! `profiles/` relative to the working directory, so a shortcut with another
-//! start-in folder lost them.
+//! Profiles resolve against the app directory `main` derives from the
+//! executable path, never against the process working directory.
 //!
 //! The working directory is process-wide, so the test that changes it has a
 //! file of its own; the other test here uses absolute paths only.
@@ -15,8 +13,8 @@ use slint::Model;
 fn launched_from_another_start_in_folder_the_window_finds_its_own_profiles() {
     headless();
     let install = app_dir("install");
-    // The start-in folder has a `profiles/` of its own, which C++ would have
-    // used: one profile, named and selected so it cannot be mistaken.
+    // The start-in folder has a decoy `profiles/` of its own: one profile,
+    // named and selected so it cannot be mistaken for the install's profiles.
     let start_in = scratch_dir("start_in");
     let decoy = start_in.join("profiles").join("Decoy");
     std::fs::create_dir_all(&decoy).unwrap();
@@ -66,7 +64,11 @@ fn an_install_without_profiles_does_not_start() {
     headless();
     let empty = scratch_dir("no_profiles");
     let desktop = std::rc::Rc::new(FakeDesktop::default());
-    let error = match cao_gui::App::new(&empty, desktop) {
+    let error = match cao_gui::App::new(
+        &empty,
+        desktop,
+        cao_optimizers::composition::run_service(&empty),
+    ) {
         Ok(_) => panic!("the window started without profiles"),
         Err(error) => error,
     };

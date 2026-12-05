@@ -1,7 +1,7 @@
-//! The Cathedral Assets Optimizer exe: finds the app directory, sets up Slint
-//! and the Application Log, and opens the main window (#508, #511).
+//! The Cathedral Assets Optimizer executable: locates the install directory,
+//! sets up Slint and the Application Log, and opens the main window.
 
-// A GUI exe opens no console, as CMake's `add_executable(... WIN32 ...)` did (#471).
+// A GUI executable opens no console window.
 #![windows_subsystem = "windows"]
 
 use std::process::ExitCode;
@@ -37,14 +37,15 @@ fn run() -> anyhow::Result<()> {
         .select()
         .context("the winit/femtovg backend could not be started")?;
 
-    // Deviation 1: the app directory is the exe's, never the working directory,
-    // and only here is it derived; everything else is handed it.
+    // The app directory is derived from the executable path, never the working
+    // directory, and passed explicitly to every subsystem.
     let app_dir = cao_gui::app_directory().context("the exe's directory could not be found")?;
-    // Before the window, as C++ `configureLogging` was, so the Log tab replays
-    // everything logged from here on (deviation 24).
+    // Install the Application Log before the window exists so the Log tab
+    // replays startup records from the beginning of the session.
     let log =
         cao_gui::bootstrap_log(&app_dir).context("the Application Log could not be started")?;
-    let app = cao_gui::App::new(&app_dir, Rc::new(cao_gui::NativeDesktop))?;
+    let service = cao_optimizers::composition::run_service(&app_dir);
+    let app = cao_gui::App::new(&app_dir, Rc::new(cao_gui::NativeDesktop), service)?;
     app.attach_log(log);
     app.run()?;
     Ok(())
