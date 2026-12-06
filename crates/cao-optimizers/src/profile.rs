@@ -1,9 +1,10 @@
 //! The one place a Profile becomes run facts.
 //!
-//! From a Profile's settings (`profile.ini`), this module derives its Archive
-//! Rules (`cao-archive-rules`'s [`ArchiveRules`], built once per read), its
-//! Profile Capabilities with the Archive extension those rules write, and the
-//! backend's `TextureProfile` (its per-run texture settings) and Mesh Target.
+//! From a Profile's `profile.ini`, this module derives its Archive Rules
+//! (`cao-archive-rules`'s [`ArchiveRules`], built once per read), its Profile
+//! Capabilities with the Archive extension those rules write, and the
+//! backend's `TextureProfile` (its Texture Target and interface-compression
+//! rule) and Mesh Target.
 //! Preparing compiles a run's routing and builds its Toolset and work from
 //! these, and the GUI gates its asset tabs from the same Profile
 //! Capabilities, so the two never disagree about what a Profile supports.
@@ -84,9 +85,9 @@ fn capabilities_with(
     ProfileCapabilities::define(archive_rules.extension, &capabilities)
 }
 
-/// The profile's Texture settings, as the texture optimizer takes them: its
-/// Texture Target (`texturesFormat`, `texturesUnwantedFormats`) and whether
-/// interface Textures are compressed (`texturesCompressInterface`).
+/// The profile's Texture Target (`texturesFormat`, `texturesUnwantedFormats`)
+/// and interface-compression rule (`texturesCompressInterface`), as the
+/// texture optimizer takes them.
 ///
 /// Each Texture Target member's stored number is its `DXGI_FORMAT` value, so
 /// every member maps to the format of that number.

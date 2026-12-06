@@ -145,23 +145,23 @@ fn finalization_mod_root(scenario: &str, name: &str) -> PathBuf {
 fn finalize(
     game: Game,
     root: &Path,
-    settings: ArchiveFinalizationChoices,
+    choices: ArchiveFinalizationChoices,
     capacity: Option<u64>,
 ) -> ArchiveFinalizationResult {
-    finalize_probing(game, root, settings, Arc::new(Capacity(capacity)))
+    finalize_probing(game, root, choices, Arc::new(Capacity(capacity)))
 }
 
 /// [`finalize`] with any volume probe, which the run's Toolset shares.
 fn finalize_probing(
     game: Game,
     root: &Path,
-    settings: ArchiveFinalizationChoices,
+    choices: ArchiveFinalizationChoices,
     capacity: Arc<dyn VolumeProbe>,
 ) -> ArchiveFinalizationResult {
     let rules = ArchiveRules::get(game);
     let archive_run = ArchiveRunRequest::new(root)
         .with_archive_extension(rules.extension)
-        .with_archive_finalization(settings);
+        .with_archive_finalization(choices);
     let configuration = archive_run
         .seams_configuration(production_seams_with_probe(capacity))
         .with_archive_rules(rules);
@@ -522,9 +522,9 @@ fn the_capacity_estimate_covers_the_published_archive_and_plugin() {
     ] {
         let root = finalization_mod_root(&format!("estimate-{game:?}"), "mod");
         write(&root, "meshes/asset.nif", &[b'x'; 8192]);
-        let settings = ArchiveFinalizationChoices::default();
+        let choices = ArchiveFinalizationChoices::default();
 
-        let rejected = finalize(game, &root, settings, Some(0));
+        let rejected = finalize(game, &root, choices, Some(0));
         let estimate = rejected.attempts[0]
             .outcome
             .failure()
@@ -532,7 +532,7 @@ fn the_capacity_estimate_covers_the_published_archive_and_plugin() {
             .expect("no space is a capacity shortage")
             .required;
 
-        let result = finalize(game, &root, settings, None);
+        let result = finalize(game, &root, choices, None);
         assert_eq!(result.attempts.len(), 1);
         let attempt = &result.attempts[0];
         assert!(attempt.succeeded(), "{game:?}: {:?}", attempt.outcome);
@@ -582,17 +582,30 @@ fn existing_archive_plugin_names_follow_the_profile() {
 /// once, and an existing full plugin or exact dummy is kept as it is.
 #[test]
 fn existing_fo4_archives_share_one_loading_plugin() {
-    for preexisting in ["none", "full-plugin", "exact-dummy"] {
-        let root = finalization_mod_root(&format!("shared-plugin-{preexisting}"), "mod");
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PreexistingPlugin {
+        None,
+        FullPlugin,
+        ExactDummy,
+    }
+
+    for preexisting in [
+        PreexistingPlugin::None,
+        PreexistingPlugin::FullPlugin,
+        PreexistingPlugin::ExactDummy,
+    ] {
+        let root = finalization_mod_root(&format!("shared-plugin-{preexisting:?}"), "mod");
         write(&root, "bundle - Main.ba2", b"retained main archive");
         write(&root, "bundle - Textures.ba2", b"retained texture archive");
         let dummy_path = root.join("bundle.esp");
         let full = root.join("bundle.esm");
         let (original, bytes) = match preexisting {
-            "full-plugin" => (full.clone(), b"full loading plugin".to_vec()),
-            _ => (dummy_path.clone(), dummy(Game::Fo4)),
+            PreexistingPlugin::FullPlugin => (full.clone(), b"full loading plugin".to_vec()),
+            PreexistingPlugin::None | PreexistingPlugin::ExactDummy => {
+                (dummy_path.clone(), dummy(Game::Fo4))
+            }
         };
-        if preexisting != "none" {
+        if preexisting != PreexistingPlugin::None {
             std::fs::write(&original, &bytes).unwrap();
         }
 
@@ -604,17 +617,17 @@ fn existing_fo4_archives_share_one_loading_plugin() {
         );
 
         assert!(result.attempts.is_empty());
-        assert_eq!(result.failure, None, "{preexisting}");
+        assert_eq!(result.failure, None, "{preexisting:?}");
         assert!(result.safe_to_continue);
-        if preexisting == "none" {
+        if preexisting == PreexistingPlugin::None {
             assert_eq!(result.mutations.len(), 1);
             assert_eq!(result.mutations[0].path, dummy_path);
             assert_eq!(result.mutations[0].mutation, MutationState::Committed);
         } else {
-            assert!(result.mutations.is_empty(), "{preexisting}");
+            assert!(result.mutations.is_empty(), "{preexisting:?}");
         }
-        assert_eq!(std::fs::read(&original).unwrap(), bytes, "{preexisting}");
-        if preexisting == "full-plugin" {
+        assert_eq!(std::fs::read(&original).unwrap(), bytes, "{preexisting:?}");
+        if preexisting == PreexistingPlugin::FullPlugin {
             assert!(!dummy_path.exists());
         }
     }
@@ -639,12 +652,12 @@ fn output_names_come_from_full_plugins_not_exact_dummies() {
         );
         write(&root, "dummy.esp", &dummy(game));
         write(&root, "loader.esm", &vec![0u8; dummy(game).len()]);
-        let settings = ArchiveFinalizationChoices {
+        let choices = ArchiveFinalizationChoices {
             compress: false,
             ..ArchiveFinalizationChoices::default()
         };
 
-        let result = finalize(game, &root, settings, None);
+        let result = finalize(game, &root, choices, None);
 
         assert_eq!(result.attempts.len(), 1);
         let attempt = &result.attempts[0];
@@ -698,7 +711,7 @@ fn a_plugin_appearing_at_another_recognized_name_is_reused() {
                 VolumeProbes.volume_identity(root)
             }
         }
-        let settings = ArchiveFinalizationChoices {
+        let choices = ArchiveFinalizationChoices {
             compress: false,
             ..ArchiveFinalizationChoices::default()
         };
@@ -706,7 +719,7 @@ fn a_plugin_appearing_at_another_recognized_name_is_reused() {
         let result = finalize_probing(
             game,
             &root,
-            settings,
+            choices,
             Arc::new(Appearing {
                 plugin: alternate.clone(),
                 appeared: Arc::clone(&appeared),
@@ -735,25 +748,25 @@ fn a_plugin_appearing_at_another_recognized_name_is_reused() {
     }
 }
 
-/// **Deviation 21**, with the real FO4 rules. Textures always go into their
-/// own compressed DX10 Textures BA2, even with merging asked for and
-/// compression off; the Main BA2 holds only the other files, uncompressed.
+/// With FO4's Archive Rules, Textures always go into their own compressed DX10
+/// Textures BA2, even when merging is requested and compression is off; the
+/// Main BA2 holds only the other files, uncompressed.
 #[test]
-fn deviation_21_fo4_textures_always_get_a_compressed_dx10_ba2() {
-    let root = finalization_mod_root("deviation-21", "mod");
+fn fo4_textures_always_get_a_compressed_dx10_ba2() {
+    let root = finalization_mod_root("fo4-textures-dx10", "mod");
     write_dds(
         &root.join("textures/asset.dds"),
         DXGI_FORMAT_R8G8B8A8_UNORM,
         64,
     );
     write(&root, "meshes/asset.nif", &b"NiTriShape ".repeat(200));
-    let settings = ArchiveFinalizationChoices {
+    let choices = ArchiveFinalizationChoices {
         compress: false,
         merge_textures: true,
         ..ArchiveFinalizationChoices::default()
     };
 
-    let result = finalize(Game::Fo4, &root, settings, None);
+    let result = finalize(Game::Fo4, &root, choices, None);
 
     assert_eq!(result.attempts.len(), 2);
     assert!(result.attempts.iter().all(|attempt| attempt.succeeded()));

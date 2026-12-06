@@ -366,7 +366,7 @@ fn a_typeless_dds_loads_as_its_unorm_equivalent() {
 }
 
 #[test]
-fn a_texture_path_longer_than_the_old_fixed_buffer_loads() {
+fn a_texture_path_longer_than_max_path_loads() {
     let mut path = scratch_dir("load-long-path");
     while path.as_os_str().len() <= 1100 {
         path.push("a-deliberately-long-folder-name-for-deep-mod-trees");

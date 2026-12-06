@@ -1,16 +1,16 @@
-//! The Animation optimizer (#502), ported from C++ `AnimationsOptimizer`.
+//! The Animation optimizer.
 //!
 //! An SSE user's LE Animations are converted by running `hkxcmd.exe convert
-//! <src> -o <dst> -v AMD64` as a subprocess, as C++ did. The exe is
-//! `bin/hkxcmd.exe` in the app directory the composition root is given, never
-//! the working directory (deviation 1). Core stages the output before calling
-//! the backend, because `hkxcmd` writes straight to the path it is given, and
+//! <src> -o <dst> -v AMD64` as a subprocess. The exe is always resolved as
+//! `bin/hkxcmd.exe` under the app directory given to the composition root,
+//! never from the working directory. Core stages the output before calling the
+//! backend, because `hkxcmd` writes straight to the path it is given, and
 //! publishes it afterwards; a failed conversion is an Asset Failure that never
 //! reaches publication.
 //!
 //! An Animation already in SSE's 64-bit packfile format is recognised from its
-//! header ([`hkx_layout`]) and never handed to the converter (audit BE-7), so
-//! a second run, or a run over a native SSE mod, starts no process for it.
+//! header ([`hkx_layout`]) and never handed to the converter, so a second run,
+//! or a run over a native SSE mod, starts no process for it.
 
 use std::io::{self, Read};
 use std::os::windows::process::CommandExt as _;
@@ -21,21 +21,19 @@ use std::time::{Duration, Instant};
 
 use cao_winfs::{compare_ordinal_ignore_case, is_reparse_point};
 
-/// How long one conversion may run before it is stopped: C++ called
-/// `QProcess::waitForFinished()` with its default of 30 seconds.
+/// How long one conversion may run before the converter process is stopped.
 pub const CONVERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `CREATE_NO_WINDOW`: `hkxcmd` is a console program, and the GUI has no
 /// console for it to share, so without this every Animation would flash a
-/// console window. Qt 5's `QProcess` passed it whenever its parent had no
-/// console.
+/// console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// How often a running converter is checked for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Log text that `hkxcmd` prints for a load or save failure while still
-/// exiting 0, matched case-insensitively as C++ did.
+/// exiting 0, matched case-insensitively.
 const FAILURE_MARKERS: [&str; 4] = [
     "not loadable",
     "failed to save file",
@@ -61,7 +59,7 @@ pub enum HkxLayout {
     /// which the converter turns into SSE's.
     Packfile32,
     /// Anything else, such as an XML or tagfile Animation or a file too short
-    /// to hold a header. The converter decides what to make of it, as before.
+    /// to hold a header. The converter decides what to make of it.
     Other,
 }
 
@@ -131,9 +129,8 @@ pub enum AnimationError {
 
 /// The `hkxcmd.exe` converter of one run.
 ///
-/// Like C++'s optimizer it checks for the exe once, on the first conversion,
-/// and logs its absence once; every later conversion fails without starting
-/// anything.
+/// Checks for the exe once, on the first conversion, and logs its absence
+/// once; every later conversion fails without starting anything.
 #[derive(Debug, Clone)]
 pub struct Hkxcmd {
     exe: PathBuf,
@@ -225,16 +222,17 @@ impl Hkxcmd {
         result
     }
 
-    /// Runs the converter on `source`, and judges its result as C++ did.
+    /// Runs the converter on `source` and checks its exit status, log output,
+    /// and staged result.
     fn run(&self, source: &Path, output: &Path) -> Result<(), AnimationError> {
-        // Absolute, with native separators, as C++ passed them. An explicit
-        // output keeps every converter write within the staged receipt;
-        // passing only an input would let hkxcmd create an unregistered
-        // "-out" sibling. These stay plain paths: hkxcmd is a separate
-        // program, so CAO's extended-length conversion (WS-1) cannot reach
-        // its file calls, and a path past MAX_PATH works only if hkxcmd
-        // itself handles one. When it does not, the failure is this
-        // Animation's own, contained like any other converter failure.
+        // Pass absolute paths with native separators. An explicit output keeps
+        // every converter write within the staged receipt; passing only an
+        // input would let hkxcmd create an unregistered "-out" sibling. These
+        // stay plain paths: hkxcmd is a separate program, so CAO's
+        // extended-length conversion cannot reach its file calls, and a path
+        // past MAX_PATH works only if hkxcmd itself handles one. When it does
+        // not, the failure is this Animation's own, contained like any other
+        // converter failure.
         let absolute = |path: &Path| {
             std::path::absolute(path).map_err(|error| AnimationError::Path {
                 path: source.to_path_buf(),
@@ -305,7 +303,7 @@ impl Hkxcmd {
 }
 
 /// Whether `output` is an empty regular `.hkx` file, not a link, and not
-/// `source` itself in any spelling: C++'s precondition on its staging file.
+/// `source` itself in any spelling.
 fn is_empty_staging_file(source: &Path, output: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(output) else {
         return false;
@@ -321,8 +319,7 @@ fn is_empty_staging_file(source: &Path, output: &Path) -> bool {
 }
 
 /// Whether `left` and `right` resolve to the same canonical path, compared
-/// ordinally ignoring case, as C++ compared `canonicalFilePath`s. A path that
-/// does not resolve matches nothing.
+/// ordinally ignoring case. A path that does not resolve matches nothing.
 fn same_path(left: &Path, right: &Path) -> bool {
     match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => compare_ordinal_ignore_case(&left, &right).is_eq(),
@@ -468,7 +465,7 @@ mod tests {
         write(&dir, "staged.hkx", b"");
         let exe = std::env::current_exe().unwrap();
         let mut hkxcmd = Hkxcmd::new(exe)
-            .with_timeout(Duration::from_secs(1))
+            .with_timeout(Duration::from_secs(2))
             .with_command(hold_output_command);
 
         let started = Instant::now();
