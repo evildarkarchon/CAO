@@ -1,4 +1,4 @@
-//! The window's rules (`rules.rs`), driven headlessly through the real
+//! The window's rules (`profile_form.rs`), driven headlessly through the real
 //! `.slint` components (spec seam 4). Each rule is pinned twice: when the user
 //! changes the control that triggers it, and when the settings that trigger it
 //! load from the INI files. A rule forces only what a control shows, so each

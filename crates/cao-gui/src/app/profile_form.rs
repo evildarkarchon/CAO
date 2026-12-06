@@ -60,9 +60,9 @@ pub(super) enum SaveScope {
 pub(super) struct SaveFailures {
     /// Every failure, in the order the files were written.
     pub(super) messages: Vec<String>,
-    /// Whether `profile.ini` was among them. A run reads its settings from
+    /// Whether `profile.ini` failed to save. A run reads its settings from
     /// that file, so a run must not start on a stale one (#545).
-    pub(super) settings: bool,
+    pub(super) profile_ini_failed: bool,
 }
 
 /// The saved Profile state handed to `RunController` when starting an
@@ -397,7 +397,7 @@ impl ProfileForm {
                 failures.messages.push(format!(
                     "The profile's settings could not be saved: {error}"
                 ));
-                failures.settings = true;
+                failures.profile_ini_failed = true;
             }
             loaded.settings = settings;
         }
@@ -940,15 +940,14 @@ fn read_options(ui: &MainWindow, current: &Options, settings_read: bool) -> Opti
 /// name the window lists it by.
 fn show_settings(ui: &MainWindow, settings: &ProfileSettings) {
     let bsa = ui.global::<BsaTab>();
-    // Show the Profile's requested Archive Limit when given, or the game's
-    // default Archive Limit directly from `ArchiveRules` when not given.
-    // Explicit sizes are kept unclamped here so hand-written values above the
-    // game's Archive Size Cap stay intact until the user edits the spin box.
-    let archive_limit = settings
-        .max_bsa_uncompressed_size
-        .requested()
-        .unwrap_or_else(|| ArchiveRules::for_profile(settings.bsa_game, None).archive_limit());
-    bsa.set_archive_limit(gigabytes_of(archive_limit));
+    // Write explicit sizes directly (kept unclamped here so hand-written values
+    // above the game's Archive Size Cap stay intact until the user edits the
+    // spin box). When no size was given (`ArchiveLimitSource::GameDefault`),
+    // `apply_rules` writes the game's default from its single `ArchiveRules`
+    // evaluation.
+    if let Some(archive_limit) = settings.max_bsa_uncompressed_size.requested() {
+        bsa.set_archive_limit(gigabytes_of(archive_limit));
+    }
     bsa.set_game_index(choice_index(settings.bsa_game));
 
     let meshes = ui.global::<MeshesTab>();

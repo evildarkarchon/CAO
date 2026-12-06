@@ -239,7 +239,7 @@ impl App {
         for message in &failures.messages {
             self.error("Save", message);
         }
-        !failures.settings
+        !failures.profile_ini_failed
     }
 
     /// Saves the window and closes it, once no run holds it open.
