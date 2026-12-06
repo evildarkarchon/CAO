@@ -1,30 +1,27 @@
-//! Mesh optimization with nifly, ported from C++ `MeshesOptimizer` (#504).
+//! Mesh optimization with nifly (#504).
 //!
-//! [`MeshOptimizer`] loads a Mesh with `nifly-sys`, decides from the mesh
-//! level what `OptimizeFor` call, if any, the Mesh gets, and saves it. Meshes
-//! are processed one at a time on the Run Worker, as in C++: a [`Nif`] is
-//! `Send` but not `Sync`, and a nifly call cannot be interrupted, so
-//! cancellation waits for the Mesh in progress.
+//! [`MeshOptimizer`] loads a Mesh with `nifly-sys`, decides from the run's Mesh
+//! Work Choices what `OptimizeFor` call, if any, the Mesh gets, and saves it.
+//! Meshes are processed one at a time on the Run Worker: a [`Nif`] is `Send`
+//! but not `Sync`, and a nifly call cannot be interrupted, so cancellation
+//! waits for the Mesh in progress.
 //!
-//! Two C++ behaviours are ported as-is (#460):
+//! Key optimization rules:
 //!
-//! - `scan()` asks whether the profile's *target* version is Skyrim LE, not
-//!   the Mesh's own, so under an LE target every valid Mesh is a critical
-//!   issue.
+//! - `scan()` checks whether the Mesh is not SSE-compatible or whether the
+//!   Mesh Target is Skyrim LE, so under an LE target every valid Mesh scans as
+//!   a critical issue.
 //! - `OptimizeFor` converts only between Skyrim LE and SSE. For any other pair,
 //!   an FO4 target included, it changes nothing.
-//!
-//! What C++ did with that no-op is not ported (audit BE-6). C++ counted a
-//! Mesh as changed from its level and scan alone, so a Mesh `OptimizeFor` left
-//! alone was still saved again, and logged nothing. Here a Mesh changes when
-//! `OptimizeFor` converted it, when the medium level or above saves every
-//! valid Mesh again, or when Resave is on. A Mesh already in the target's
-//! version is left alone quietly; one in a version that cannot be converted
-//! at all is a warning. Dry Run predicts the same from the Mesh's version.
-//! A save that only reproduces the Mesh is then dropped by core. nifly's save
-//! reaches a fixed point within two saves (pinned by `nifly-sys`'s fixture
-//! tests), so a Mesh re-saved on every run is a change on the first run, at
-//! most once more on the second, and never after.
+//! - A Mesh changes when `OptimizeFor` converts it, when the medium level or
+//!   above saves every valid Mesh again, or when Resave is on. A Mesh already
+//!   in the Mesh Target's version is left alone quietly; one in a version that
+//!   cannot be converted at all is logged as a warning. Dry Run predicts the
+//!   same from the Mesh's version. A save that only reproduces the Mesh is
+//!   then dropped by core. nifly's save reaches a fixed point within two saves
+//!   (pinned by `nifly-sys`'s fixture tests), so a Mesh re-saved on every run
+//!   is a change on the first run, at most once more on the second, and never
+//!   after.
 //!
 //! A C++ exception inside nifly ([`NifError::Exception`]) is returned from
 //! here like any other nifly error; the backend reports it as the failure of
@@ -32,52 +29,24 @@
 //! decode, which Apply quarantines (see [`crate::backend`]).
 //!
 //! Headpart Meshes (#505) are those the run's [`HeadpartList`] names and those
-//! on a facegen path. Deviation 17 fixes two things C++ did:
-//!
-//! - It matched a Mesh by its absolute path cut at the first `/meshes/`, so a
-//!   `meshes` folder at or above the Mod Root shifted the path. Here a Mesh is
-//!   matched by its game path within its Mod Root.
-//! - Its Dry Run left out the facegen rule, so it reported less than Apply
-//!   did. Here Dry Run applies it too.
+//! on a facegen path. Each Mesh is matched by its game path within its Mod
+//! Root, and Dry Run applies the facegen rule just as Apply does.
 
 use std::path::Path;
 
 use cao_core::routing::{ExecutionMode, MeshVariant};
-use cao_core::run::MeshLevel;
+use cao_core::run::{MeshChoices, MeshLevel};
 use nifly_sys::{LoadOptions, Nif, NifError, NifVersion, OptimizeOptions, OptimizeReport};
 
 use crate::headparts::HeadpartList;
 
-/// The per-run Mesh options: C++ `OptionsCAO`'s Mesh fields, validated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MeshSettings {
-    /// `iMeshesOptimizationLevel`: 0 (off), 1 (necessary), 2 (medium) or 3
-    /// (full).
-    pub level: MeshLevel,
-    /// `bMeshesHeadparts`: optimize Headpart Meshes as head parts.
-    pub headparts: bool,
-    /// `bMeshesResave`: save every loaded Mesh again, whatever the level.
-    pub resave: bool,
+/// Whether Headpart Meshes get their own rule: from the necessary level up.
+/// Below it a run needs no headpart list.
+pub(crate) fn recognises_headparts(choices: &MeshChoices) -> bool {
+    choices.level >= MeshLevel::NECESSARY
 }
 
-impl MeshSettings {
-    /// Whether Headpart Meshes get their own rule: from the necessary level
-    /// up, as in C++. Below it a run needs no headpart list.
-    pub fn recognises_headparts(&self) -> bool {
-        self.level >= MeshLevel::NECESSARY
-    }
-
-    /// Whether every valid Mesh is saved again whatever `OptimizeFor` does:
-    /// from the medium level up, or with Resave on. nifly's save itself
-    /// updates bounds, drops unreferenced blocks and sorts them, which is the
-    /// light optimization the medium level adds.
-    fn resaves(&self) -> bool {
-        self.resave || self.level >= MeshLevel::MEDIUM
-    }
-}
-
-/// What `scan()` makes of a loaded Mesh. C++ also had `lightIssue`, which no
-/// scan ever returned.
+/// What `scan()` makes of a loaded Mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Scan {
     /// The Mesh is not valid; nothing is done with it.
@@ -92,8 +61,9 @@ enum Scan {
 /// The Mesh optimizer of one run.
 #[derive(Debug, Clone)]
 pub struct MeshOptimizer {
-    settings: MeshSettings,
-    /// The profile's `meshesFileVersion`, `meshesUser` and `meshesStream`.
+    choices: MeshChoices,
+    /// The Selected Profile's Mesh Target (`meshesFileVersion`, `meshesUser`,
+    /// `meshesStream`).
     target: NifVersion,
     /// The run's Headpart Mesh list, from the profile and its plugins. Empty
     /// until [`MeshOptimizer::with_headparts`], when only the facegen rule
@@ -102,13 +72,21 @@ pub struct MeshOptimizer {
 }
 
 impl MeshOptimizer {
-    /// An optimizer applying `settings`, converting towards `target`.
-    pub fn new(settings: MeshSettings, target: NifVersion) -> Self {
+    /// An optimizer applying `choices`, converting towards `target`.
+    pub fn new(choices: MeshChoices, target: NifVersion) -> Self {
         Self {
-            settings,
+            choices,
             target,
             headparts: HeadpartList::default(),
         }
+    }
+
+    /// Whether every valid Mesh is saved again whatever `OptimizeFor` does:
+    /// from the medium level up, or with Resave on. nifly's save itself
+    /// updates bounds, drops unreferenced blocks and sorts them, which is the
+    /// light optimization the medium level adds.
+    fn resaves(&self) -> bool {
+        self.choices.resave || self.choices.level >= MeshLevel::MEDIUM
     }
 
     /// This optimizer, recognising the Headpart Meshes `headparts` names.
@@ -153,13 +131,13 @@ impl MeshOptimizer {
             .inspect_err(|_| log::error!("Cannot save mesh: {}", path.display()))
     }
 
-    /// C++ `scan()`: a valid Mesh is a critical issue when it is not
-    /// SSE-compatible, or when the *target* is Skyrim LE (ported as-is).
+    /// Classifies a loaded Mesh: a valid Mesh is a critical issue when it is
+    /// not SSE-compatible, or when the Mesh Target is Skyrim LE.
     fn scan(&self, nif: &mut Nif) -> Result<Scan, NifError> {
         if !nif.is_valid() {
             return Ok(Scan::DoNotProcess);
         }
-        // `||` keeps C++'s order: compatibility is always checked first.
+        // Check SSE compatibility before the target so nifly errors surface consistently.
         if !nif.is_sse_compatible()? || self.target.is_sk() {
             Ok(Scan::CriticalIssue)
         } else {
@@ -176,17 +154,16 @@ impl MeshOptimizer {
     /// up, and on any Mesh at the full level; with head parts off, a Headpart
     /// Mesh gets none. The Mesh changed when that call converted it, and also,
     /// whatever the call did, from the medium level up or with Resave on
-    /// ([`MeshSettings::resaves`]). A call nifly answers with a version
-    /// mismatch changed nothing, so on its own it no longer saves the Mesh
-    /// (audit BE-6); see [`log_mismatch`] for what is logged.
+    /// (`Self::resaves`). A call nifly answers with a version mismatch changed
+    /// nothing, so on its own it does not save the Mesh; see
+    /// `Self::log_mismatch` for what is logged.
     ///
     /// Dry Run evaluates the same rules without touching `nif`, the facegen
-    /// rule included (deviation 17), predicting the conversion from the Mesh's
-    /// version as nifly decides it ([`NifVersion::converts_to`]).
+    /// rule included, predicting the conversion from the Mesh's version as
+    /// nifly decides it ([`NifVersion::converts_to`]).
     ///
     /// `path` is matched by its game path within `mod_root`, the Mod Root the
-    /// attempt is attributed to (deviation 17), and logged; see
-    /// [`game_path`].
+    /// attempt is attributed to, and logged; see `game_path`.
     ///
     /// # Errors
     /// The [`NifError`] a nifly call reported.
@@ -201,20 +178,20 @@ impl MeshOptimizer {
         if scan == Scan::DoNotProcess {
             return Ok(false);
         }
-        let level = self.settings.level;
+        let level = self.choices.level;
         let shown = path.display();
         let game_path = game_path(path, mod_root);
-        // Qt matched both rules ignoring case.
-        let is_headpart = self.settings.recognises_headparts()
+        // Both headpart matching rules are case-insensitive.
+        let is_headpart = recognises_headparts(&self.choices)
             && (self.headparts.contains(&game_path)
                 || game_path.to_lowercase().contains("facegen"));
 
         // Why `OptimizeFor` runs, if it does: the same in both modes.
         let reason = if is_headpart {
-            if !self.settings.headparts {
+            if !self.choices.headparts {
                 log::trace!("Headpart mesh ignored: {shown}");
             }
-            self.settings
+            self.choices
                 .headparts
                 .then_some("as an headpart due to necessary optimization")
         } else {
@@ -240,7 +217,7 @@ impl MeshOptimizer {
                     log::info!("{shown} would be optimized due to medium optimization");
                 }
             }
-            return Ok(converts || self.settings.resaves());
+            return Ok(converts || self.resaves());
         }
 
         let mut converted = false;
@@ -259,7 +236,7 @@ impl MeshOptimizer {
                 converted = true;
             }
         }
-        Ok(converted || self.settings.resaves())
+        Ok(converted || self.resaves())
     }
 
     /// Logs an `OptimizeFor` call that could not convert the Mesh, whose
@@ -308,9 +285,9 @@ fn game_path(path: &Path, mod_root: &Path) -> String {
     relative.to_string_lossy().replace('\\', "/")
 }
 
-/// Logs what one `OptimizeFor` call that converted a Mesh did, as C++'s
-/// `print_res` did, at the verbose level. A version mismatch, which changes
-/// nothing, is logged by [`MeshOptimizer::log_mismatch`] instead.
+/// Logs what one `OptimizeFor` call that converted a Mesh did at the verbose
+/// level. A version mismatch, which changes nothing, is logged by
+/// [`MeshOptimizer::log_mismatch`] instead.
 fn log_report(report: &OptimizeReport) {
     let list = |names: &[String]| format!("[{}]", names.join(", "));
     log::trace!(
@@ -328,4 +305,85 @@ fn log_report(report: &OptimizeReport) {
         list(&report.shapes_part_triangulated),
         list(&report.shapes_tangents_added),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use cao_core::routing::{ExecutionMode, MeshVariant};
+    use cao_core::run::{MeshChoices, MeshLevel};
+    use nifly_sys::NifVersion;
+
+    use super::MeshOptimizer;
+    use crate::test_support::{scratch_dir, write};
+
+    /// The bytes of nifly's fixture `name`.
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nifly-sys/vendor/nifly/tests")
+            .join(name);
+        std::fs::read(path).unwrap()
+    }
+
+    /// Dry Run applies the facegen rule, as Apply does, so it reports an
+    /// SSE-compatible Mesh on a facegen path at the necessary level as one that
+    /// would change.
+    #[test]
+    fn dry_run_applies_the_facegen_rule() {
+        let dir = scratch_dir("headparts-dry-run-facegen");
+        let mod_root = dir.join("FaceMod");
+        let facegen = "meshes/actors/character/facegendata/facegeom/facemod.esp/00000801.nif";
+        let le_mesh = fixture("TestNifFile_Animated_LE.nif");
+        write(&mod_root, facegen, &le_mesh);
+        write(&mod_root, "meshes/actors/character/plain.nif", &le_mesh);
+        let choices = MeshChoices {
+            level: MeshLevel::NECESSARY,
+            headparts: true,
+            resave: false,
+        };
+        let optimizer = MeshOptimizer::new(choices, NifVersion::SSE);
+        let would_change = |relative: &str| {
+            let path = mod_root.join(relative);
+            let mut nif = optimizer.load(&path, MeshVariant::Standard).unwrap();
+            optimizer
+                .optimize(&mut nif, &path, &mod_root, ExecutionMode::DryRun)
+                .unwrap()
+        };
+
+        assert!(would_change(facegen));
+        assert!(!would_change("meshes/actors/character/plain.nif"));
+    }
+
+    /// Audit BE-6: Dry Run predicts from a Mesh's version what Apply's
+    /// `OptimizeFor` call finds, so under TES5 at the necessary level it
+    /// reports the SSE Mesh, which converts, and not the LE one, which cannot.
+    #[test]
+    fn a_dry_run_predicts_which_meshes_convert() {
+        let dir = scratch_dir("mesh-dry-run-prediction");
+        write(
+            &dir,
+            "le.nif",
+            &fixture("TestNifFile_Optimize_LE_to_SE.nif"),
+        );
+        write(&dir, "sse.nif", &fixture("TestNifFile_Static_SE.nif"));
+        let optimizer = MeshOptimizer::new(
+            MeshChoices {
+                level: MeshLevel::NECESSARY,
+                headparts: true,
+                resave: false,
+            },
+            NifVersion::SK,
+        );
+        let changes = |name: &str, mode| {
+            let path = dir.join(name);
+            let mut nif = optimizer.load(&path, MeshVariant::Standard).unwrap();
+            optimizer.optimize(&mut nif, &path, &dir, mode).unwrap()
+        };
+
+        for (name, converts) in [("le.nif", false), ("sse.nif", true)] {
+            assert_eq!(changes(name, ExecutionMode::DryRun), converts, "{name}");
+            assert_eq!(changes(name, ExecutionMode::Apply), converts, "{name}");
+        }
+    }
 }

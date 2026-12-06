@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use cao_core::execution::{AssetExecutionFailure, MutationState};
 use cao_core::run::{MutationKind, OptimizationRunResult, RunOutcome};
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use cao_profiles::{OptimizationMode, Options};
 use common::{app_dir, profile_options, scratch_dir, serial, snapshot_tree, start_and_wait, write};
 use directxtex::{CP_FLAGS_NONE, DXGI_FORMAT_R8G8B8A8_UNORM, ScratchImage, TGA_FLAGS_NONE};

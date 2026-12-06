@@ -2,10 +2,9 @@
 //! Optimization Run does its requested work.
 //!
 //! They are core-owned, domain-level values. No DXGI format, NIF version or
-//! other backend type appears here; the composition root turns them into its
-//! backend's settings. Each constructor enforces its own invariant and returns
-//! a [`WorkChoiceError`] rather than panicking, so no code downstream has to
-//! recheck one.
+//! other backend type appears here; the optimizers consume them directly. Each
+//! constructor enforces its own invariant and returns a [`WorkChoiceError`]
+//! rather than panicking, so no code downstream has to recheck one.
 //!
 //! Work Choices never request work or decide routing: requested work alone
 //! does. Choices for work that is not requested are carried and have no

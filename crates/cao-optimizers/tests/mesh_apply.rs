@@ -18,16 +18,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cao_core::execution::{AssetExecutionFailure, MutationState};
-use cao_core::routing::{ExecutionMode, MeshVariant};
-use cao_core::run::{MeshLevel, OptimizationRunResult, RunOutcome};
-use cao_optimizers::composition::run_service;
-use cao_optimizers::meshes::{MeshOptimizer, MeshSettings};
+use cao_core::run::{OptimizationRunResult, RunOutcome};
+use cao_optimizers::run_service;
 use cao_profiles::Options;
 use common::{
     STAGING_CONTROL_FILES, app_dir, edit_profile, profile_options, scratch_dir, serial,
     snapshot_tree, staging_leftovers, start_and_wait, write,
 };
-use nifly_sys::{LoadOptions, Nif, NifVersion};
+use nifly_sys::{LoadOptions, Nif};
 
 /// A Skyrim LE Mesh (stream 83).
 const LE_MESH: &str = "TestNifFile_Optimize_LE_to_SE.nif";
@@ -327,34 +325,6 @@ fn a_second_run_at_the_medium_level_commits_nothing() {
     );
     assert_eq!(read(&mod_root, "meshes/sse.nif"), saved);
     assert_eq!(staging_leftovers(&mod_root), STAGING_CONTROL_FILES);
-}
-
-/// Audit BE-6: Dry Run predicts from a Mesh's version what Apply's
-/// `OptimizeFor` call finds, so under TES5 at the necessary level it reports
-/// the SSE Mesh, which converts, and not the LE one, which cannot.
-#[test]
-fn a_dry_run_predicts_which_meshes_convert() {
-    let dir = scratch_dir("mesh-dry-run-prediction");
-    write(&dir, "le.nif", &fixture(LE_MESH));
-    write(&dir, "sse.nif", &fixture(SSE_MESH));
-    let optimizer = MeshOptimizer::new(
-        MeshSettings {
-            level: MeshLevel::NECESSARY,
-            headparts: true,
-            resave: false,
-        },
-        NifVersion::SK,
-    );
-    let changes = |name: &str, mode| {
-        let path = dir.join(name);
-        let mut nif = optimizer.load(&path, MeshVariant::Standard).unwrap();
-        optimizer.optimize(&mut nif, &path, &dir, mode).unwrap()
-    };
-
-    for (name, converts) in [("le.nif", false), ("sse.nif", true)] {
-        assert_eq!(changes(name, ExecutionMode::DryRun), converts, "{name}");
-        assert_eq!(changes(name, ExecutionMode::Apply), converts, "{name}");
-    }
 }
 
 /// Ported as-is: nifly's `OptimizeFor` converts only between LE and SSE, so

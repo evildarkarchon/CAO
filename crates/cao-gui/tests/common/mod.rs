@@ -203,7 +203,7 @@ pub fn headless() {
 /// Opens the window over `app` with the production Optimization Run Service and
 /// a fresh fake desktop, and shows it.
 pub fn open(app: &Path) -> (Rc<App>, Rc<FakeDesktop>) {
-    open_with_service(app, cao_optimizers::composition::run_service(app))
+    open_with_service(app, cao_optimizers::run_service(app))
 }
 
 /// Opens the window over `app` with an injected Optimization Run Service and a

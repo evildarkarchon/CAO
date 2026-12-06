@@ -1,16 +1,16 @@
-//! The Animation optimizer (#502), ported from C++ `AnimationsOptimizer`.
+//! The Animation optimizer.
 //!
 //! An SSE user's LE Animations are converted by running `hkxcmd.exe convert
-//! <src> -o <dst> -v AMD64` as a subprocess, as C++ did. The exe is
-//! `bin/hkxcmd.exe` in the app directory the composition root is given, never
-//! the working directory (deviation 1). Core stages the output before calling
-//! the backend, because `hkxcmd` writes straight to the path it is given, and
+//! <src> -o <dst> -v AMD64` as a subprocess. The exe is always resolved as
+//! `bin/hkxcmd.exe` under the app directory given to the composition root,
+//! never from the working directory. Core stages the output before calling the
+//! backend, because `hkxcmd` writes straight to the path it is given, and
 //! publishes it afterwards; a failed conversion is an Asset Failure that never
 //! reaches publication.
 //!
 //! An Animation already in SSE's 64-bit packfile format is recognised from its
-//! header ([`hkx_layout`]) and never handed to the converter (audit BE-7), so
-//! a second run, or a run over a native SSE mod, starts no process for it.
+//! header ([`hkx_layout`]) and never handed to the converter, so a second run,
+//! or a run over a native SSE mod, starts no process for it.
 
 use std::io::{self, Read};
 use std::os::windows::process::CommandExt as _;
@@ -21,21 +21,19 @@ use std::time::{Duration, Instant};
 
 use cao_winfs::{compare_ordinal_ignore_case, is_reparse_point};
 
-/// How long one conversion may run before it is stopped: C++ called
-/// `QProcess::waitForFinished()` with its default of 30 seconds.
+/// How long one conversion may run before the converter process is stopped.
 pub const CONVERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `CREATE_NO_WINDOW`: `hkxcmd` is a console program, and the GUI has no
 /// console for it to share, so without this every Animation would flash a
-/// console window. Qt 5's `QProcess` passed it whenever its parent had no
-/// console.
+/// console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// How often a running converter is checked for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Log text that `hkxcmd` prints for a load or save failure while still
-/// exiting 0, matched case-insensitively as C++ did.
+/// exiting 0, matched case-insensitively.
 const FAILURE_MARKERS: [&str; 4] = [
     "not loadable",
     "failed to save file",
@@ -61,7 +59,7 @@ pub enum HkxLayout {
     /// which the converter turns into SSE's.
     Packfile32,
     /// Anything else, such as an XML or tagfile Animation or a file too short
-    /// to hold a header. The converter decides what to make of it, as before.
+    /// to hold a header. The converter decides what to make of it.
     Other,
 }
 
@@ -131,15 +129,18 @@ pub enum AnimationError {
 
 /// The `hkxcmd.exe` converter of one run.
 ///
-/// Like C++'s optimizer it checks for the exe once, on the first conversion,
-/// and logs its absence once; every later conversion fails without starting
-/// anything.
+/// Checks for the exe once, on the first conversion, and logs its absence
+/// once; every later conversion fails without starting anything.
 #[derive(Debug, Clone)]
 pub struct Hkxcmd {
     exe: PathBuf,
     timeout: Duration,
     /// Whether the exe was found, once the first conversion looked.
     found: Option<bool>,
+    /// Test-only command builder override so unit tests can exercise timeout
+    /// and lock-release behavior without a separate fake converter binary.
+    #[cfg(test)]
+    command: Option<fn(&Path, &Path, &Path) -> Command>,
 }
 
 impl Hkxcmd {
@@ -154,15 +155,28 @@ impl Hkxcmd {
             exe,
             timeout: CONVERSION_TIMEOUT,
             found: None,
+            #[cfg(test)]
+            command: None,
         }
     }
 
     /// The same converter, stopped after `timeout` instead. Production always
     /// keeps [`CONVERSION_TIMEOUT`]; this lets a test reach the kill path
     /// without waiting half a minute.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Overrides the subprocess command constructed by [`Self::run`] for unit
+    /// tests while keeping the production spawn, pipe-draining, timeout, and
+    /// termination path intact.
+    #[cfg(test)]
+    #[must_use]
+    fn with_command(mut self, command: fn(&Path, &Path, &Path) -> Command) -> Self {
+        self.command = Some(command);
         self
     }
 
@@ -171,12 +185,12 @@ impl Hkxcmd {
     /// `source`. `source` is never changed.
     ///
     /// Blocks the calling thread (the Run Worker) until the converter exits or
-    /// [`Hkxcmd::with_timeout`]'s limit passes. Returns `Ok` only once the
-    /// converter exited 0, logged no failure and left a non-empty `output`;
-    /// the caller publishes or abandons it.
+    /// its timeout passes. Returns `Ok` only once the converter exited 0,
+    /// logged no failure and left a non-empty `output`; the caller publishes
+    /// or abandons it.
     ///
     /// # Errors
-    /// [`AnimationError`], each logged as C++ logged it.
+    /// [`AnimationError`], each logged at error or warning level.
     pub fn convert(&mut self, source: &Path, output: &Path) -> Result<(), AnimationError> {
         let not_found = || AnimationError::NotFound {
             exe: self.exe.clone(),
@@ -208,16 +222,17 @@ impl Hkxcmd {
         result
     }
 
-    /// Runs the converter on `source`, and judges its result as C++ did.
+    /// Runs the converter on `source` and checks its exit status, log output,
+    /// and staged result.
     fn run(&self, source: &Path, output: &Path) -> Result<(), AnimationError> {
-        // Absolute, with native separators, as C++ passed them. An explicit
-        // output keeps every converter write within the staged receipt;
-        // passing only an input would let hkxcmd create an unregistered
-        // "-out" sibling. These stay plain paths: hkxcmd is a separate
-        // program, so CAO's extended-length conversion (WS-1) cannot reach
-        // its file calls, and a path past MAX_PATH works only if hkxcmd
-        // itself handles one. When it does not, the failure is this
-        // Animation's own, contained like any other converter failure.
+        // Pass absolute paths with native separators. An explicit output keeps
+        // every converter write within the staged receipt; passing only an
+        // input would let hkxcmd create an unregistered "-out" sibling. These
+        // stay plain paths: hkxcmd is a separate program, so CAO's
+        // extended-length conversion cannot reach its file calls, and a path
+        // past MAX_PATH works only if hkxcmd itself handles one. When it does
+        // not, the failure is this Animation's own, contained like any other
+        // converter failure.
         let absolute = |path: &Path| {
             std::path::absolute(path).map_err(|error| AnimationError::Path {
                 path: source.to_path_buf(),
@@ -226,12 +241,8 @@ impl Hkxcmd {
         };
         let source_full = absolute(source)?;
         let output_full = absolute(output)?;
-        let mut child = Command::new(&self.exe)
-            .arg("convert")
-            .arg(&source_full)
-            .arg("-o")
-            .arg(&output_full)
-            .args(["-v", "AMD64"])
+        let mut child = self
+            .build_command(&source_full, &output_full)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -272,10 +283,27 @@ impl Hkxcmd {
             })
         }
     }
+
+    /// Builds the converter subprocess command for `source_full` and
+    /// `output_full`.
+    fn build_command(&self, source_full: &Path, output_full: &Path) -> Command {
+        #[cfg(test)]
+        if let Some(build) = self.command {
+            return build(&self.exe, source_full, output_full);
+        }
+        let mut command = Command::new(&self.exe);
+        command
+            .arg("convert")
+            .arg(source_full)
+            .arg("-o")
+            .arg(output_full)
+            .args(["-v", "AMD64"]);
+        command
+    }
 }
 
 /// Whether `output` is an empty regular `.hkx` file, not a link, and not
-/// `source` itself in any spelling: C++'s precondition on its staging file.
+/// `source` itself in any spelling.
 fn is_empty_staging_file(source: &Path, output: &Path) -> bool {
     let Ok(metadata) = std::fs::symlink_metadata(output) else {
         return false;
@@ -291,8 +319,7 @@ fn is_empty_staging_file(source: &Path, output: &Path) -> bool {
 }
 
 /// Whether `left` and `right` resolve to the same canonical path, compared
-/// ordinally ignoring case, as C++ compared `canonicalFilePath`s. A path that
-/// does not resolve matches nothing.
+/// ordinally ignoring case. A path that does not resolve matches nothing.
 fn same_path(left: &Path, right: &Path) -> bool {
     match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => compare_ordinal_ignore_case(&left, &right).is_eq(),
@@ -344,7 +371,12 @@ fn join(reader: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     use super::*;
+    use crate::test_support::{scratch_dir, write};
+
+    const HOLD_OUTPUT_ENV: &str = "CAO_TEST_HOLD_OUTPUT";
 
     /// Writes `bytes` to a fresh file and reads its layout.
     fn layout_of(name: &str, bytes: &[u8]) -> HkxLayout {
@@ -386,5 +418,106 @@ mod tests {
     fn a_missing_animation_is_an_error() {
         let missing = std::env::temp_dir().join("cao-hkx-layout-missing.hkx");
         assert!(hkx_layout(&missing).is_err());
+    }
+
+    /// Child-process entry point for
+    /// [`a_converter_that_does_not_finish_is_stopped_before_convert_returns`].
+    ///
+    /// Returns immediately during normal `cargo test` runs when the env var is
+    /// unset (CI rejects ignored tests). When spawned by the timeout test, it
+    /// opens the staged output file with no sharing, writes a sibling marker to
+    /// prove the lock was acquired, and sleeps until killed.
+    #[test]
+    fn hold_output_lock_for_timeout_test() {
+        let Some(output) = std::env::var_os(HOLD_OUTPUT_ENV) else {
+            return;
+        };
+        let output = PathBuf::from(output);
+        let _held = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&output)
+            .unwrap();
+        std::fs::write(output.with_file_name("locked.marker"), b"locked").unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    fn hold_output_command(exe: &Path, _source: &Path, output: &Path) -> Command {
+        let mut command = Command::new(exe);
+        command
+            .args([
+                "--exact",
+                "animations::tests::hold_output_lock_for_timeout_test",
+                "--test-threads=1",
+            ])
+            .env(HOLD_OUTPUT_ENV, output);
+        command
+    }
+
+    /// A converter that does not finish within the timeout is killed and waited
+    /// for before `convert` returns, so cleanup never races a writer. The child
+    /// opens the staged output with no sharing; deleting it immediately after
+    /// `convert` returns proves the process is gone and its handle is released.
+    #[test]
+    fn a_converter_that_does_not_finish_is_stopped_before_convert_returns() {
+        let dir = scratch_dir("animations-timeout");
+        write(&dir, "walk.hkx", b"walk");
+        write(&dir, "staged.hkx", b"");
+        let exe = std::env::current_exe().unwrap();
+        let mut hkxcmd = Hkxcmd::new(exe)
+            .with_timeout(Duration::from_secs(2))
+            .with_command(hold_output_command);
+
+        let started = Instant::now();
+        let error = hkxcmd
+            .convert(&dir.join("walk.hkx"), &dir.join("staged.hkx"))
+            .unwrap_err();
+
+        assert!(matches!(error, AnimationError::Timeout { .. }), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            dir.join("locked.marker").exists(),
+            "the child process must acquire the exclusive output lock before timing out"
+        );
+        std::fs::remove_file(dir.join("staged.hkx")).unwrap();
+    }
+
+    /// `Hkxcmd::convert` requires an empty, regular `.hkx` staging file apart
+    /// from the source itself; otherwise it rejects the call without spawning
+    /// any subprocess.
+    #[test]
+    fn conversion_requires_an_empty_hkx_staging_file_apart_from_the_source() {
+        let dir = scratch_dir("animations-staging-checks");
+        write(&dir, "walk.hkx", b"walk");
+        write(&dir, "written.hkx", b"already written");
+        write(&dir, "staged.nif", b"");
+        // An empty source passes every other check, so only its identity with
+        // the output, in any case, rejects the last two.
+        write(&dir, "empty.hkx", b"");
+        let exe = std::env::current_exe().unwrap();
+        let mut hkxcmd = Hkxcmd::new(exe).with_command(|_, _, _| {
+            panic!("converter must not be started when staging is invalid")
+        });
+
+        for (source, output) in [
+            ("walk.hkx", "written.hkx"),
+            ("walk.hkx", "staged.nif"),
+            ("walk.hkx", "missing.hkx"),
+            ("empty.hkx", "empty.hkx"),
+            ("empty.hkx", "EMPTY.HKX"),
+        ] {
+            let output = dir.join(output);
+            let error = hkxcmd.convert(&dir.join(source), &output).unwrap_err();
+            assert!(
+                matches!(error, AnimationError::InvalidStaging),
+                "{}: {error}",
+                output.display()
+            );
+        }
+        assert_eq!(std::fs::read(dir.join("walk.hkx")).unwrap(), b"walk");
     }
 }

@@ -1,10 +1,8 @@
-//! The real archive reader across every container C++ extracted: TES3, TES4
-//! (stored and compressed) and FO4 `GNRL`.
+//! End-to-end Archive extraction across every supported container format:
+//! TES3, TES4 (stored and compressed) and FO4 `GNRL`.
 //!
-//! These are the per-format rows the `cao-core` ports left to the real reader,
-//! from C++ `tests/ArchiveFirstAssetDiscoveryTests.cpp`; each names its
-//! origin. Archives are built with `ba2` directly, so a manifest can hold raw
-//! names, unsafe ones included, that `cao-archive` would never write.
+//! Archives are built with `ba2` directly, so a manifest can hold raw names,
+//! unsafe ones included, that `cao-archive` would never write.
 
 mod common;
 
@@ -13,15 +11,13 @@ use std::path::Path;
 use ba2::prelude::*;
 use ba2::{fo4, tes3, tes4};
 use cao_core::execution::MutationState;
-use cao_core::routing::RequestedWork;
-use cao_core::run::{CancellationToken, RunFailureCode, RunOutcome, RunPhase};
-use cao_core::test_support::ArchiveRunRequest;
-use cao_optimizers::composition::run_service;
+use cao_core::run::{RunFailureCode, RunOutcome, RunPhase};
+use cao_optimizers::run_service;
+use cao_profiles::Options;
 use cao_winfs::canonical;
-use common::archive_run::{only_attempt, production_seams};
-use common::{app_dir, profile_options, scratch_dir, serial, start_and_wait};
+use common::{app_dir, profile_options, serial, start_and_wait};
 
-/// A raw Archive container, as C++ `createRawArchive` numbered them.
+/// A raw Archive container format.
 #[derive(Debug, Clone, Copy)]
 enum Format {
     Tes3,
@@ -102,44 +98,73 @@ fn raw_archive(path: &Path, format: Format, name: &str) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// Origin: stagedExtractionCommitsPayload. Every supported container's
-/// payload commits from registered staging, and the source Archive is kept
-/// byte for byte, as its backup.
+/// Apply options over `mod_root` under SSE with Archive extraction as the only
+/// work and source backup retained.
+fn extract_only_options(app: &Path, mod_root: &Path) -> Options {
+    let mut options = profile_options(app, "SSE");
+    options.dry_run = false;
+    options.user_path = mod_root.to_string_lossy().into_owned();
+    options.textures_necessary = false;
+    options.textures_compress = false;
+    options.textures_mipmaps = false;
+    options.textures_resize_ratio = false;
+    options.textures_resize_size = false;
+    options.meshes_optimization_level = 0;
+    options.meshes_resave = false;
+    options.animations_optimization = false;
+    options.bsa_extract = true;
+    options.bsa_create = false;
+    // Keep the sources, so their bytes can be compared afterwards.
+    options.bsa_delete_backup = false;
+    options
+}
+
+/// Every supported container's payload commits from registered staging, and
+/// the source Archive is kept byte for byte as its backup.
 ///
-/// Each container is extracted by a whole Apply run that requests only
-/// Archive extraction, over the production reader, the SSE packer and the
-/// real volume probes, so its plan comes from the run's preflight (#597).
+/// Each container is extracted by a whole SSE Apply run through the production
+/// service, requesting only Archive extraction.
 #[test]
 fn every_container_commits_its_staged_payload() {
+    let _serial = serial();
     for format in [
         Format::Tes3,
         Format::Tes4,
         Format::Fo4,
         Format::CompressedTes4,
     ] {
-        let root = scratch_dir(&format!("formats-staged-{format:?}"));
-        let root = canonical(&root).unwrap();
-        let archive = root.join("source.bsa");
+        let app = app_dir(&format!("formats-staged-{format:?}"));
+        let mod_root = app.join("mods").join("Mod");
+        let archive = mod_root.join("source.bsa");
         raw_archive(&archive, format, "textures/a.dds");
         let original = std::fs::read(&archive).unwrap();
-        let archive_run =
-            ArchiveRunRequest::new(&root).with_work([RequestedWork::ArchiveExtraction]);
-        let configuration = archive_run.seams_configuration(production_seams());
 
-        let run = archive_run.execute(&configuration, None, &CancellationToken::new());
+        let options = extract_only_options(&app, &mod_root);
+        let run = start_and_wait(&run_service(&app), "SSE", &options);
 
-        let result = only_attempt(&run);
+        assert_eq!(
+            run.outcome(),
+            RunOutcome::Succeeded,
+            "{format:?}: {:?}",
+            run.failures()
+        );
+        let attempts = run.archive_extraction_attempts();
+        assert_eq!(attempts.len(), 1, "{format:?}: {:?}", run.failures());
+        let result = &attempts[0];
         assert!(result.succeeded(), "{format:?}: {:?}", result.outcome);
         assert_eq!(
             result.outcome.mutation(),
             MutationState::Committed,
             "{format:?}"
         );
-        assert_eq!(std::fs::read(root.join("textures/a.dds")).unwrap(), b"B");
+        assert_eq!(
+            std::fs::read(mod_root.join("textures/a.dds")).unwrap(),
+            b"B"
+        );
         // The default source cleanup backs the source up under a new name.
         assert!(!archive.exists(), "{format:?}");
         assert_eq!(
-            std::fs::read(root.join("source.bsa.bak")).unwrap(),
+            std::fs::read(mod_root.join("source.bsa.bak")).unwrap(),
             original,
             "{format:?}"
         );
@@ -147,11 +172,10 @@ fn every_container_commits_its_staged_payload() {
     }
 }
 
-/// Origin: rawManifestPaths. Through a whole SSE Apply run, each container's
-/// raw manifest names are normalized: two spellings of one game path collide
-/// and the winner keeps its own spelling, while a name escaping the Archive's
-/// directory fails the run before any extraction. The Archives are untouched
-/// either way.
+/// Through a whole SSE Apply run, each container's raw manifest names are
+/// normalized: two spellings of one game path collide and the winner keeps
+/// its own spelling, while a name escaping the Archive's directory fails the
+/// run before any extraction. The Archives are untouched either way.
 #[test]
 fn raw_manifest_paths_collide_or_fail_before_extraction() {
     let _serial = serial();
@@ -173,21 +197,7 @@ fn raw_manifest_paths_collide_or_fail_before_extraction() {
                 std::fs::read(&second).unwrap(),
             );
 
-            let mut options = profile_options(&app, "SSE");
-            options.dry_run = false;
-            options.user_path = mod_root.to_string_lossy().into_owned();
-            options.textures_necessary = false;
-            options.textures_compress = false;
-            options.textures_mipmaps = false;
-            options.textures_resize_ratio = false;
-            options.textures_resize_size = false;
-            options.meshes_optimization_level = 0;
-            options.meshes_resave = false;
-            options.animations_optimization = false;
-            options.bsa_extract = true;
-            options.bsa_create = false;
-            // Keep the sources, so their bytes can be compared afterwards.
-            options.bsa_delete_backup = false;
+            let options = extract_only_options(&app, &mod_root);
             let result = start_and_wait(&run_service(&app), "SSE", &options);
 
             let case = format!("{format:?}, escaping: {escaping}");

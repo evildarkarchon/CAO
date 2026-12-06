@@ -21,7 +21,7 @@ use cao_core::run::{
     RunOutcome, RunProgress, RunRequest, StartError,
 };
 use cao_gui_ui::MainWindow;
-use cao_optimizers::run_request::run_request;
+use cao_optimizers::run_request;
 use slint::{ComponentHandle, SharedString};
 
 use super::App;

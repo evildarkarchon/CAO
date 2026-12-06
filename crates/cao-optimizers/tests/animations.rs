@@ -18,17 +18,14 @@ mod common;
 
 use std::ffi::OsString;
 use std::io::Write as _;
-use std::os::windows::fs::OpenOptionsExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use cao_core::execution::{AssetExecutionFailure, MutationState};
 use cao_core::run::{OptimizationRunResult, RunOutcome};
-use cao_optimizers::animations::{AnimationError, Hkxcmd};
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use cao_profiles::Options;
 use common::{
     STAGING_CONTROL_FILES, app_dir, profile_options, scratch_dir, snapshot_tree, staging_leftovers,
@@ -52,14 +49,6 @@ const SCENARIOS: &[(&str, fn())] = &[
     (
         "a_dry_run_evaluates_animations_without_running_hkxcmd",
         a_dry_run_evaluates_animations_without_running_hkxcmd,
-    ),
-    (
-        "a_converter_that_does_not_finish_is_stopped_before_convert_returns",
-        a_converter_that_does_not_finish_is_stopped_before_convert_returns,
-    ),
-    (
-        "conversion_requires_an_empty_hkx_staging_file_apart_from_the_source",
-        conversion_requires_an_empty_hkx_staging_file_apart_from_the_source,
     ),
     (
         "an_animation_already_in_the_64_bit_format_is_never_converted",
@@ -111,8 +100,7 @@ fn main() -> ExitCode {
 ///
 /// By the source's bytes: `exit-failure` exits 3; `not-loadable` and
 /// `failed-to-save` write output but print an error hkxcmd reports while still
-/// exiting 0; `no-output` exits 0 without writing; `hang` holds the output open
-/// with no sharing, then sleeps for a minute. Anything else is converted:
+/// exiting 0; `no-output` exits 0 without writing. Anything else is converted:
 /// the output is `AMD64:` and the source's bytes.
 fn fake_hkxcmd(args: &[OsString]) -> ExitCode {
     let exe = std::env::current_exe().unwrap();
@@ -154,15 +142,6 @@ fn fake_hkxcmd(args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         b"no-output" => ExitCode::SUCCESS,
-        b"hang" => {
-            let _held = std::fs::OpenOptions::new()
-                .write(true)
-                .share_mode(0)
-                .open(output)
-                .unwrap();
-            std::thread::sleep(Duration::from_secs(60));
-            ExitCode::SUCCESS
-        }
         _ => {
             // hkxcmd prints its progress to stderr.
             eprintln!("Converting '{}' ...", Path::new(source).display());
@@ -412,31 +391,6 @@ fn a_dry_run_evaluates_animations_without_running_hkxcmd() {
     assert_decoy_untouched();
 }
 
-/// C++ killed a converter that had not finished and waited for it before
-/// returning, so that cleanup never races a writer. Here the fake holds the
-/// output open with no sharing; deleting it straight after `convert` returns
-/// proves the process is gone.
-fn a_converter_that_does_not_finish_is_stopped_before_convert_returns() {
-    let install = scratch_dir("animations-timeout");
-    let exe = install_fake_hkxcmd(&install);
-    write(&install, "walk.hkx", b"hang");
-    write(&install, "staged.hkx", b"");
-    let mut hkxcmd = Hkxcmd::new(exe).with_timeout(Duration::from_millis(500));
-
-    let started = Instant::now();
-    let error = hkxcmd
-        .convert(&install.join("walk.hkx"), &install.join("staged.hkx"))
-        .unwrap_err();
-
-    assert!(matches!(error, AnimationError::Timeout { .. }), "{error}");
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "{:?}",
-        started.elapsed()
-    );
-    std::fs::remove_file(install.join("staged.hkx")).unwrap();
-}
-
 /// A binary Havok packfile header with `pointer_size`-byte pointers: the two
 /// magic words, a user tag and a file version, then the layout rules, and a
 /// body that only the fake converter would read.
@@ -510,37 +464,4 @@ fn an_animation_already_in_the_64_bit_format_is_never_converted() {
     assert_eq!(converted, ["le.hkx", "unknown.hkx"]);
     assert_eq!(staging_leftovers(&mod_root), STAGING_CONTROL_FILES);
     assert_decoy_untouched();
-}
-
-/// C++ `AnimationsOptimizer::convert`'s precondition: the output must be an
-/// empty, registered `.hkx` staging file that is not the source itself, or the
-/// converter never starts.
-fn conversion_requires_an_empty_hkx_staging_file_apart_from_the_source() {
-    let install = scratch_dir("animations-staging-checks");
-    let exe = install_fake_hkxcmd(&install);
-    write(&install, "walk.hkx", b"walk");
-    write(&install, "written.hkx", b"already written");
-    write(&install, "staged.nif", b"");
-    let mut hkxcmd = Hkxcmd::new(exe);
-
-    // An empty source passes every other check, so only its identity with
-    // the output, in any case, rejects the last two.
-    write(&install, "empty.hkx", b"");
-    for (source, output) in [
-        ("walk.hkx", "written.hkx"),
-        ("walk.hkx", "staged.nif"),
-        ("walk.hkx", "missing.hkx"),
-        ("empty.hkx", "empty.hkx"),
-        ("empty.hkx", "EMPTY.HKX"),
-    ] {
-        let output = install.join(output);
-        let error = hkxcmd.convert(&install.join(source), &output).unwrap_err();
-        assert!(
-            matches!(error, AnimationError::InvalidStaging),
-            "{}: {error}",
-            output.display()
-        );
-    }
-    assert_eq!(std::fs::read(install.join("walk.hkx")).unwrap(), b"walk");
-    assert_eq!(calls(&install), Vec::<Vec<String>>::new());
 }
