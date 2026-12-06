@@ -76,8 +76,8 @@ use cao_core::run::{
     RunServices, create_run_id,
 };
 use cao_core::test_support::{
-    CountingCleanup, EventLog, FakeArchiveWriter, FakeBackendFactory, GatedScheduler, Observed,
-    RecordingSink, ScriptedToolset, entry, write_archive,
+    EventLog, FakeArchiveWriter, FakeBackendFactory, GatedScheduler, Observed, RecordingSink,
+    ScriptedToolset, entry, write_archive,
 };
 use cao_core::{AttemptOutcome, CompletedMutation};
 use common::{
@@ -111,11 +111,9 @@ fn execute_observed(
     sink: &RecordingSink,
     stop: &CancellationToken,
 ) -> OptimizationRunResult {
-    let mut cleanup = CountingCleanup::default();
     RunExecutor.execute(
         request,
         RunServices {
-            safety_cleanup: &mut cleanup,
             observations: Some(sink),
             configuration: Some(&*toolset_configuration(Arc::clone(toolset))),
         },

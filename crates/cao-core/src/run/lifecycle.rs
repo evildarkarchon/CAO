@@ -232,7 +232,6 @@ pub enum RunFailureCode {
     ModSelectionResolutionFailed,
     ConflictingModRoots,
     TemporaryArtifactCleanupFailed,
-    SafetyCleanupServiceFailed,
     StagingOwnershipUnverified,
     StagingActive,
     StagingRecoveryFailed,

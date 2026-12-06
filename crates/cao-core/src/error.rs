@@ -1,11 +1,10 @@
-//! The crate's error type, used where the C++ run modules threw.
+//! The crate's error type for failures crossing `cao-core`'s seams.
 
 /// A failure crossing one of `cao-core`'s seams.
 ///
-/// Each variant matches a C++ exception boundary that became a `Result`. None of
-/// them is a Run Outcome: the Run Executor turns them into Run Failures or
-/// Operation Failures, and only [`Error::EvidenceInvariant`] escapes a run, as a
-/// panic after Safety Cleanup.
+/// None of these variants is a Run Outcome: the Run Executor turns them into
+/// Run Failures or Operation Failures, and only [`Error::EvidenceInvariant`]
+/// escapes a run, as a panic after Safety Cleanup.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A Run Evidence programming invariant was violated. This is a bug in a
@@ -22,9 +21,6 @@ pub enum Error {
     /// A Run Scheduler could not start a Run Worker.
     #[error("{0}")]
     Scheduling(String),
-    /// A Safety Cleanup Service failed as a whole rather than per artifact.
-    #[error("{0}")]
-    SafetyCleanup(String),
     /// The archive reader could not read or extract an Archive.
     #[error("{0}")]
     Archive(String),

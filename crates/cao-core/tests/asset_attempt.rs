@@ -24,7 +24,7 @@ use cao_core::run::{
     RunDiagnostic, RunDiagnosticCode, RunExecutor, RunOutcome, RunPhase, RunServices,
     TemporaryArtifactRegistry, create_run_id,
 };
-use cao_core::test_support::{CountingCleanup, FakeBackendFactory};
+use cao_core::test_support::FakeBackendFactory;
 use common::{backend_toolset, canonical, request, scratch_dir, toolset_configuration};
 
 /// Every capability a routed scenario needs.
@@ -129,7 +129,6 @@ fn a_run_with_nothing_to_process_creates_no_backend() {
     std::fs::write(root.join("readme.txt"), "not an Asset").unwrap();
     let factory = FakeBackendFactory::default();
     let (creations, calls) = (factory.creations.clone(), factory.calls.clone());
-    let mut cleanup = CountingCleanup::default();
 
     let result = RunExecutor.execute(
         &request(
@@ -138,7 +137,6 @@ fn a_run_with_nothing_to_process_creates_no_backend() {
             &[RequestedWork::NativeTextureOptimization],
         ),
         RunServices {
-            safety_cleanup: &mut cleanup,
             observations: None,
             configuration: Some(&*toolset_configuration(backend_toolset(factory))),
         },

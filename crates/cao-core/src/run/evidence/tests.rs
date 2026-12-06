@@ -345,14 +345,13 @@ fn a_finalization_plan_is_immutable_and_cleanup_failures_stay_separate() {
     evidence
         .record_phase(executed(RunPhase::SafetyCleanup))
         .unwrap();
-    for (code, detail) in [
-        (RunFailureCode::TemporaryArtifactCleanupFailed, "artifact"),
-        (RunFailureCode::SafetyCleanupServiceFailed, "service"),
-    ] {
-        evidence
-            .record_safety_cleanup_failure(RunFailure::new(code, RunPhase::SafetyCleanup, detail))
-            .unwrap();
-    }
+    evidence
+        .record_safety_cleanup_failure(RunFailure::new(
+            RunFailureCode::TemporaryArtifactCleanupFailed,
+            RunPhase::SafetyCleanup,
+            "artifact",
+        ))
+        .unwrap();
 
     let terminal = evidence.consume().unwrap();
 
@@ -362,7 +361,7 @@ fn a_finalization_plan_is_immutable_and_cleanup_failures_stay_separate() {
         .iter()
         .map(|failure| failure.detail.as_str())
         .collect();
-    assert_eq!(details, ["artifact", "service"]);
+    assert_eq!(details, ["artifact"]);
     assert_eq!(
         terminal.cleanup_failures(),
         terminal.safety_cleanup_failures()
@@ -1932,4 +1931,90 @@ fn planned_outputs_follow_the_basis_recorded_once_for_them() {
     );
     let terminal = consume_after_cleanup(evidence);
     assert_eq!(terminal.planned_archive_work().output_basis(), None);
+}
+
+#[test]
+fn record_safety_cleanup_failure_admits_only_temporary_artifact_cleanup_failed() {
+    let all_codes = [
+        RunFailureCode::SchedulingFailed,
+        RunFailureCode::PolicyConflict,
+        RunFailureCode::ConfigurationLoadingFailed,
+        RunFailureCode::ModSelectionResolutionFailed,
+        RunFailureCode::ConflictingModRoots,
+        RunFailureCode::TemporaryArtifactCleanupFailed,
+        RunFailureCode::StagingOwnershipUnverified,
+        RunFailureCode::StagingActive,
+        RunFailureCode::StagingRecoveryFailed,
+        RunFailureCode::ArchiveOrderMissing,
+        RunFailureCode::ArchiveOrderExtra,
+        RunFailureCode::ArchiveOrderDuplicate,
+        RunFailureCode::ArchiveOrderOutsideRoot,
+        RunFailureCode::ArchiveUnreadable,
+        RunFailureCode::ArchiveEntryInvalid,
+        RunFailureCode::ArchiveInsufficientCapacity,
+        RunFailureCode::ArchiveCreationPlanningFailed,
+        RunFailureCode::RunWorkEscaped,
+    ];
+    let mut evidence = MutableRunEvidence::new(None);
+    evidence
+        .record_phase(executed(RunPhase::Preparing))
+        .unwrap();
+    // Outside SafetyCleanup, even TemporaryArtifactCleanupFailed is rejected.
+    assert!(
+        invariant(evidence.record_safety_cleanup_failure(RunFailure::new(
+            RunFailureCode::TemporaryArtifactCleanupFailed,
+            RunPhase::SafetyCleanup,
+            "too early",
+        )))
+        .is_some()
+    );
+
+    evidence
+        .record_phase(executed(RunPhase::SafetyCleanup))
+        .unwrap();
+    // Wrong failure phase during SafetyCleanup is rejected.
+    assert!(
+        invariant(evidence.record_safety_cleanup_failure(RunFailure::new(
+            RunFailureCode::TemporaryArtifactCleanupFailed,
+            RunPhase::Preparing,
+            "wrong phase",
+        )))
+        .is_some()
+    );
+    for code in all_codes {
+        let result = evidence.record_safety_cleanup_failure(RunFailure::new(
+            code,
+            RunPhase::SafetyCleanup,
+            format!("{code:?}"),
+        ));
+        match code {
+            RunFailureCode::TemporaryArtifactCleanupFailed => assert!(result.is_ok(), "{code:?}"),
+            RunFailureCode::SchedulingFailed
+            | RunFailureCode::PolicyConflict
+            | RunFailureCode::ConfigurationLoadingFailed
+            | RunFailureCode::ModSelectionResolutionFailed
+            | RunFailureCode::ConflictingModRoots
+            | RunFailureCode::StagingOwnershipUnverified
+            | RunFailureCode::StagingActive
+            | RunFailureCode::StagingRecoveryFailed
+            | RunFailureCode::ArchiveOrderMissing
+            | RunFailureCode::ArchiveOrderExtra
+            | RunFailureCode::ArchiveOrderDuplicate
+            | RunFailureCode::ArchiveOrderOutsideRoot
+            | RunFailureCode::ArchiveUnreadable
+            | RunFailureCode::ArchiveEntryInvalid
+            | RunFailureCode::ArchiveInsufficientCapacity
+            | RunFailureCode::ArchiveCreationPlanningFailed
+            | RunFailureCode::RunWorkEscaped => {
+                assert!(invariant(result).is_some(), "{code:?} must be rejected");
+            }
+        }
+    }
+
+    let terminal = evidence.consume().unwrap();
+    assert_eq!(terminal.safety_cleanup_failures().len(), 1);
+    assert_eq!(
+        terminal.safety_cleanup_failures()[0].code,
+        RunFailureCode::TemporaryArtifactCleanupFailed
+    );
 }

@@ -30,7 +30,6 @@
 mod archive_run;
 mod archives;
 mod backend;
-mod cleanup;
 mod configuration;
 mod observation;
 mod scheduling;
@@ -42,7 +41,6 @@ pub use archives::{
     FakeVolumeProbe, FakeWrite, RootProbe, entry, write_archive,
 };
 pub use backend::{FakeBackend, FakeBackendFactory, FinishedAttempt};
-pub use cleanup::{CountingCleanup, ScriptedCleanup};
 pub use configuration::{
     CallbackConfiguration, FixedConfiguration, Loader, sse_capabilities, sse_profile,
 };

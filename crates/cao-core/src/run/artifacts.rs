@@ -1,40 +1,30 @@
-//! Temporary Ownership: the run's registry of temporary artifacts, and staged
+//! Temporary Ownership: the run's durable staging registry and staged
 //! publication through one-use receipts.
 //!
-//! Ported from `src/Run/TemporaryArtifactRegistry.h`. A producer captures its
-//! destination before loading the original bytes, stages a durable sibling,
-//! writes it, and publishes it through a [`PublicationReceipt`]. Publication
-//! revalidates the destination, flushes the staged bytes, renames them over
-//! the destination natively on the same volume, and only then releases the
-//! temporary name from the ownership manifest. Its [`PublicationResult`]
-//! carries the mutation fact either way.
+//! A producer captures its destination before loading the original bytes,
+//! stages a durable sibling, writes it, and publishes it through a move-only
+//! [`PublicationReceipt`]. Publication revalidates the destination, flushes
+//! the staged bytes, renames them over the destination natively on the same
+//! volume, and only then releases the temporary name from the ownership
+//! manifest. Its [`PublicationResult`] carries the mutation fact either way.
 //!
-//! In C++ the receipt was move-only and every `publish` consumed it, so a
-//! second call reported `NotPublished`. Here [`PublicationReceipt::publish`]
-//! takes the receipt by value: a second publication does not compile.
-//!
-//! Registrations name only temporary paths. Source Assets, committed
-//! destinations, backups and retained evidence are never registered, so
-//! Safety Cleanup never deletes them.
+//! Only durable temporary paths created under Temporary Ownership are tracked.
+//! Source Assets, committed destinations, backups and retained evidence are
+//! never registered, so Safety Cleanup never deletes them.
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::windows::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use cao_winfs::{
     Access, FileFacts, FileIdentity, Open, RenameMode, Share, canonical,
-    compare_ordinal_ignore_case, rename_by_handle, weakly_canonical,
+    compare_ordinal_ignore_case, rename_by_handle,
 };
 
-use crate::Error;
 use crate::execution::MutationState;
 use crate::run::staging::{StagingError, StagingScope, has_staging_component, pin_directory};
-use crate::run::{
-    CancellationToken, RunFailure, RunFailureCode, RunId, RunPhase, SafetyCleanupService,
-};
+use crate::run::{CancellationToken, RunFailure, RunId};
 
 /// The native rule for an occupied destination leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,18 +80,8 @@ impl PublicationResult {
     }
 }
 
-/// One registered artifact, retained for cleanup unless committed.
-struct Artifact {
-    path: PathBuf,
-    committed: bool,
-    /// Owned by the staging manifest: only publication can release it.
-    durable: bool,
-}
-
 /// The registry's state, shared with the receipts it issues.
 struct Inner {
-    id: u64,
-    artifacts: Vec<Artifact>,
     /// Safety Cleanup has started: no further registration or publication.
     cleaned: bool,
     /// Temporary names whose files a deferred publication already moved to
@@ -118,20 +98,6 @@ enum Release {
     Now,
     /// Later, with every other deferred name, in one snapshot.
     Deferred,
-}
-
-/// An opaque handle to one non-durable registration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Registration {
-    registry: u64,
-    index: usize,
-}
-
-/// A staged file and its registration, from [`TemporaryArtifactRegistry::stage_file`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedFile {
-    pub path: PathBuf,
-    pub registration: Registration,
 }
 
 /// What an Asset destination looked like before its producer loaded the
@@ -167,7 +133,6 @@ impl PublicationTarget {
 #[must_use = "an unpublished staged file is removed by Safety Cleanup"]
 pub struct PublicationReceipt {
     owner: Weak<Mutex<Inner>>,
-    index: usize,
     root: PathBuf,
     temporary: PathBuf,
     /// Asset output is bound to the destination captured before staging.
@@ -180,8 +145,6 @@ impl std::fmt::Debug for Inner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Inner")
-            .field("id", &self.id)
-            .field("artifacts", &self.artifacts.len())
             .field("cleaned", &self.cleaned)
             .finish_non_exhaustive()
     }
@@ -315,11 +278,7 @@ fn publish(
     release: Release,
     state: &mut PublicationState,
 ) -> Result<(), StagingError> {
-    let owned = !inner.cleaned
-        && inner.artifacts.get(receipt.index).is_some_and(|artifact| {
-            !artifact.committed && same_artifact_path(&artifact.path, &receipt.temporary)
-        });
-    if !owned {
+    if inner.cleaned {
         return Err(StagingError::Invalid(
             "The publication receipt is no longer owned.".to_owned(),
         ));
@@ -351,7 +310,6 @@ fn publish(
         // error has not reached the rename in `rename_into_place`.
         Release::Deferred => inner.unreleased.push(receipt.temporary.clone()),
     }
-    inner.artifacts[receipt.index].committed = true;
     Ok(())
 }
 
@@ -389,12 +347,12 @@ fn rename_into_place(
     Ok(())
 }
 
-/// Owns the explicitly registered temporary paths of one run.
+/// Owns the durable staged temporary paths of one run.
 ///
-/// Register each directory before its children; cleanup never recurses.
-/// Commit non-durable retained artifacts; publish durable staged output
-/// through a receipt. Dropping the registry releases its OS handles without
-/// cleaning up: callers must perform Safety Cleanup explicitly.
+/// Producers stage files through [`PublicationReceipt`]s backed by the run's
+/// durable staging manifest, and either publish or abandon them. Dropping the
+/// registry releases its OS handles without cleaning up: callers must perform
+/// Safety Cleanup explicitly.
 #[derive(Debug)]
 pub struct TemporaryArtifactRegistry {
     inner: Arc<Mutex<Inner>>,
@@ -403,11 +361,8 @@ pub struct TemporaryArtifactRegistry {
 impl TemporaryArtifactRegistry {
     /// An empty registry whose staging names derive from `run_id`.
     pub fn new(run_id: RunId) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             inner: Arc::new(Mutex::new(Inner {
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-                artifacts: Vec::new(),
                 cleaned: false,
                 unreleased: Vec::new(),
                 staging: StagingScope::new(run_id),
@@ -418,14 +373,14 @@ impl TemporaryArtifactRegistry {
     /// Prepares a canonical Mod Root during Apply Preparing, recovering its
     /// leftover staging, and keeps it pinned.
     ///
-    /// Absent staging is not created. Leftover staging from a crashed run, v1
-    /// to v3 and C++-written alike, is recovered, and the run keeps its lock.
-    /// The returned failure names the affected path: `StagingActive` while
-    /// another process owns it, `StagingOwnershipUnverified` when ownership
-    /// cannot be proven, and `StagingRecoveryFailed` when a removal fails
-    /// after deletion began. Proving ownership deletes nothing; see
-    /// `StagingScope::prepare_root` for failures during deletion.
-    /// Cancellation stops preparation without a failure.
+    /// Absent staging is not created. Leftover staging from a crashed run is
+    /// recovered, and the run keeps its lock. The returned failure names the
+    /// affected path: `StagingActive` while another process owns it,
+    /// `StagingOwnershipUnverified` when ownership cannot be proven, and
+    /// `StagingRecoveryFailed` when a removal fails after deletion began.
+    /// Proving ownership deletes nothing; see `StagingScope::prepare_root` for
+    /// failures during deletion. Cancellation stops preparation without a
+    /// failure.
     ///
     /// # Errors
     /// [`StagingError::Invalid`] after Safety Cleanup closed registration.
@@ -436,34 +391,6 @@ impl TemporaryArtifactRegistry {
     ) -> Result<Option<RunFailure>, StagingError> {
         let mut inner = self.open()?;
         Ok(inner.staging.prepare_root(mod_root, stop))
-    }
-
-    /// Flushes ownership, then creates an empty Asset sibling of
-    /// `destination` without publication authority, for recoverable staging
-    /// only. Use [`Self::stage_file_for_publication`] for durable output.
-    ///
-    /// # Errors
-    /// Invalid ownership or confinement, an unavailable lock, an I/O failure,
-    /// or closed registration.
-    pub fn stage_file(
-        &mut self,
-        mod_root: &Path,
-        destination: &Path,
-    ) -> Result<StagedFile, StagingError> {
-        let mut inner = self.open()?;
-        let path = inner.staging.stage_file(mod_root, destination)?;
-        Ok(push_durable(&mut inner, path))
-    }
-
-    /// Flushes ownership, then creates an empty Archive file beneath the run
-    /// child without publication authority.
-    ///
-    /// # Errors
-    /// As for [`Self::stage_file`].
-    pub fn stage_archive_file(&mut self, mod_root: &Path) -> Result<StagedFile, StagingError> {
-        let mut inner = self.open()?;
-        let path = inner.staging.stage_archive_file(mod_root)?;
-        Ok(push_durable(&mut inner, path))
     }
 
     /// Captures an Asset destination before its original bytes are loaded,
@@ -527,10 +454,8 @@ impl TemporaryArtifactRegistry {
         let path = inner
             .staging
             .stage_file(&target.root, &target.destination)?;
-        let index = push_durable(&mut inner, path.clone()).registration.index;
         Ok(PublicationReceipt {
             owner: Arc::downgrade(&self.inner),
-            index,
             root: target.root,
             temporary: path,
             intended: Some(target.destination),
@@ -558,7 +483,8 @@ impl TemporaryArtifactRegistry {
     /// publication. The caller keeps any Archive-specific parent pins.
     ///
     /// # Errors
-    /// As for [`Self::stage_archive_file`].
+    /// Invalid ownership or confinement, an unavailable lock, an I/O failure,
+    /// or closed registration.
     pub fn stage_archive_file_for_publication(
         &mut self,
         mod_root: &Path,
@@ -571,10 +497,8 @@ impl TemporaryArtifactRegistry {
         }
         let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
         let path = inner.staging.stage_archive_file(&root)?;
-        let index = push_durable(&mut inner, path.clone()).registration.index;
         Ok(PublicationReceipt {
             owner: Arc::downgrade(&self.inner),
-            index,
             root,
             temporary: path,
             intended: None,
@@ -593,9 +517,9 @@ impl TemporaryArtifactRegistry {
     /// zero touches nothing.
     ///
     /// # Errors
-    /// As for [`Self::stage_archive_file`]; the manifest's format limit is
-    /// checked before any file is created. Files created before a failure
-    /// stay owned, for Safety Cleanup.
+    /// As for [`Self::stage_archive_file_for_publication`]; the manifest's
+    /// format limit is checked before any file is created. Files created before
+    /// a failure stay owned, for Safety Cleanup.
     pub fn stage_archive_files_for_publication(
         &mut self,
         mod_root: &Path,
@@ -614,17 +538,13 @@ impl TemporaryArtifactRegistry {
         let paths = inner.staging.stage_archive_files(&root, count)?;
         Ok(paths
             .into_iter()
-            .map(|path| {
-                let index = push_durable(&mut inner, path.clone()).registration.index;
-                PublicationReceipt {
-                    owner: Arc::downgrade(&self.inner),
-                    index,
-                    root: root.clone(),
-                    temporary: path,
-                    intended: None,
-                    staged_parent: None,
-                    staged_leaf: None,
-                }
+            .map(|path| PublicationReceipt {
+                owner: Arc::downgrade(&self.inner),
+                root: root.clone(),
+                temporary: path,
+                intended: None,
+                staged_parent: None,
+                staged_leaf: None,
             })
             .collect())
     }
@@ -654,106 +574,8 @@ impl TemporaryArtifactRegistry {
         released
     }
 
-    /// Records an absent absolute path before the caller creates it. Nothing
-    /// on disk changes. Keep its parent stable through cleanup.
-    ///
-    /// # Errors
-    /// An existing or already registered path, an ambiguous Windows name, a
-    /// lookup failure, or closed registration.
-    pub fn register_artifact(&mut self, path: &Path) -> Result<Registration, StagingError> {
-        let mut inner = self.open()?;
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(StagingError::Invalid(
-                "A temporary artifact needs an absolute entry path.".to_owned(),
-            ));
-        };
-        if !path.is_absolute() || name == "." || name == ".." {
-            return Err(StagingError::Invalid(
-                "A temporary artifact needs an absolute entry path.".to_owned(),
-            ));
-        }
-        // Resolve parent aliases once, so cleanup never depends on a later
-        // working directory.
-        let normalized = weakly_canonical(parent)
-            .map_err(StagingError::lookup("Resolve", parent))?
-            .join(name);
-        // Win32 strips trailing dots and spaces and reads colons as streams, so
-        // aliases could otherwise reacquire cleanup ownership of committed output.
-        let ambiguous = normalized.components().any(|component| match component {
-            Component::Normal(name) => {
-                let name = name.to_string_lossy();
-                name.ends_with('.') || name.ends_with(' ') || name.contains(':')
-            }
-            _ => false,
-        });
-        if ambiguous {
-            return Err(StagingError::Invalid(
-                "A temporary artifact needs an unambiguous Windows path.".to_owned(),
-            ));
-        }
-        match std::fs::symlink_metadata(&normalized) {
-            Ok(_) => {
-                return Err(StagingError::Invalid(
-                    "An existing entry cannot become a temporary artifact.".to_owned(),
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(StagingError::Io {
-                    context: "Inspect temporary artifact",
-                    path: normalized,
-                    source,
-                });
-            }
-        }
-        if inner
-            .artifacts
-            .iter()
-            .any(|artifact| same_artifact_path(&artifact.path, &normalized))
-        {
-            return Err(StagingError::Invalid(
-                "The temporary artifact is already registered.".to_owned(),
-            ));
-        }
-        inner.artifacts.push(Artifact {
-            path: normalized,
-            committed: false,
-            durable: false,
-        });
-        Ok(Registration {
-            registry: inner.id,
-            index: inner.artifacts.len() - 1,
-        })
-    }
-
-    /// Retains a non-durable registered artifact instead of deleting it.
-    ///
-    /// # Errors
-    /// [`StagingError::Invalid`] for a durable, foreign, already committed or
-    /// closed registration: only publication releases a durable claim.
-    pub fn commit(&mut self, registration: Registration) -> Result<(), StagingError> {
-        let mut inner = self.open()?;
-        let id = inner.id;
-        let Some(artifact) = inner
-            .artifacts
-            .get_mut(registration.index)
-            .filter(|artifact| registration.registry == id && !artifact.committed)
-        else {
-            return Err(StagingError::Invalid(
-                "The temporary artifact registration is no longer owned.".to_owned(),
-            ));
-        };
-        if artifact.durable {
-            return Err(StagingError::Invalid(
-                "Durable staged files require a publication receipt.".to_owned(),
-            ));
-        }
-        artifact.committed = true;
-        Ok(())
-    }
-
-    /// Removes the remaining paths once, in reverse registration order and
-    /// without recursing, collecting every failure. Later calls return none.
+    /// Removes the remaining durable staged paths once, collecting every
+    /// failure. Later calls return none.
     pub fn cleanup(&mut self) -> Vec<RunFailure> {
         let mut inner = lock(&self.inner);
         if inner.cleaned {
@@ -762,26 +584,7 @@ impl TemporaryArtifactRegistry {
         // Close ownership before touching the disk, so no second pass can
         // retry a failed deletion.
         inner.cleaned = true;
-        let mut failures = Vec::new();
-        for artifact in inner.artifacts.iter().rev() {
-            // The staging scope also knows durable paths whose creation failed
-            // before a receipt was returned.
-            if artifact.committed || artifact.durable {
-                continue;
-            }
-            if let Err(detail) = remove_registered(&artifact.path) {
-                failures.push(
-                    RunFailure::new(
-                        RunFailureCode::TemporaryArtifactCleanupFailed,
-                        RunPhase::SafetyCleanup,
-                        detail,
-                    )
-                    .with_path(&artifact.path),
-                );
-            }
-        }
-        failures.extend(inner.staging.cleanup_artifacts());
-        failures
+        inner.staging.cleanup_artifacts()
     }
 
     /// Locks the state, refusing once Safety Cleanup has started.
@@ -793,52 +596,6 @@ impl TemporaryArtifactRegistry {
             ));
         }
         Ok(inner)
-    }
-}
-
-impl SafetyCleanupService for TemporaryArtifactRegistry {
-    fn perform_safety_cleanup(&mut self) -> Result<Vec<RunFailure>, Error> {
-        Ok(self.cleanup())
-    }
-}
-
-/// Removes one non-durable registered path without following its contents.
-fn remove_registered(path: &Path) -> Result<(), String> {
-    let parent = path.parent().unwrap_or(path);
-    // A link substituted after registration must not redirect a child
-    // deletion outside its original parent.
-    match weakly_canonical(parent) {
-        Ok(resolved) if same_artifact_path(&resolved, parent) => {}
-        Ok(_) => return Err("The temporary artifact parent changed.".to_owned()),
-        Err(error) => return Err(error.to_string()),
-    }
-    let removed = match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => Err(error),
-        // Never recurse: unregistered contents may be committed output. A
-        // directory link substituted for the registration is removed as the
-        // link itself; Windows refuses to delete one as a file.
-        Ok(metadata) if metadata.is_dir() || metadata.file_type().is_symlink_dir() => {
-            std::fs::remove_dir(path)
-        }
-        Ok(_) => std::fs::remove_file(path),
-    };
-    removed.map_err(|error| error.to_string())
-}
-
-/// Records a durable path the staging scope just created.
-fn push_durable(inner: &mut Inner, path: PathBuf) -> StagedFile {
-    inner.artifacts.push(Artifact {
-        path: path.clone(),
-        committed: false,
-        durable: true,
-    });
-    StagedFile {
-        path,
-        registration: Registration {
-            registry: inner.id,
-            index: inner.artifacts.len() - 1,
-        },
     }
 }
 

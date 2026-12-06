@@ -15,8 +15,7 @@ use crate::run::{
     ArchiveSeams, AssetAttemptAdapter, AssetAttemptPort, AssetBackendFactory,
     AssetInitializationCancelled, CancellationToken, OptimizationRunResult,
     RunConfigurationProvider, RunDiagnostic, RunExecutor, RunObservationSink, RunRequest,
-    RunServices, RunToolset, SafetyCleanupService, SelectedProfile, TemporaryArtifactRegistry,
-    create_run_id,
+    RunServices, RunToolset, SelectedProfile, TemporaryArtifactRegistry, create_run_id,
 };
 use crate::test_support::{
     FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory, FakeVolumeProbe, sse_profile,
@@ -318,7 +317,6 @@ impl ToolsetConfiguration {
 /// Run Toolset `configuration` returns; without a provider, Preparing fails.
 pub fn execute_run(
     request: &RunRequest,
-    cleanup: &mut dyn SafetyCleanupService,
     observations: Option<&dyn RunObservationSink>,
     configuration: Option<&dyn RunConfigurationProvider>,
     stop: &CancellationToken,
@@ -326,7 +324,6 @@ pub fn execute_run(
     RunExecutor.execute(
         request,
         RunServices {
-            safety_cleanup: cleanup,
             observations,
             configuration,
         },

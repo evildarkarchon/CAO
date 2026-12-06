@@ -7,12 +7,12 @@ use std::sync::Arc;
 use crate::routing::{ExecutionMode, RequestedWork};
 use crate::run::{
     ArchiveFinalizationChoices, CancellationToken, ModSelection, OptimizationRunResult,
-    RunConfigurationProvider, RunObservationSink, RunRequest, SelectedProfile, SourceCleanup,
-    WorkChoices,
+    RunConfigurationProvider, RunObservationSink, RunPhase, RunPhaseRecord, RunRequest,
+    SelectedProfile, SourceCleanup, WorkChoices,
 };
 use crate::test_support::{
-    CountingCleanup, ScriptedToolset, SeamsBuilder, SeamsConfiguration, ToolsetConfiguration,
-    execute_run, sse_capabilities,
+    ScriptedToolset, SeamsBuilder, SeamsConfiguration, ToolsetConfiguration, execute_run,
+    sse_capabilities,
 };
 
 /// A run, Apply by default, that requests Archive creation, by default over
@@ -180,27 +180,22 @@ impl ArchiveRunRequest {
     /// [`Self::seams_configuration`] returns, publishing live facts to
     /// `observations` and observing cancellation through `stop`.
     ///
-    /// Safety Cleanup is a counting service with nothing to fail.
-    ///
     /// # Panics
     ///
-    /// When the run did not make exactly one Safety Cleanup pass, which every
-    /// run makes on every terminal path.
+    /// When the run did not end in Safety Cleanup, which every run records on
+    /// every terminal path.
     pub fn execute(
         &self,
         configuration: &dyn RunConfigurationProvider,
         observations: Option<&dyn RunObservationSink>,
         stop: &CancellationToken,
     ) -> OptimizationRunResult {
-        let mut cleanup = CountingCleanup::default();
-        let result = execute_run(
-            &self.request(),
-            &mut cleanup,
-            observations,
-            Some(configuration),
-            stop,
+        let result = execute_run(&self.request(), observations, Some(configuration), stop);
+        assert_eq!(
+            result.phases().last().map(RunPhaseRecord::phase),
+            Some(RunPhase::SafetyCleanup),
+            "Safety Cleanup always ends a run"
         );
-        assert_eq!(cleanup.passes, 1, "Safety Cleanup always runs once");
         result
     }
 }

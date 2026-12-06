@@ -24,9 +24,9 @@ use cao_core::run::{
     RunRequest,
 };
 use cao_core::test_support::{
-    CallbackConfiguration, CountingCleanup, FakeArchiveReader, FakeArchiveWriter,
-    FakeBackendFactory, FixedConfiguration, Observed, RecordingSink, ScriptedToolset,
-    ToolsetConfiguration, entry, execute_run, sse_profile, write_archive,
+    CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory,
+    FixedConfiguration, Observed, RecordingSink, ScriptedToolset, ToolsetConfiguration, entry,
+    execute_run, sse_profile, write_archive,
 };
 use common::{canonical, request, scratch_dir, snapshot_tree, write_tree};
 
@@ -36,10 +36,9 @@ fn execute(
     request: &RunRequest,
     configuration: &ToolsetConfiguration,
     sink: &RecordingSink,
-    cleanup: &mut CountingCleanup,
     stop: &CancellationToken,
 ) -> OptimizationRunResult {
-    execute_run(request, cleanup, Some(sink), Some(configuration), stop)
+    execute_run(request, Some(sink), Some(configuration), stop)
 }
 
 #[test]
@@ -52,7 +51,6 @@ fn an_apply_run_through_a_toolset_traverses_every_phase_and_succeeds() {
         }));
     let configuration = ToolsetConfiguration::sse(Arc::clone(&toolset));
     let sink = RecordingSink::default();
-    let mut cleanup = CountingCleanup::default();
 
     let result = execute(
         &request(
@@ -62,7 +60,6 @@ fn an_apply_run_through_a_toolset_traverses_every_phase_and_succeeds() {
         ),
         &configuration,
         &sink,
-        &mut cleanup,
         &CancellationToken::new(),
     );
 
@@ -82,7 +79,6 @@ fn an_apply_run_through_a_toolset_traverses_every_phase_and_succeeds() {
     assert!(finalization.attempts.is_empty(), "{finalization:?}");
     assert!(finalization.mutations.is_empty(), "{finalization:?}");
     assert!(toolset.writer.writes().is_empty());
-    assert_eq!(cleanup.passes, 1);
 }
 
 /// Every Optimization Run has a Run Toolset: a test provider given no script
@@ -114,7 +110,6 @@ fn an_unscripted_provider_runs_requested_work_through_a_default_toolset() {
         let root = scratch_dir(&format!("toolset-default-{name}"));
         write_tree(&root, &["textures/a.dds"]);
         std::fs::create_dir(root.join("empty")).unwrap();
-        let mut cleanup = CountingCleanup::default();
 
         let result = execute_run(
             &request(
@@ -122,7 +117,6 @@ fn an_unscripted_provider_runs_requested_work_through_a_default_toolset() {
                 &root,
                 &[RequestedWork::NativeTextureOptimization],
             ),
-            &mut cleanup,
             None,
             Some(&*provider),
             &CancellationToken::new(),
@@ -147,7 +141,11 @@ fn an_unscripted_provider_runs_requested_work_through_a_default_toolset() {
             "{name}"
         );
         assert!(!root.join("empty").exists(), "{name}: pruned");
-        assert_eq!(cleanup.passes, 1, "{name}");
+        assert_eq!(
+            result.phases().last().map(RunPhaseRecord::phase),
+            Some(RunPhase::SafetyCleanup),
+            "{name}"
+        );
     }
 }
 
@@ -176,7 +174,6 @@ fn a_dry_run_through_a_toolset_never_extracts_or_finalizes() {
         ),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &sink,
-        &mut CountingCleanup::default(),
         &CancellationToken::new(),
     );
 
@@ -238,7 +235,6 @@ fn an_apply_run_extracts_archives_through_the_toolset_before_routing() {
         &archives_and_textures(ExecutionMode::Apply, &root),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &RecordingSink::default(),
-        &mut CountingCleanup::default(),
         &CancellationToken::new(),
     );
 
@@ -292,7 +288,6 @@ fn a_reader_panicking_while_staging_is_a_safe_failed_extraction() {
         &archives_and_textures(ExecutionMode::Apply, &root),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &RecordingSink::default(),
-        &mut CountingCleanup::default(),
         &CancellationToken::new(),
     );
 
@@ -361,7 +356,6 @@ fn an_extraction_left_partial_is_unknown_mutation_that_stops_the_run() {
         &archives_and_textures(ExecutionMode::Apply, &root),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &RecordingSink::default(),
-        &mut CountingCleanup::default(),
         &CancellationToken::new(),
     );
 
@@ -401,7 +395,6 @@ fn an_asset_attempt_port_panic_is_an_unsafe_operation_failure() {
         ),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &RecordingSink::default(),
-        &mut CountingCleanup::default(),
         &CancellationToken::new(),
     );
 
@@ -450,7 +443,6 @@ fn a_fake_backend_runs_behind_the_production_asset_attempt_adapter() {
         ),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &sink,
-        &mut CountingCleanup::default(),
         &CancellationToken::new(),
     );
 
@@ -490,7 +482,6 @@ fn a_writer_panic_is_an_unexpected_exception_keeping_earlier_attempts() {
                 RequestedWork::ArchiveCreation,
             ],
         ),
-        &mut CountingCleanup::default(),
         None,
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &CancellationToken::new(),
@@ -539,7 +530,6 @@ fn a_sink_observer_can_cancel_once_the_extraction_phase_is_recorded() {
         &archives_and_textures(ExecutionMode::Apply, &root),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &sink,
-        &mut CountingCleanup::default(),
         &stop,
     );
 
@@ -577,7 +567,6 @@ fn an_apply_run_extracts_and_finalizes_for_real() {
         ),
         &ToolsetConfiguration::sse(Arc::clone(&toolset)),
         &RecordingSink::default(),
-        &mut CountingCleanup::default(),
         &CancellationToken::new(),
     );
 

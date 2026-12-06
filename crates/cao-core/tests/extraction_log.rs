@@ -12,8 +12,7 @@ use std::sync::Arc;
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{CancellationToken, RunOutcome};
 use cao_core::test_support::{
-    CountingCleanup, RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run,
-    write_archive,
+    RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, write_archive,
 };
 use common::capture_log::{self, Captured};
 use common::{canonical, request, scratch_dir};
@@ -33,7 +32,6 @@ fn a_run_logs_each_successful_extraction() {
             &root,
             &[RequestedWork::ArchiveExtraction],
         ),
-        &mut CountingCleanup::default(),
         Some(&RecordingSink::default()),
         Some(&ToolsetConfiguration::sse(toolset)),
         &CancellationToken::new(),

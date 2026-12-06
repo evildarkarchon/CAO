@@ -1,9 +1,9 @@
 //! The Run Executor: the synchronous, deterministic traversal of one run's phases.
 //!
-//! Ported from `src/Run/RunExecutor.h`. The executor owns phase sequencing,
-//! phase applicability, Safety Cleanup and terminal classification. It
-//! schedules nothing and dispatches nothing; the Optimization Run Service and
-//! its Run Worker sit above it.
+//! The executor owns phase sequencing, phase applicability, Safety Cleanup over
+//! the run's durable [`TemporaryArtifactRegistry`], and terminal classification.
+//! It schedules nothing and dispatches nothing; the Optimization Run Service
+//! and its Run Worker sit above it (ADR-0001).
 //!
 //! The configuration provider returns a Run Toolset with the run's Selected
 //! Profile, and the executor runs every work phase itself: Asset attempts
@@ -17,13 +17,11 @@
 //! Safety Cleanup, and the work phases enter, skip and plan their own Run
 //! Phases through it.
 //!
-//! C++ caught exceptions at three boundaries here; they are `Result`s and
-//! `catch_unwind` now. A panic in the configuration provider, the run's work
-//! or the cleanup service becomes the same Run Failure an exception did. A
-//! panic that escapes those boundaries is caught around the whole traversal,
-//! so it still fails the run before Safety Cleanup rather than skipping it. A Run
-//! Evidence invariant violation is a bug: the executor finishes Safety Cleanup
-//! and then panics, and the Run Worker turns that panic into a Failed outcome.
+//! Panics in the configuration provider, the run's work, the traversal itself,
+//! or Safety Cleanup are contained via `catch_unwind` so Safety Cleanup still
+//! runs and earlier Run Evidence survives. A Run Evidence invariant violation
+//! is a bug: the executor finishes Safety Cleanup and then panics, and the Run
+//! Worker turns that panic into a Failed outcome.
 
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -97,43 +95,9 @@ impl<F> RunWork for F where
 {
 }
 
-/// Removes the temporary artifacts one Optimization Run registered.
-///
-/// It never rolls back Committed Mutations and never removes backups or
-/// failed-output evidence. The executor invokes it exactly once on every
-/// terminal path, after the last work phase and before the terminal result,
-/// and it cannot be cancelled.
-pub trait SafetyCleanupService: Send {
-    /// Attempts every remaining artifact, returning per-artifact failures in
-    /// cleanup order. An error means the service itself failed.
-    fn perform_safety_cleanup(&mut self) -> Result<Vec<RunFailure>, Error>;
-}
-
-/// Runs one mandatory cleanup pass, converting a failed or panicking service into a failure.
-pub fn collect_safety_cleanup_failures(service: &mut dyn SafetyCleanupService) -> Vec<RunFailure> {
-    let service_failure = |detail: String| {
-        vec![RunFailure::new(
-            RunFailureCode::SafetyCleanupServiceFailed,
-            RunPhase::SafetyCleanup,
-            detail,
-        )]
-    };
-    match catch_unwind(AssertUnwindSafe(|| service.perform_safety_cleanup())) {
-        Ok(Ok(failures)) => failures,
-        Ok(Err(error)) => service_failure(error.to_string()),
-        Err(payload) => service_failure(format!(
-            "The cleanup service panicked: {}",
-            take_panic_message(payload)
-        )),
-    }
-}
-
 /// The services the Run Executor borrows for one synchronous run.
+#[derive(Default, Clone, Copy)]
 pub struct RunServices<'a> {
-    /// Mandatory: every terminal path owes exactly one cleanup pass, even over
-    /// an empty set, so an absent service would hide whether it happened. It
-    /// runs after the executor's own Temporary Ownership registry.
-    pub safety_cleanup: &'a mut dyn SafetyCleanupService,
     pub observations: Option<&'a dyn RunObservationSink>,
     /// A missing provider fails Preparing, including for requests with no work.
     /// A provider always returns a Run Toolset with the Selected Profile.
@@ -263,7 +227,7 @@ fn escaped_work_detail(
 /// Classifies sealed facts into the one Run Outcome, after every producer has stopped.
 ///
 /// Unsafe work wins over cancellation; cancellation wins over cleanup errors;
-/// a failed cleanup service is fatal; any contained failure completes with failures.
+/// any contained failure or cleanup failure completes with failures.
 ///
 /// Every completed attempt is read through Run Evidence's one
 /// completed-attempts view, and its Attempt Outcome alone decides whether it
@@ -286,14 +250,7 @@ fn classify_terminal_outcome(evidence: &RunEvidence) -> RunOutcome {
     if evidence.cancellation_observed() {
         return RunOutcome::Cancelled;
     }
-    let cleanup = evidence.cleanup_failures();
-    if cleanup
-        .iter()
-        .any(|failure| failure.code == RunFailureCode::SafetyCleanupServiceFailed)
-    {
-        return RunOutcome::Failed;
-    }
-    if contained_failure || !cleanup.is_empty() {
+    if contained_failure || !evidence.cleanup_failures().is_empty() {
         return RunOutcome::CompletedWithFailures;
     }
     RunOutcome::Succeeded
@@ -379,7 +336,6 @@ impl RunExecutor {
         run_work: impl RunWork,
     ) -> OptimizationRunResult {
         let RunServices {
-            safety_cleanup,
             observations,
             configuration,
         } = services;
@@ -434,10 +390,23 @@ impl RunExecutor {
             .map_or(RunPhase::Preparing, RunPhaseRecord::phase);
         invariant
             .note(evidence.record_phase(RunPhaseRecord::executed(RunPhase::SafetyCleanup, None)));
-        let mut cleanup_failures = collect_safety_cleanup_failures(&mut artifacts);
-        cleanup_failures.extend(collect_safety_cleanup_failures(safety_cleanup));
-        for failure in cleanup_failures {
-            invariant.note(evidence.record_safety_cleanup_failure(failure));
+        match catch_unwind(AssertUnwindSafe(|| artifacts.cleanup())) {
+            Ok(cleanup_failures) => {
+                for failure in cleanup_failures {
+                    invariant.note(evidence.record_safety_cleanup_failure(failure));
+                }
+            }
+            Err(payload) => {
+                let detail = format!("Safety Cleanup panicked: {}", take_panic_message(payload));
+                log::error!("{detail}");
+                // Retained without publishing: Safety Cleanup has already been
+                // published, and no Run Failure event may follow it.
+                evidence.retain_failure(RunFailure::new(
+                    RunFailureCode::RunWorkEscaped,
+                    RunPhase::SafetyCleanup,
+                    detail,
+                ));
+            }
         }
         // The token never resets, so this one sample covers cancellation the
         // work phases observed through it; they do not record it themselves.
@@ -601,10 +570,9 @@ impl RunExecutor {
     /// No work phase was traversed, so only Safety Cleanup is recorded and
     /// Preparing is the final phase: a phase the run never entered may not
     /// claim an outcome.
-    pub fn scheduling_failure(
+    pub(crate) fn scheduling_failure(
         &self,
         detail: impl Into<String>,
-        cleanup: &mut dyn SafetyCleanupService,
         observations: Option<&dyn RunObservationSink>,
         stop: &CancellationToken,
         run_id: RunId,
@@ -615,7 +583,6 @@ impl RunExecutor {
                 RunPhase::Preparing,
                 detail,
             ),
-            Some(cleanup),
             observations,
             RunPhase::Preparing,
             stop,
@@ -623,16 +590,15 @@ impl RunExecutor {
         )
     }
 
-    /// Commits a Failed result carrying one Run Failure and, when a cleanup
-    /// service is supplied, its Safety Cleanup pass.
+    /// Commits a Failed result carrying one Run Failure and recording Safety
+    /// Cleanup.
     ///
     /// The Run Worker uses this when the executor panicked outside any
-    /// contained boundary. It omits cleanup, and publication, if the executor
-    /// had already performed and published Safety Cleanup; `final_phase` is the
-    /// furthest work phase the run had published.
+    /// contained boundary, passing `observations = None` when Safety Cleanup
+    /// was already published; `final_phase` is the furthest work phase the run
+    /// had published.
     pub(crate) fn terminal_failure(
         failure: RunFailure,
-        cleanup: Option<&mut dyn SafetyCleanupService>,
         observations: Option<&dyn RunObservationSink>,
         final_phase: RunPhase,
         stop: &CancellationToken,
@@ -640,13 +606,8 @@ impl RunExecutor {
     ) -> OptimizationRunResult {
         let mut evidence = MutableRunEvidence::new(observations);
         evidence.record_failure(failure);
-        // An empty evidence owner always accepts Safety Cleanup and its failures.
+        // An empty evidence owner always accepts Safety Cleanup.
         let _ = evidence.record_phase(RunPhaseRecord::executed(RunPhase::SafetyCleanup, None));
-        if let Some(cleanup) = cleanup {
-            for failure in collect_safety_cleanup_failures(cleanup) {
-                let _ = evidence.record_safety_cleanup_failure(failure);
-            }
-        }
         if stop.is_cancelled() {
             evidence.record_cancellation_observation();
         }
