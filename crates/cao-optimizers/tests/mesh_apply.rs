@@ -19,9 +19,9 @@ use std::sync::Arc;
 
 use cao_core::execution::{AssetExecutionFailure, MutationState};
 use cao_core::routing::{ExecutionMode, MeshVariant};
-use cao_core::run::{MeshLevel, OptimizationRunResult, RunOutcome};
+use cao_core::run::{MeshChoices, MeshLevel, OptimizationRunResult, RunOutcome};
 use cao_optimizers::composition::run_service;
-use cao_optimizers::meshes::{MeshOptimizer, MeshSettings};
+use cao_optimizers::meshes::MeshOptimizer;
 use cao_profiles::Options;
 use common::{
     STAGING_CONTROL_FILES, app_dir, edit_profile, profile_options, scratch_dir, serial,
@@ -338,7 +338,7 @@ fn a_dry_run_predicts_which_meshes_convert() {
     write(&dir, "le.nif", &fixture(LE_MESH));
     write(&dir, "sse.nif", &fixture(SSE_MESH));
     let optimizer = MeshOptimizer::new(
-        MeshSettings {
+        MeshChoices {
             level: MeshLevel::NECESSARY,
             headparts: true,
             resave: false,

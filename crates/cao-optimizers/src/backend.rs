@@ -1,9 +1,9 @@
 //! The [`AssetExecutionBackend`] spanning every optimizer in a run.
 //!
-//! [`OptimizerBackend`] holds the per-run optimizer settings the composition root
-//! derives from the options model, and the profile's settings Preparing loaded. It
-//! turns each Routed Asset's operations into optimizer calls with local Asset
-//! lifetimes.
+//! [`OptimizerBackend`] holds the run's Texture and Mesh Work Choices and the
+//! Selected Profile's Texture Target and Mesh Target loaded during Preparing.
+//! It turns each Routed Asset's operations into optimizer calls with local
+//! Asset lifetimes.
 //!
 //! Apply runs a Texture decision (see [`crate::textures`]), encoding BC6H and BC7
 //! on the Run Worker's D3D11 device when it has one (#495), optimizes Meshes with
@@ -26,6 +26,7 @@ use cao_core::execution::{
 use cao_core::routing::{
     AssetOperation, AssetOperations, ExecutionMode, MeshVariant, RoutedAsset, TextureVariant,
 };
+use cao_core::run::{TextureChoices, TextureResizeChoice};
 
 use nifly_sys::NifError;
 
@@ -37,34 +38,14 @@ use crate::mesh_references::{
 use crate::meshes::MeshOptimizer;
 use crate::textures::{Texture, TextureError, TextureProfile, TextureRequest};
 
-/// How the user asked Textures to be resized, from the Textures tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TextureResize {
-    #[default]
-    None,
-    /// Divide each side by these ratios (`iTexturesTarget*Ratio`); never zero.
-    Ratio { width: u32, height: u32 },
-    /// Halve towards this size (`iTexturesTarget*`); never zero.
-    Size { width: u32, height: u32 },
-}
-
-/// The per-run Texture options, validated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TextureSettings {
-    pub necessary: bool,
-    pub compress: bool,
-    pub mipmaps: bool,
-    pub resize: TextureResize,
-}
-
 /// The Asset Execution Backend of one run, owned by its Run Worker.
 ///
 /// It holds the Run Worker's D3D11 device for BC6H and BC7 (if available), the
-/// run's Texture settings and profile, the Mesh optimizer and Animation
-/// converter, and the run's failed Texture conversions. Each Asset is loaded,
-/// processed, and dropped within a single backend call.
+/// run's Texture Work Choices and Texture Target, the Mesh optimizer and
+/// Animation converter, and the run's failed Texture conversions. Each Asset
+/// is loaded, processed, and dropped within a single backend call.
 pub struct OptimizerBackend {
-    textures: TextureSettings,
+    textures: TextureChoices,
     texture_profile: TextureProfile,
     gpu: Option<GpuDevice>,
     meshes: MeshOptimizer,
@@ -73,8 +54,9 @@ pub struct OptimizerBackend {
 }
 
 impl OptimizerBackend {
-    /// A backend applying `textures` under the profile's `texture_profile`,
-    /// optimizing Meshes with `meshes` and converting Animations with `hkxcmd`.
+    /// A backend applying `textures` under the Selected Profile's
+    /// `texture_profile`, optimizing Meshes with `meshes` and converting
+    /// Animations with `hkxcmd`.
     ///
     /// Creates a D3D11 device on the first adapter and joins the calling
     /// thread to COM's multithreaded apartment. Call it on the Run Worker that
@@ -87,7 +69,7 @@ impl OptimizerBackend {
     /// # Errors
     /// [`ComUnavailable`] when the thread cannot join the apartment.
     pub fn new(
-        textures: TextureSettings,
+        textures: TextureChoices,
         texture_profile: TextureProfile,
         meshes: MeshOptimizer,
         hkxcmd: Hkxcmd,
@@ -123,11 +105,14 @@ impl OptimizerBackend {
         let info = texture.metadata();
         let target = match self.textures.resize {
             _ if !optimize => None,
-            TextureResize::None => None,
-            TextureResize::Ratio { width, height } => {
-                Some((info.width / width as usize, info.height / height as usize))
+            TextureResizeChoice::None => None,
+            TextureResizeChoice::Ratio(ratio) => Some((
+                info.width / ratio.width() as usize,
+                info.height / ratio.height() as usize,
+            )),
+            TextureResizeChoice::Size(size) => {
+                Some((size.width() as usize, size.height() as usize))
             }
-            TextureResize::Size { width, height } => Some((width as usize, height as usize)),
         };
         TextureRequest {
             necessary: convert || (optimize && self.textures.necessary),

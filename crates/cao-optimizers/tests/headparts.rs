@@ -17,9 +17,11 @@ use std::sync::Arc;
 
 use cao_core::execution::MutationState;
 use cao_core::routing::{ExecutionMode, MeshVariant};
-use cao_core::run::{MeshLevel, OptimizationRunResult, RunDiagnosticCode, RunOutcome, RunPhase};
+use cao_core::run::{
+    MeshChoices, MeshLevel, OptimizationRunResult, RunDiagnosticCode, RunOutcome, RunPhase,
+};
 use cao_optimizers::composition::run_service;
-use cao_optimizers::meshes::{MeshOptimizer, MeshSettings};
+use cao_optimizers::meshes::MeshOptimizer;
 use cao_profiles::{OptimizationMode, Options};
 use common::plugin::headpart_plugin;
 use common::{app_dir, profile_options, serial, start_and_wait, write};
@@ -231,23 +233,22 @@ fn the_plugin_scan_skips_cao_staging() {
     assert_eq!(saved(&result, &mods), ["HairMod/meshes/hair/live.nif"]);
 }
 
-/// Deviation 17: Dry Run applies the facegen rule, as Apply does, so it
-/// reports an SSE-compatible Mesh on a facegen path at the necessary level as
-/// one that would change. C++'s Dry Run applied only the listed Headpart
-/// Meshes. A Dry Run's verdict on a Mesh is not in Run Evidence, so it is read
-/// from the optimizer the backend calls.
+/// Dry Run applies the facegen rule, as Apply does, so it reports an
+/// SSE-compatible Mesh on a facegen path at the necessary level as one that
+/// would change. A Dry Run's verdict on a Mesh is not in Run Evidence, so it
+/// is read from the optimizer the backend calls.
 #[test]
 fn dry_run_applies_the_facegen_rule() {
     let dir = common::scratch_dir("headparts-dry-run-facegen");
     let mod_root = dir.join("FaceMod");
     let facegen = "meshes/actors/character/facegendata/facegeom/facemod.esp/00000801.nif";
     write_meshes(&mod_root, &[facegen, "meshes/actors/character/plain.nif"]);
-    let settings = MeshSettings {
+    let choices = MeshChoices {
         level: MeshLevel::NECESSARY,
         headparts: true,
         resave: false,
     };
-    let optimizer = MeshOptimizer::new(settings, NifVersion::SSE);
+    let optimizer = MeshOptimizer::new(choices, NifVersion::SSE);
     let would_change = |relative: &str| {
         let path = mod_root.join(relative);
         let mut nif = optimizer.load(&path, MeshVariant::Standard).unwrap();
