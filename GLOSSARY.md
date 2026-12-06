@@ -157,7 +157,7 @@ The terminal Run Phase that releases run resources and removes only temporary ar
 _Avoid_: Rollback, finalization
 
 **Temporary Ownership**:
-An Optimization Run's claim over temporary paths it creates or marks for Safety Cleanup. It permits cleanup of only those paths and may outlive a committed destination if ownership release fails; it never covers source Assets, backups, or committed outputs.
+An Optimization Run's durable claim over temporary paths it creates for Safety Cleanup. It permits cleanup of only those paths and may outlive a committed destination if ownership release fails; it never covers source Assets, backups, or committed outputs.
 _Avoid_: Output ownership, blanket Mod Root cleanup
 
 **Committed Mutation**:
