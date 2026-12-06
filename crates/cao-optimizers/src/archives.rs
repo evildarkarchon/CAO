@@ -22,9 +22,8 @@ use cao_winfs::{Access, Open, Share};
 /// `ba2` memory-maps an Archive, and Windows refuses to delete a mapped file.
 /// Listing therefore maps and unmaps its Archive within the call. Extraction
 /// keeps one Archive mapped from its first entry until the next Archive or
-/// [`ArchiveReader::release`], since C++ read an Archive once per extraction
-/// and re-parsing a large manifest per entry would be quadratic. The extractor
-/// releases the reader before any source cleanup.
+/// [`ArchiveReader::release`], avoiding quadratic manifest re-parsing per
+/// entry. The extractor releases the reader before any source cleanup.
 #[derive(Default)]
 pub struct ArchiveFileReader {
     /// The Archive extraction is reading, if any.
@@ -41,8 +40,7 @@ impl ArchiveFileReader {
     }
 }
 
-/// Opens `archive`, treating an unrecognized magic as unreadable, as C++
-/// extraction's "Unrecognized Archive format." did.
+/// Opens `archive`, treating an unrecognized magic as unreadable.
 fn open(archive: &Path) -> Result<ReadArchive, Error> {
     ReadArchive::open(archive)
         .map_err(|error| Error::Archive(error.to_string()))?
@@ -100,8 +98,7 @@ pub struct VolumeProbes;
 
 impl VolumeProbe for VolumeProbes {
     /// The bytes available to this process at `root`, honouring quotas. A
-    /// failed query is unknown capacity, and so is an all-ones answer, which
-    /// C++ treated as the library's "unknown" sentinel.
+    /// failed query or an all-ones sentinel is treated as unknown capacity.
     fn available_bytes(&self, root: &Path) -> Option<u64> {
         cao_winfs::available_space(root)
             .ok()
@@ -150,3 +147,6 @@ impl ArchiveWriter for ArchiveFileWriter {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

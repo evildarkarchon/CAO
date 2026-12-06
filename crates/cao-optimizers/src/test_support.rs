@@ -64,6 +64,25 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// Replaces one `key=value` line of a profile's `profile.ini`.
+pub(crate) fn edit_profile(app: &Path, profile: &str, key: &str, value: &str) {
+    let path = app.join("profiles").join(profile).join("profile.ini");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let prefix = format!("{key}=");
+    assert!(text.lines().any(|line| line.starts_with(&prefix)), "{key}");
+    let edited: Vec<String> = text
+        .lines()
+        .map(|line| {
+            if line.starts_with(&prefix) {
+                format!("{prefix}{value}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    std::fs::write(&path, edited.join("\r\n")).unwrap();
+}
+
 /// The options a profile's `settings.ini` holds, as the GUI loads them.
 pub(crate) fn profile_options(app: &Path, profile: &str) -> Options {
     Profiles::new(app)

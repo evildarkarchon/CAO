@@ -297,9 +297,129 @@ impl AssetBackendFactory for OptimizerBackendFactory {
 
 #[cfg(test)]
 mod tests {
+    use cao_core::routing::{ProfileCapabilities, ProfileCapability};
+    use cao_core::run::MeshLevel;
+
     use super::*;
     use crate::device::join_single_threaded_apartment;
-    use cao_core::run::MeshLevel;
+    use crate::run_request::run_request;
+    use crate::test_support::{app_dir, edit_profile, profile_options, write};
+
+    /// The Run Request `run_request` builds under the profile identity `profile`
+    /// from the options saved in the `settings.ini` of the profile
+    /// `saved_options_profile`, which need not be `profile`.
+    fn saved_request(app: &Path, saved_options_profile: &str, profile: &str) -> RunRequest {
+        run_request(profile, &profile_options(app, saved_options_profile), None).unwrap()
+    }
+
+    /// The Selected Profile the production provider loads from the shipped FO4
+    /// profile: its Profile Capabilities and Archive extension, its Conversion
+    /// Preference, and the ignored-mods list and Packing Exclusions read with
+    /// it, together with the Run Toolset built from the same read.
+    #[test]
+    fn the_provider_loads_the_selected_profile_from_the_profile_files() {
+        let app = app_dir("provider-selected-profile");
+        write(
+            &app.join("profiles/SSE"),
+            "ignoredMods.txt",
+            b"# comment\n  Tool   Mod  \n\n",
+        );
+        write(
+            &app.join("profiles/FO4"),
+            "FilesToNotPack.txt",
+            b"# comment\nreadme.txt\n  meshes/kept  \n",
+        );
+
+        // Built from the app directory alone: the run's intent comes from the
+        // request each load is given.
+        let provider = ProfileConfigurationProvider::new(&app);
+
+        // FO4 has no ignoredMods.txt of its own, so it falls back to SSE's.
+        // The contract's return type guarantees the Toolset is built.
+        let (profile, _toolset) = provider.load(&saved_request(&app, "FO4", "FO4")).unwrap();
+
+        // FO4 enables Textures and Archives, but neither Meshes nor Animations.
+        // Mesh Reference Maintenance belongs to Texture conversion.
+        assert_eq!(
+            profile.capabilities(),
+            &ProfileCapabilities::define(
+                ".ba2",
+                &[
+                    ProfileCapability::NativeTextureOptimization,
+                    ProfileCapability::ConvertibleTextureConversion,
+                    ProfileCapability::MeshReferenceMaintenance,
+                    ProfileCapability::ArchiveExtraction,
+                    ProfileCapability::ArchiveCreation,
+                ]
+            )
+        );
+        assert!(profile.prefers_conversion());
+        assert_eq!(profile.ignored_mods(), ["Tool Mod"]);
+        assert_eq!(profile.packing_exclusions(), ["readme.txt", "meshes/kept"]);
+
+        // The profile read is the one the request names.
+        assert!(
+            provider
+                .load(&saved_request(&app, "FO4", "MissingProfile"))
+                .is_err()
+        );
+    }
+
+    /// Each load reads the profile afresh, as each run's Preparing does, so an
+    /// edit between two loads is in the second Selected Profile.
+    #[test]
+    fn the_provider_loads_an_updated_selected_profile() {
+        let app = app_dir("provider-updated");
+        let provider = ProfileConfigurationProvider::new(&app);
+        let request = saved_request(&app, "FO4", "FO4");
+        let (first, _) = provider.load(&request).unwrap();
+        assert!(first.prefers_conversion());
+
+        // Edited between two loads, as between two runs' Preparing.
+        edit_profile(&app, "FO4", "bsaGame", "4");
+        edit_profile(&app, "FO4", "bsaEnabled", "false");
+        edit_profile(&app, "FO4", "texturesConvertTga", "false");
+        edit_profile(&app, "FO4", "meshesEnabled", "true");
+        let (second, _) = provider.load(&request).unwrap();
+
+        assert_eq!(
+            second.capabilities(),
+            &ProfileCapabilities::define(
+                ".bsa",
+                &[
+                    ProfileCapability::NativeTextureOptimization,
+                    ProfileCapability::ConvertibleTextureConversion,
+                    ProfileCapability::StandardMeshOptimization,
+                    ProfileCapability::TerrainMeshOptimization,
+                    ProfileCapability::MeshReferenceMaintenance,
+                ]
+            )
+        );
+        assert!(!second.prefers_conversion());
+    }
+
+    /// Each auxiliary list that exists but cannot be read refuses the run at
+    /// Preparing, naming the file, rather than reading as empty: an empty
+    /// `FilesToNotPack.txt` would pack, and then delete, the loose files it keeps
+    /// out of Archives (GUI-2).
+    #[test]
+    fn the_provider_rejects_an_unreadable_auxiliary_list() {
+        for name in [
+            "ignoredMods.txt",
+            "FilesToNotPack.txt",
+            "customHeadparts.txt",
+        ] {
+            let app = app_dir(&format!("provider-unreadable-{name}"));
+            // A directory under the file's name exists but cannot be read as a file.
+            std::fs::create_dir(app.join("profiles/FO4").join(name)).unwrap();
+            let provider = ProfileConfigurationProvider::new(&app);
+            let error = provider
+                .load(&saved_request(&app, "FO4", "FO4"))
+                .err()
+                .unwrap_or_else(|| panic!("{name}: the run was not refused"));
+            assert!(error.to_string().contains(name), "{name}: {error}");
+        }
+    }
 
     /// A plugin whose HDPT group claims more bytes than the file holds: an
     /// empty TES4 record, then a group header naming HDPT with a size of 1000.

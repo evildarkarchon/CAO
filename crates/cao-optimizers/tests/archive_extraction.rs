@@ -1,43 +1,23 @@
-//! Archive extraction over real Archives (#497): the `cao-archive` reader, the
-//! `cao-winfs` probes, source backup or removal, and whole Apply runs through
-//! the production wiring.
-//!
-//! The source-cleanup scenarios port C++ `tests/MainOptimizerTests.cpp`,
-//! which drove `BSAOptimizer::extract` against real BSAs; each names its
-//! origin. The rest are Rust-only.
-//!
-//! The extraction scenarios are whole Apply runs that request only Archive
-//! extraction, over a Toolset built from the production reader, packer and
-//! volume probes (#597). Every plan comes from the run's own preflight, so a
-//! scenario that needs a source the preflight would refuse changes it after
-//! preflight, on the run's first Archive extraction phase record.
+//! End-to-end Archive extraction through the production wiring (#497):
+//! whole Apply runs over real Archives, Loose Asset precedence, source backup
+//! or removal, extract-then-pack runs, and FO4 DX10 cubemaps.
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use cao_archive::write_archive;
 use cao_archive_rules::{ArchiveData, ArchiveRules, ArchiveType, Game};
 use cao_core::execution::MutationState;
-use cao_core::routing::RequestedWork;
-use cao_core::run::{
-    ArchiveExtractionFailure, ArchiveReader, CancellationToken, OptimizationRunResult, RunOutcome,
-    RunPhase, SourceCleanup, SourceFilePin,
-};
-use cao_core::test_support::{ArchiveRunRequest, RecordingSink};
-use cao_optimizers::archives::ArchiveFileReader;
+use cao_core::run::RunOutcome;
 use cao_optimizers::composition::run_service;
 use cao_profiles::Options;
-use cao_winfs::{Access, Open, Share, canonical};
-use common::archive_run::{only_attempt, production_seams};
-use common::{app_dir, profile_options, scratch_dir, serial, start_and_wait, write};
+use cao_winfs::canonical;
+use common::{app_dir, profile_options, serial, start_and_wait, write};
 use directxtex::{
     CP_FLAGS_NONE, DDS_FLAGS_NONE, DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC6H_UF16,
     DXGI_FORMAT_BC7_UNORM, ScratchImage, TexMetadata,
 };
-
-/// The game path every single-entry fixture Archive holds, as plans spell it.
-const FIXTURE: &str = "textures/fixture.dds";
 
 /// Writes an Archive of `game`'s `archive_type` at `out` holding `files`,
 /// each a game path with its bytes, packed from a scratch folder beside
@@ -62,302 +42,6 @@ fn write_test_archive(
     }
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
     write_archive(compress, &data, &input, out).unwrap();
-}
-
-/// A canonical Mod Root `mod` under a fresh scratch folder.
-fn mod_root(name: &str) -> PathBuf {
-    let root = scratch_dir(name).join("mod");
-    std::fs::create_dir_all(&root).unwrap();
-    canonical(&root).unwrap()
-}
-
-/// Runs one Apply run over `root` that requests only Archive extraction,
-/// with `cleanup` for each extracted source, over the production reader, the
-/// SSE packer and the real volume probes. `after_preflight` runs on the
-/// run's first Archive extraction phase record: after preflight planned
-/// every Archive, before the first attempt.
-fn extract(
-    root: &Path,
-    cleanup: SourceCleanup,
-    after_preflight: impl Fn() + 'static,
-) -> OptimizationRunResult {
-    let archive_run = ArchiveRunRequest::new(root)
-        .with_work([RequestedWork::ArchiveExtraction])
-        .with_archive_extraction(cleanup);
-    let configuration = archive_run.seams_configuration(production_seams());
-    let sink = RecordingSink::on_first_record_of(RunPhase::ExtractingArchives, after_preflight);
-    archive_run.execute(&configuration, Some(&sink), &CancellationToken::new())
-}
-
-/// One row of `archiveSourceCleanupRequiresSuccessfulMerge`.
-#[derive(Debug, Clone, Copy)]
-struct CleanupRow {
-    name: &'static str,
-    valid_archive: bool,
-    delete_backup: bool,
-    block_source_cleanup: bool,
-    linked_backup: bool,
-}
-
-/// Origin: archiveSourceCleanupRequiresSuccessfulMerge. The source is backed
-/// up or removed only after a successful merge; an existing backup, even a
-/// dangling link at a backup name, is never replaced; and a cleanup blocked
-/// by another handle keeps the committed entries and, since the source is
-/// still the same readable Archive, stays safe to continue.
-///
-/// A run's preflight refuses an Archive it cannot read, so the failed rows
-/// corrupt the source after preflight.
-#[test]
-fn source_cleanup_requires_a_successful_merge() {
-    let row =
-        |name, valid_archive, delete_backup, block_source_cleanup, linked_backup| CleanupRow {
-            name,
-            valid_archive,
-            delete_backup,
-            block_source_cleanup,
-            linked_backup,
-        };
-    let rows = [
-        row("failed-backup", false, false, false, false),
-        row("failed-delete", false, true, false, false),
-        row("successful-backup", true, false, false, false),
-        row("successful-delete", true, true, false, false),
-        row("dangling-backup", true, false, false, true),
-        row("blocked-backup", true, false, true, false),
-        row("blocked-delete", true, true, true, false),
-    ];
-    for row in rows {
-        source_cleanup_row(row);
-    }
-}
-
-fn source_cleanup_row(row: CleanupRow) {
-    let name = row.name;
-    let root = mod_root(&format!("cleanup-{name}"));
-    let source = root.join("assets.bsa");
-    let backup = root.join("assets.bsa.bak");
-    std::fs::write(&backup, b"existing backup bytes").unwrap();
-    let occupied = root.join("assets.bsa.bak.bak");
-    if row.linked_backup
-        && std::os::windows::fs::symlink_file(root.join("absent"), &occupied).is_err()
-    {
-        eprintln!("{name}: not run, the process cannot create symlinks");
-        return;
-    }
-    write_test_archive(
-        &source,
-        Game::Sse,
-        ArchiveType::Textures,
-        false,
-        &[(FIXTURE, b"archived bytes".to_vec())],
-    );
-    const CORRUPT: &[u8] = b"corrupt archive bytes";
-    let original = if row.valid_archive {
-        std::fs::read(&source).unwrap()
-    } else {
-        CORRUPT.to_vec()
-    };
-    // Permits extraction's reads while denying rename and delete, so the
-    // failure comes after the merge.
-    let lock = row
-        .block_source_cleanup
-        .then(|| Open::new(Access::READ, Share::READ).open(&source).unwrap());
-    let cleanup = if row.delete_backup {
-        SourceCleanup::Remove
-    } else {
-        SourceCleanup::Backup
-    };
-    let (corrupted, valid) = (source.clone(), row.valid_archive);
-
-    let run = extract(&root, cleanup, move || {
-        if !valid {
-            std::fs::write(&corrupted, CORRUPT).unwrap();
-        }
-    });
-    drop(lock);
-    let result = only_attempt(&run);
-
-    let extracted = row.valid_archive;
-    let cleaned = extracted && !row.block_source_cleanup;
-    assert_eq!(result.succeeded(), cleaned, "{name}: {:?}", result.outcome);
-    assert_eq!(source.exists(), !cleaned, "{name}");
-    assert_eq!(root.join(FIXTURE).exists(), extracted, "{name}");
-    if row.block_source_cleanup {
-        assert_eq!(
-            result.outcome.failure_category(),
-            Some(ArchiveExtractionFailure::SourceCleanupFailed),
-            "{name}"
-        );
-        assert_eq!(
-            result.outcome.mutation(),
-            MutationState::Committed,
-            "{name}"
-        );
-        assert!(result.safe_to_continue(), "{name}");
-    }
-    assert_eq!(std::fs::read(&backup).unwrap(), b"existing backup bytes");
-    if !row.valid_archive || !row.delete_backup || row.block_source_cleanup {
-        let retained = if cleaned {
-            root.join(if row.linked_backup {
-                "assets.bsa.bak.bak.bak"
-            } else {
-                "assets.bsa.bak.bak"
-            })
-        } else {
-            source.clone()
-        };
-        assert_eq!(std::fs::read(&retained).unwrap(), original, "{name}");
-    }
-    if row.linked_backup {
-        assert_eq!(std::fs::read_link(&occupied).unwrap(), root.join("absent"));
-    }
-    assert!(run.cleanup_failures().is_empty(), "{name}");
-}
-
-/// Origin: archiveSourceLinkIsNotCleaned. A source that is a link is refused
-/// by the pin before anything is read, so neither the link nor its target is
-/// cleaned and nothing is extracted.
-///
-/// Discovery already excludes a linked entry, so the run's source becomes a
-/// link only after preflight planned it: the Archive moves to a name no
-/// discovery would take for an Archive, and a link to it takes its place.
-#[test]
-fn a_linked_source_is_not_extracted_or_cleaned() {
-    for cleanup in [SourceCleanup::Backup, SourceCleanup::Remove] {
-        let root = mod_root(&format!("linked-source-{cleanup:?}"));
-        let target = root.join("original.dat");
-        let source = root.join("assets.bsa");
-        let probe = root.join("symlink-probe");
-        if std::os::windows::fs::symlink_file(&target, &probe).is_err() {
-            eprintln!("not run: the process cannot create symlinks");
-            return;
-        }
-        std::fs::remove_file(&probe).unwrap();
-        write_test_archive(
-            &source,
-            Game::Sse,
-            ArchiveType::Textures,
-            false,
-            &[(FIXTURE, b"archived bytes".to_vec())],
-        );
-        let (planned, moved) = (source.clone(), target.clone());
-
-        let run = extract(&root, cleanup, move || {
-            std::fs::rename(&planned, &moved).unwrap();
-            std::os::windows::fs::symlink_file(&moved, &planned).unwrap();
-        });
-
-        let result = only_attempt(&run);
-        assert!(!result.succeeded());
-        assert!(source.symlink_metadata().unwrap().is_symlink());
-        assert!(target.exists());
-        assert!(!root.join(FIXTURE).exists());
-        assert!(run.cleanup_failures().is_empty());
-    }
-}
-
-/// Origin: extractedSourceReplacementIsNotCleaned. Once an extracted source
-/// is moved away and a new Archive put at its name, neither cleanup nor the
-/// recovery pin touches the replacement or the displaced original, and the
-/// extracted entry stays.
-#[test]
-fn a_replaced_source_is_not_cleaned() {
-    for cleanup in [SourceCleanup::Backup, SourceCleanup::Remove] {
-        let root = mod_root(&format!("replaced-source-{cleanup:?}"));
-        let source = root.join("assets.bsa");
-        let displaced = root.join("earlier.bsa");
-        write_test_archive(
-            &source,
-            Game::Sse,
-            ArchiveType::Textures,
-            false,
-            &[(FIXTURE, b"archived bytes".to_vec())],
-        );
-        let mut pin = SourceFilePin::new(&source, &root).unwrap();
-        // The extracted entry, as extraction would have published it. No run
-        // can replace a source its extraction pinned, so this scenario is
-        // unreachable through a run; by the user's decision on #595 it is
-        // kept as a `SourceFilePin` contract test that drives the pin alone.
-        write(&root, FIXTURE, b"archived bytes");
-
-        pin.release_for_cleanup();
-        std::fs::rename(&source, &displaced).unwrap();
-        write_test_archive(
-            &source,
-            Game::Sse,
-            ArchiveType::Textures,
-            false,
-            &[(FIXTURE, b"replacement bytes".to_vec())],
-        );
-
-        let cleaned = match cleanup {
-            SourceCleanup::Remove => pin.remove_if_unchanged(),
-            SourceCleanup::Backup => pin.backup_if_unchanged().map(|_| ()),
-        };
-        assert!(cleaned.is_err());
-        assert!(pin.pin_unchanged_for_recovery().is_err());
-        drop(pin);
-        assert!(source.exists());
-        assert!(displaced.exists());
-        assert!(!root.join("assets.bsa.bak").exists());
-        assert_eq!(
-            std::fs::read(root.join(FIXTURE)).unwrap(),
-            b"archived bytes"
-        );
-    }
-}
-
-/// Rust-only, for the #497 risk "drop a memory-mapped Archive before
-/// deleting or renaming its source". The reader keeps an Archive mapped
-/// between entries, and that mapping really does stop source cleanup's
-/// identity-bound delete (Win32 delete disposition, as C++ used; std's
-/// `remove_file` uses POSIX semantics, which a mapping does not stop, so it
-/// would prove nothing). Once released, the source can be deleted, or
-/// renamed to its backup, straight after extraction.
-#[test]
-fn a_released_source_can_be_deleted_and_renamed_straight_after_extraction() {
-    let root = mod_root("released-source");
-    for cleanup in [SourceCleanup::Remove, SourceCleanup::Backup] {
-        let source = root.join(format!("{cleanup:?}.bsa"));
-        write_test_archive(
-            &source,
-            Game::Sse,
-            ArchiveType::Textures,
-            true,
-            &[(FIXTURE, b"archived bytes".repeat(100))],
-        );
-        let reader = ArchiveFileReader::default();
-        let listed = reader.list_entries(&source).unwrap();
-        assert_eq!(listed.len(), 1);
-        let mut pin = SourceFilePin::new(&source, &root).unwrap();
-        let out = root.join(format!("{cleanup:?}.dds"));
-        // The reader writes over a file staging already created.
-        std::fs::write(&out, b"").unwrap();
-        reader
-            .extract_entry(&source, &listed[0].name, &out)
-            .unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), b"archived bytes".repeat(100));
-        if cleanup == SourceCleanup::Remove {
-            assert!(
-                pin.remove_if_unchanged().is_err(),
-                "a mapped Archive cannot be deleted, so the reader must be released first"
-            );
-            assert!(source.exists());
-        }
-
-        reader.release();
-        match cleanup {
-            SourceCleanup::Remove => pin.remove_if_unchanged().unwrap(),
-            SourceCleanup::Backup => {
-                let backup = pin.backup_if_unchanged().unwrap();
-                assert_eq!(backup, root.join("Backup.bsa.bak"));
-                drop(pin);
-                // Nothing holds the renamed source either.
-                std::fs::remove_file(&backup).unwrap();
-            }
-        }
-        assert!(!source.exists());
-    }
 }
 
 /// Apply options over `mod_root` under `profile` with Archive extraction as
@@ -522,9 +206,8 @@ fn load_dds(path: &Path) -> (TexMetadata, Vec<u8>) {
 }
 
 /// **Deviation 7:** FO4 DX10 cubemaps in BC7, BC6H and sRGB formats, which
-/// only the DX10 DDS header can describe, extract successfully, every face
-/// intact. C++ asked DirectXTex for one array item and failed them. A Main
-/// BA2 extracts beside the Textures BA2 in the same run.
+/// only the DX10 DDS header can describe, extract successfully with every
+/// face intact. A Main BA2 extracts beside the Textures BA2 in the same run.
 #[test]
 fn deviation_7_fo4_dx10_cubemaps_in_bc7_bc6h_and_srgb_extract() {
     let _serial = serial();
