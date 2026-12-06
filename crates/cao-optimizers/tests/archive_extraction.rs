@@ -10,7 +10,7 @@ use cao_archive::write_archive;
 use cao_archive_rules::{ArchiveData, ArchiveRules, ArchiveType, Game};
 use cao_core::execution::MutationState;
 use cao_core::run::RunOutcome;
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use cao_profiles::Options;
 use cao_winfs::canonical;
 use common::{app_dir, profile_options, serial, start_and_wait, write};

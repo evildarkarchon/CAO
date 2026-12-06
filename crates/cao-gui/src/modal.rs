@@ -53,7 +53,7 @@ thread_local! {
 /// The winit window-attributes hook `main` installs with
 /// `slint::BackendSelector::with_winit_window_attributes_hook`.
 ///
-/// While [`ModalSlot::open`] creates a dialog, it makes the new window owned by
+/// While `ModalSlot::open` creates a dialog, it makes the new window owned by
 /// the main window and leaves it only a close button: a modal dialog has nothing
 /// to minimise or maximise. Every other window is left as it is. Slint calls the
 /// hook on the UI thread when it creates a window adapter.

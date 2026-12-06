@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use cao_core::execution::MutationState;
 use cao_core::run::{OptimizationRunResult, RunDiagnosticCode, RunOutcome, RunPhase};
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use cao_profiles::{OptimizationMode, Options};
 use common::plugin::headpart_plugin;
 use common::{app_dir, profile_options, serial, start_and_wait, write};

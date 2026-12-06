@@ -10,7 +10,7 @@ use std::path::Path;
 use cao_archive::ReadArchive;
 use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::run::{ArchiveFinalizationMutationKind, MutationKind, RunOutcome};
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use common::{app_dir, canonical, profile_options, serial, start_and_wait, write};
 
 /// The canonical Dummy Plugin of `game`.

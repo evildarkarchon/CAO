@@ -64,11 +64,7 @@ fn an_install_without_profiles_does_not_start() {
     headless();
     let empty = scratch_dir("no_profiles");
     let desktop = std::rc::Rc::new(FakeDesktop::default());
-    let error = match cao_gui::App::new(
-        &empty,
-        desktop,
-        cao_optimizers::composition::run_service(&empty),
-    ) {
+    let error = match cao_gui::App::new(&empty, desktop, cao_optimizers::run_service(&empty)) {
         Ok(_) => panic!("the window started without profiles"),
         Err(error) => error,
     };

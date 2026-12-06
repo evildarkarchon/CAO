@@ -166,8 +166,9 @@ impl Hkxcmd {
     /// The same converter, stopped after `timeout` instead. Production always
     /// keeps [`CONVERSION_TIMEOUT`]; this lets a test reach the kill path
     /// without waiting half a minute.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+    fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
@@ -187,12 +188,12 @@ impl Hkxcmd {
     /// `source`. `source` is never changed.
     ///
     /// Blocks the calling thread (the Run Worker) until the converter exits or
-    /// [`Hkxcmd::with_timeout`]'s limit passes. Returns `Ok` only once the
-    /// converter exited 0, logged no failure and left a non-empty `output`;
-    /// the caller publishes or abandons it.
+    /// its timeout passes. Returns `Ok` only once the converter exited 0,
+    /// logged no failure and left a non-empty `output`; the caller publishes
+    /// or abandons it.
     ///
     /// # Errors
-    /// [`AnimationError`], each logged as C++ logged it.
+    /// [`AnimationError`], each logged at error or warning level.
     pub fn convert(&mut self, source: &Path, output: &Path) -> Result<(), AnimationError> {
         let not_found = || AnimationError::NotFound {
             exe: self.exe.clone(),

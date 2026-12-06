@@ -41,13 +41,13 @@ use crate::profile::{mesh_target, rules_and_capabilities, texture_profile};
 /// wired with the profile-backed Run Configuration Provider.
 ///
 /// One service serves every run of a session: the provider captures nothing
-/// per run, so each run's request, built by
-/// [`run_request`](crate::run_request::run_request), carries all its
-/// intent. Nothing is read from the profile now. Everything a run needs from
-/// the profile, including its Conversion Preference, is read once by the
-/// provider during that run's Preparing, so an edit made before the run starts
-/// is honoured. A request the profile's Profile Capabilities cannot honour
-/// still starts, and its Preparing fails with a Policy Conflict Run Failure.
+/// per run, so each run's request, built by [`run_request`](crate::run_request),
+/// carries all its intent. Nothing is read from the profile now. Everything a
+/// run needs from the profile, including its Conversion Preference, is read
+/// once by the provider during that run's Preparing, so an edit made before the
+/// run starts is honoured. A request the profile's Profile Capabilities cannot
+/// honour still starts, and its Preparing fails with a Policy Conflict Run
+/// Failure.
 ///
 /// Keep the service alive while its runs execute: dropping it cancels and
 /// joins every run it still retains (ADR-0001).
@@ -83,7 +83,7 @@ struct PreparedProfile {
 /// Toolset, so the run's work uses the very same profile facts its routing
 /// did. The run's Work Choices and Mod Selection come from the same request,
 /// so the provider holds no per-run state and can serve any number of runs.
-pub struct ProfileConfigurationProvider {
+struct ProfileConfigurationProvider {
     profiles: Profiles,
     /// The app directory's `bin/hkxcmd.exe`. It is never used to convert:
     /// each run's backend gets a fresh copy, so each run checks for the exe
@@ -97,7 +97,7 @@ impl ProfileConfigurationProvider {
     ///
     /// It reads nothing now: each run's profile, Work Choices and Mod
     /// Selection are read at load, from that run's Run Request.
-    pub fn new(app_dir: &Path) -> Self {
+    fn new(app_dir: &Path) -> Self {
         Self {
             profiles: Profiles::new(app_dir),
             hkxcmd: Hkxcmd::in_app_dir(app_dir),

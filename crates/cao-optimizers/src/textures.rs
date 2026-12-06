@@ -329,7 +329,8 @@ impl Texture {
     }
 
     /// The loaded pixels.
-    pub fn image(&self) -> &ScratchImage {
+    #[cfg(test)]
+    fn image(&self) -> &ScratchImage {
         &self.image
     }
 

@@ -12,7 +12,7 @@ use cao_core::run::{
     ArchiveFinalizationChoices, MeshChoices, MeshLevel, ModSelection, ResizeRatio, ResizeSize,
     SourceCleanup, TextureChoices, TextureResizeChoice, WorkChoiceError, WorkChoices,
 };
-use cao_optimizers::run_request::{RunSetupError, WorkGroup, admission, run_request};
+use cao_optimizers::{RunSetupError, WorkGroup, admission, run_request};
 use cao_profiles::{OptimizationMode, Options};
 
 /// The fixed absolute mod folder the single-mod requests select.

@@ -10,7 +10,7 @@ use std::path::Path;
 
 use cao_core::execution::{AssetExecutionFailure, MutationState};
 use cao_core::run::RunOutcome;
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use cao_profiles::Options;
 use common::{
     STAGING_CONTROL_FILES, app_dir, profile_options, serial, staging_leftovers, start_and_wait,

@@ -12,7 +12,7 @@ use ba2::prelude::*;
 use ba2::{fo4, tes3, tes4};
 use cao_core::execution::MutationState;
 use cao_core::run::{RunFailureCode, RunOutcome, RunPhase};
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use cao_profiles::Options;
 use cao_winfs::canonical;
 use common::{app_dir, profile_options, serial, start_and_wait};

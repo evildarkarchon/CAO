@@ -44,7 +44,7 @@ fn run() -> anyhow::Result<()> {
     // replays startup records from the beginning of the session.
     let log =
         cao_gui::bootstrap_log(&app_dir).context("the Application Log could not be started")?;
-    let service = cao_optimizers::composition::run_service(&app_dir);
+    let service = cao_optimizers::run_service(&app_dir);
     let app = cao_gui::App::new(&app_dir, Rc::new(cao_gui::NativeDesktop), service)?;
     app.attach_log(log);
     app.run()?;

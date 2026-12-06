@@ -17,9 +17,7 @@ use cao_core::routing::{
 use cao_core::run::{
     OptimizationRunResult, RunDiagnosticCode, RunFailureCode, RunOutcome, RunPhase,
 };
-use cao_optimizers::composition::run_service;
-use cao_optimizers::profile::profile_capabilities;
-use cao_optimizers::run_request::run_request;
+use cao_optimizers::{profile_capabilities, run_request, run_service};
 use cao_profiles::{OptimizationMode, Options, Profiles};
 use common::{
     app_dir, canonical, dry_run_textures, edit_profile, profile_options, serial, snapshot_tree,

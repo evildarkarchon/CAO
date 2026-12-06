@@ -7,7 +7,7 @@
 mod common;
 
 use cao_core::run::RunOutcome;
-use cao_optimizers::composition::run_service;
+use cao_optimizers::run_service;
 use common::{app_dir, dry_run_textures, edit_profile, start_and_wait, write_dds};
 use directxtex::DXGI_FORMAT_R8G8B8A8_UNORM;
 

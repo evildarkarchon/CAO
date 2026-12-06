@@ -178,7 +178,7 @@ pub fn admission(mode: OptimizationMode, capabilities: Option<&ProfileCapabiliti
 /// # Errors
 /// The first [`RunSetupError`] found. The form's structure is checked first,
 /// its mode and then its selected folder, and its Work Choices only after
-/// that, in the order [`work_choices`] builds them.
+/// that (the resize choice, then the Mesh level).
 pub fn run_request(
     profile: &str,
     options: &Options,

@@ -25,7 +25,7 @@ use crate::textures::TextureProfile;
 /// [`rules_and_capabilities`], and hands it directly to
 /// [`RunToolset::new`](cao_core::run::RunToolset::new), so Archive Finalization
 /// and the Archive extension the capabilities declare cannot disagree.
-pub fn archive_rules(settings: &ProfileSettings) -> ArchiveRules {
+pub(crate) fn archive_rules(settings: &ProfileSettings) -> ArchiveRules {
     ArchiveRules::for_profile(
         settings.bsa_game,
         settings.max_bsa_uncompressed_size.requested(),
@@ -36,15 +36,17 @@ pub fn archive_rules(settings: &ProfileSettings) -> ArchiveRules {
 /// declare, built from that one rules value, so the capabilities' Archive
 /// extension is the one those rules write. A run hands the rules to its
 /// Toolset and compiles its routing from the capabilities.
-pub fn rules_and_capabilities(settings: &ProfileSettings) -> (ArchiveRules, ProfileCapabilities) {
+pub(crate) fn rules_and_capabilities(
+    settings: &ProfileSettings,
+) -> (ArchiveRules, ProfileCapabilities) {
     let rules = archive_rules(settings);
     let capabilities = capabilities_with(settings, &rules);
     (rules, capabilities)
 }
 
 /// The Profile Capabilities a profile's settings declare, with the Archive
-/// extension its own [`archive_rules`] write; for a caller, such as the
-/// GUI's asset tabs, that needs no rules of its own.
+/// extension its Archive Rules write; for a caller, such as the GUI's asset
+/// tabs, that needs no rules of its own.
 pub fn profile_capabilities(settings: &ProfileSettings) -> ProfileCapabilities {
     rules_and_capabilities(settings).1
 }
@@ -88,7 +90,7 @@ fn capabilities_with(
 ///
 /// Each Texture Target member's stored number is its `DXGI_FORMAT` value, so
 /// every member maps to the format of that number.
-pub fn texture_profile(settings: &ProfileSettings) -> TextureProfile {
+pub(crate) fn texture_profile(settings: &ProfileSettings) -> TextureProfile {
     TextureProfile {
         format: DXGI_FORMAT::from(settings.textures_format.number()),
         unwanted_formats: settings
@@ -106,7 +108,7 @@ pub fn texture_profile(settings: &ProfileSettings) -> TextureProfile {
 ///
 /// Each axis is a closed set whose stored number is nifly's own (the file
 /// version is `NiFileVersion`'s value), so every member maps to its number.
-pub fn mesh_target(settings: &ProfileSettings) -> NifVersion {
+pub(crate) fn mesh_target(settings: &ProfileSettings) -> NifVersion {
     NifVersion {
         file: settings.meshes_file_version.number(),
         user: settings.meshes_user.number(),
