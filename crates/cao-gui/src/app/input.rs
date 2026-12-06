@@ -1,9 +1,9 @@
 //! Direct manipulation of the main window (#512): reordering the tabs by
 //! dragging them, and dropping a folder from Explorer onto the window.
 
+use slint::ComponentHandle;
 use slint::winit_030::winit::event::WindowEvent;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{ComponentHandle, Model};
 
 use super::App;
 
@@ -16,7 +16,7 @@ impl App {
             let app = self.weak();
             move |from, to| {
                 if let Some(app) = app.upgrade() {
-                    app.move_tab(from, to);
+                    app.profile_form.move_tab(from, to);
                 }
             }
         });
@@ -35,33 +35,17 @@ impl App {
         });
     }
 
-    /// Moves the tab at row `from` so it ends up at row `to`, as the tab bar
-    /// asks when a dragged tab is released. Rows out of range are ignored. The
-    /// order is not saved; C++ did not keep it either.
-    fn move_tab(&self, from: i32, to: i32) {
-        let count = self.tabs.row_count();
-        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
-            return;
-        };
-        if from >= count || to >= count || from == to {
-            return;
-        }
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-    }
-
-    /// Handles a raw winit event for the main window: the folder drop (C++
-    /// `dragEnterEvent`/`dropEvent`). The real window's winit filter calls
-    /// this; tests call it directly with the events Explorer would cause.
+    /// Handles a raw winit event for the main window's folder drop. The real
+    /// window's winit filter calls this; tests call it directly with the events
+    /// Explorer would cause.
     ///
     /// - `HoveredFile` shows the drop hint over the window.
     /// - `HoveredFileCancelled` hides it.
     /// - `DroppedFile` hides it and, for the first path of a drop only, sets
-    ///   the mod folder to that path when it exists. Like C++, which checked
-    ///   `QDir::exists`, a file is accepted as well as a folder.
+    ///   the mod folder to that path when it exists (accepting either a folder
+    ///   or a file).
     ///
-    /// While a modal dialog is open the drop is ignored, as Qt ignores drops on
-    /// a window a modal dialog blocks.
+    /// While a modal dialog is open the drop is ignored.
     ///
     /// Always returns [`EventResult::Propagate`], so Slint still sees every
     /// event.
@@ -78,8 +62,8 @@ impl App {
             WindowEvent::DroppedFile(path) => {
                 // Hiding the hint is always safe, even while blocked.
                 self.window.set_drop_hover(false);
-                // winit sends one `DroppedFile` per path; C++ used only the
-                // first URL of a drop, so the rest are ignored.
+                // winit sends one `DroppedFile` per path; accept only the
+                // first path of a drop.
                 if !blocked && !self.drop_handled.replace(true) && path.exists() {
                     self.window.set_user_path(path.display().to_string().into());
                 }

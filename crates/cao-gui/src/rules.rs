@@ -16,8 +16,8 @@
 //!   needs it. The window asks which [`WorkGroup`]s are held back (none of
 //!   their work admitted) and maps only its own layout onto the answer:
 //!   - A tab is disabled when every work group it shows is held back
-//!     ([`Tab::enabled_under`]). The BSA tab shows both Archive groups, so
-//!     either keeps it enabled.
+//!     (`ProfileForm`'s `Tab::enabled_under`). The BSA tab shows both Archive
+//!     groups, so either keeps it enabled.
 //!   - Extract BSA, Create BSA and Delete backups (a choice of Archive
 //!     extraction) show unchecked and disabled while their Archive
 //!     extraction or Archive creation group is held back.
@@ -25,8 +25,7 @@
 //! **A Profile CAO cannot read.** An Admission built without Profile
 //! Capabilities holds back nothing and leaves the Profile to Preparing. The
 //! window keeps its own rule beside that: a Profile whose `profile.ini` could
-//! not be read enables no asset tab ([`form::tab_enabled`]), and its asset
-//! options are saved as loaded ([`form::read_options`]).
+//! not be read enables no asset tab, and its asset options are saved as loaded.
 //!
 //! The Dry Run box is no Admission Rule: a Dry Run requests the Archive work
 //! the user chose and mutates no Archive, so it forces no control.
@@ -53,8 +52,6 @@
 //! window's current state and writes the answer into the `RuleDisplay` global and
 //! the Maximum size spin box. It is idempotent, so the same call serves a
 //! click on a triggering control and a profile load.
-//!
-//! [`Tab::enabled_under`]: crate::form::Tab::enabled_under
 
 use cao_archive_rules::ArchiveRules;
 use cao_core::admission::Admission;
@@ -64,7 +61,7 @@ use cao_gui_ui::{BsaTab, MainWindow, RuleDisplay};
 use cao_optimizers::run_request::{self, WorkGroup};
 use slint::ComponentHandle;
 
-use crate::form;
+use crate::app::profile_form as form;
 
 /// What the window's rules force the controls to show. A forced control is
 /// disabled and shows its forced state; a control no field forces shows the
