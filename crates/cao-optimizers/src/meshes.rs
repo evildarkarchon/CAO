@@ -306,3 +306,84 @@ fn log_report(report: &OptimizeReport) {
         list(&report.shapes_tangents_added),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use cao_core::routing::{ExecutionMode, MeshVariant};
+    use cao_core::run::{MeshChoices, MeshLevel};
+    use nifly_sys::NifVersion;
+
+    use super::MeshOptimizer;
+    use crate::test_support::{scratch_dir, write};
+
+    /// The bytes of nifly's fixture `name`.
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nifly-sys/vendor/nifly/tests")
+            .join(name);
+        std::fs::read(path).unwrap()
+    }
+
+    /// Dry Run applies the facegen rule, as Apply does, so it reports an
+    /// SSE-compatible Mesh on a facegen path at the necessary level as one that
+    /// would change.
+    #[test]
+    fn dry_run_applies_the_facegen_rule() {
+        let dir = scratch_dir("headparts-dry-run-facegen");
+        let mod_root = dir.join("FaceMod");
+        let facegen = "meshes/actors/character/facegendata/facegeom/facemod.esp/00000801.nif";
+        let le_mesh = fixture("TestNifFile_Animated_LE.nif");
+        write(&mod_root, facegen, &le_mesh);
+        write(&mod_root, "meshes/actors/character/plain.nif", &le_mesh);
+        let choices = MeshChoices {
+            level: MeshLevel::NECESSARY,
+            headparts: true,
+            resave: false,
+        };
+        let optimizer = MeshOptimizer::new(choices, NifVersion::SSE);
+        let would_change = |relative: &str| {
+            let path = mod_root.join(relative);
+            let mut nif = optimizer.load(&path, MeshVariant::Standard).unwrap();
+            optimizer
+                .optimize(&mut nif, &path, &mod_root, ExecutionMode::DryRun)
+                .unwrap()
+        };
+
+        assert!(would_change(facegen));
+        assert!(!would_change("meshes/actors/character/plain.nif"));
+    }
+
+    /// Audit BE-6: Dry Run predicts from a Mesh's version what Apply's
+    /// `OptimizeFor` call finds, so under TES5 at the necessary level it
+    /// reports the SSE Mesh, which converts, and not the LE one, which cannot.
+    #[test]
+    fn a_dry_run_predicts_which_meshes_convert() {
+        let dir = scratch_dir("mesh-dry-run-prediction");
+        write(
+            &dir,
+            "le.nif",
+            &fixture("TestNifFile_Optimize_LE_to_SE.nif"),
+        );
+        write(&dir, "sse.nif", &fixture("TestNifFile_Static_SE.nif"));
+        let optimizer = MeshOptimizer::new(
+            MeshChoices {
+                level: MeshLevel::NECESSARY,
+                headparts: true,
+                resave: false,
+            },
+            NifVersion::SK,
+        );
+        let changes = |name: &str, mode| {
+            let path = dir.join(name);
+            let mut nif = optimizer.load(&path, MeshVariant::Standard).unwrap();
+            optimizer.optimize(&mut nif, &path, &dir, mode).unwrap()
+        };
+
+        for (name, converts) in [("le.nif", false), ("sse.nif", true)] {
+            assert_eq!(changes(name, ExecutionMode::DryRun), converts, "{name}");
+            assert_eq!(changes(name, ExecutionMode::Apply), converts, "{name}");
+        }
+    }
+}

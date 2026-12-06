@@ -236,3 +236,6 @@ pub(crate) fn clean_path(path: &str) -> String {
         (false, false) => joined,
     }
 }
+
+#[cfg(test)]
+mod tests;

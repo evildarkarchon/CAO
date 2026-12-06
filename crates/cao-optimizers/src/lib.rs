@@ -42,4 +42,6 @@ pub mod meshes;
 pub mod plugins;
 pub mod profile;
 pub mod run_request;
+#[cfg(test)]
+mod test_support;
 pub mod textures;

@@ -1,25 +1,21 @@
-//! The HDPT reader (#505): the Headpart Meshes a plugin names, and deviation
-//! 17's parser fixes. C++ overflowed a 1024-byte buffer on a long or
-//! unterminated MODL, looped forever on HDPT framing that ran past its end,
-//! and misread compressed records.
-//!
-//! The plugins are built byte by byte by `common::plugin`.
-
-mod common;
+//! Byte-level HDPT plugin parser tests: MODL extraction, long and unterminated
+//! fields, compressed records, and truncated or corrupt framing.
 
 use std::io::Cursor;
 
-use cao_optimizers::plugins::{PluginError, headparts};
-use common::plugin::{COMPRESSED, compressed, field, group, hdpt, modl, plugin, record};
+use super::{PluginError, headparts};
+use crate::test_support::plugin::{
+    COMPRESSED, compressed, field, group, hdpt, modl, plugin, record,
+};
 
 /// The Headpart Meshes `bytes` names.
 fn read(bytes: &[u8]) -> Result<Vec<String>, PluginError> {
     headparts(&mut Cursor::new(bytes))
 }
 
-/// C++: every MODL path in the HDPT group is a Headpart Mesh, `/`-separated
-/// and under `meshes/`, whether the plugin wrote that prefix or not. Other
-/// groups and fields are skipped.
+/// Every MODL path in the HDPT group is a Headpart Mesh, `/`-separated and
+/// under `meshes/`, whether the plugin wrote that prefix or not. Other groups
+/// and fields are skipped.
 #[test]
 fn hdpt_records_name_headpart_meshes() {
     let bytes = plugin(&[
@@ -43,9 +39,7 @@ fn hdpt_records_name_headpart_meshes() {
     );
 }
 
-/// Deviation 17: a MODL path is read to its first NUL or the end of its
-/// field, however long. C++ copied it into a 1024-byte buffer and, without a
-/// NUL, read past the field.
+/// A MODL path is read to its first NUL or the end of its field, however long.
 #[test]
 fn long_and_unterminated_modl_paths_are_read_whole() {
     let long = format!("Actors\\{}\\Hair.nif", "Deep\\".repeat(400));
@@ -66,8 +60,7 @@ fn long_and_unterminated_modl_paths_are_read_whole() {
     );
 }
 
-/// Deviation 17: HDPT framing that runs past what encloses it makes the plugin
-/// unreadable. C++ looped forever on each of these.
+/// HDPT framing that runs past what encloses it makes the plugin unreadable.
 #[test]
 fn truncated_hdpt_framing_makes_the_plugin_unreadable() {
     let modl_record = |declared: u32| {
@@ -111,9 +104,8 @@ fn truncated_hdpt_framing_makes_the_plugin_unreadable() {
     }
 }
 
-/// Deviation 17: a plugin cut anywhere ends the read promptly. Cut inside its
-/// HDPT group, it is unreadable; cut before the group, it names nothing, as
-/// C++'s read ended early there too.
+/// A plugin cut anywhere ends the read promptly. Cut inside its HDPT group, it
+/// is unreadable; cut before the group, it names nothing.
 #[test]
 fn a_plugin_cut_anywhere_ends_the_read() {
     let before = plugin(&[group(
@@ -147,7 +139,7 @@ fn a_plugin_cut_anywhere_ends_the_read() {
 }
 
 /// A file that is not a plugin, or a plugin without an HDPT group, names no
-/// Headpart Mesh, as in C++.
+/// Headpart Mesh.
 #[test]
 fn files_without_hdpt_records_name_nothing() {
     for bytes in [
@@ -163,8 +155,8 @@ fn files_without_hdpt_records_name_nothing() {
     }
 }
 
-/// Deviation 17: a compressed record whose stream is not zlib, or holds less
-/// than it declares, makes the plugin unreadable.
+/// A compressed record whose stream is not zlib, or holds less than it
+/// declares, makes the plugin unreadable.
 #[test]
 fn corrupt_compressed_records_make_the_plugin_unreadable() {
     let fields = modl("Actors\\Hair.nif");
@@ -185,9 +177,8 @@ fn corrupt_compressed_records_make_the_plugin_unreadable() {
     assert!(matches!(read(&bytes), Err(PluginError::Truncated(_))));
 }
 
-/// Deviation 17: a compressed HDPT record is decompressed before its fields
-/// are read, so its MODL path is a Headpart Mesh like any other. C++ read the
-/// zlib stream as fields.
+/// A compressed HDPT record is decompressed before its fields are read, so its
+/// MODL path is a Headpart Mesh like any other.
 #[test]
 fn compressed_hdpt_records_are_decompressed() {
     let mut fields = field(b"EDID", b"HairFemale01\0");
