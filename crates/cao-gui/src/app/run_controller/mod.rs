@@ -554,21 +554,14 @@ impl App {
         // Capabilities of the `profile.ini` just saved, matching the enabled
         // tabs so the request holds back unsupported work. `None` when the
         // profile was unreadable, which Preparing then reports.
-        let (profile, options, capabilities) = {
-            let loaded = self.loaded.borrow();
-            (
-                loaded.profile.name().to_owned(),
-                loaded.options.clone(),
-                loaded.capabilities(),
-            )
-        };
+        let snapshot = self.profile_form.run_snapshot();
 
         // Ensure the profile session's Application Log file is open at the
         // run's debug-log choice; if a newly selected profile's stamped file
         // could not be opened earlier, retry here and refuse to start if it
         // still fails.
         if let Some(log) = self.log.get()
-            && let Err(error) = log.redirect_for_run(options.debug_log)
+            && let Err(error) = log.redirect_for_run(snapshot.options.debug_log)
         {
             self.error(
                 "Error",
@@ -577,7 +570,11 @@ impl App {
             return;
         }
 
-        let request = match run_request(&profile, &options, capabilities.as_ref()) {
+        let request = match run_request(
+            &snapshot.profile,
+            &snapshot.options,
+            snapshot.capabilities.as_ref(),
+        ) {
             Ok(request) => request,
             Err(error) => {
                 self.error("Start Error", &error.to_string());

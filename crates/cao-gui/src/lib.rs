@@ -15,10 +15,8 @@
 
 mod app;
 mod desktop;
-mod form;
 mod log_tab;
 mod modal;
-mod rules;
 mod startup;
 
 pub use app::{App, StartupError};

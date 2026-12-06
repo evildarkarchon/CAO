@@ -1,35 +1,30 @@
 //! The main window's behaviour: startup, Profile selection and creation, saving
-//! and loading settings, and the menu. Optimization Runs are coordinated by
-//! [`run_controller`].
+//! and loading settings, and the menu. Profile state, form synchronization, and
+//! rule display are owned by [`profile_form`]; Optimization Runs are
+//! coordinated by [`run_controller`].
 
+mod input;
+mod profile_form;
 mod run_controller;
 
 use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::{Rc, Weak};
 
-use cao_core::admission::Admission;
-use cao_core::routing::ProfileCapabilities;
 use cao_core::run::OptimizationRunService;
-use cao_gui_ui::{AboutSlintDialog, ChoiceDialog, MainWindow, TabInfo, TextInputDialog};
-use cao_gui_ui::{FormatItem, FormatsDialog, TexturesTab};
-use cao_optimizers::application_log::ApplicationLog;
-use cao_optimizers::profile::profile_capabilities;
-use cao_profiles::{
-    ClosedSet, CommonSettings, OptimizationMode, Options, Profile, ProfileError, ProfileSettings,
-    Profiles, UnwantedFormat,
+use cao_gui_ui::{
+    AboutSlintDialog, ChoiceDialog, FormatItem, FormatsDialog, MainWindow, TextInputDialog,
 };
+use cao_optimizers::application_log::ApplicationLog;
+use cao_profiles::{ClosedSet, OptimizationMode, ProfileError, UnwantedFormat};
 use slint::{
     CloseRequestResponse, ComponentHandle, FilterModel, Model, ModelRc, SharedString, VecModel,
 };
 
+use self::profile_form::{ProfileForm, SaveScope};
 use crate::desktop::{Desktop, MessageLevel};
-use crate::form::{self, Tab};
 use crate::log_tab::AttachedLog;
 use crate::modal::ModalSlot;
-use crate::rules;
-
-mod input;
 
 const DOCUMENTATION_URL: &str = "https://www.nexusmods.com/skyrimspecialedition/mods/23316";
 const DISCORD_URL: &str = "https://discordapp.com/invite/B9abN8d";
@@ -49,56 +44,18 @@ pub enum StartupError {
     Window(#[from] slint::PlatformError),
 }
 
-/// What the window last loaded, which saving writes back to.
-struct Loaded {
-    /// The selected profile.
-    profile: Profile,
-    /// `common.ini`, as last loaded or saved.
-    common: CommonSettings,
-    /// The selected profile's options, over which the controls are read back.
-    options: Options,
-    /// Whether `options` were read from the selected profile's `settings.ini`.
-    /// While false they are another profile's, so they are never saved into
-    /// this one, as an unreadable `profile.ini` is never written either.
-    options_read: bool,
-    /// The selected profile's settings; `None` when its `profile.ini` could not
-    /// be read, in which case it is never written either.
-    settings: Option<ProfileSettings>,
-}
-
-impl Loaded {
-    /// The loaded Profile's Profile Capabilities: the ones that enable its
-    /// tabs, that the window's rules show, and that a run's request is built
-    /// with. `None` when its `profile.ini` could not be read.
-    fn capabilities(&self) -> Option<ProfileCapabilities> {
-        self.settings.as_ref().map(profile_capabilities)
-    }
-}
-
-/// What one save of the window could not write, each failure as the sentence
-/// the user is shown.
-#[derive(Debug, Default)]
-struct SaveFailures {
-    /// Every failure, in the order the files were written.
-    messages: Vec<String>,
-    /// Whether `profile.ini` was among them. A run reads its settings from
-    /// that file, so a run must not start on a stale one (#545).
-    settings: bool,
-}
-
 /// The main window and its state. Create it with [`App::new`]; every callback
 /// holds it weakly, so dropping the last `Rc` drops the window too.
 pub struct App {
     /// This app's own `Rc`, weakly, for the callbacks it hands out.
     me: Weak<Self>,
     window: MainWindow,
-    profiles: Profiles,
     desktop: Rc<dyn Desktop>,
-    loaded: RefCell<Loaded>,
+    /// Profile catalog, tab model, loaded form state, settings-tab sync, and
+    /// rule display.
+    profile_form: ProfileForm,
     /// Optimization Run lifecycle, event dispatch, and presentation sync.
     runs: run_controller::RunController,
-    profile_names: Rc<VecModel<SharedString>>,
-    tabs: Rc<VecModel<TabInfo>>,
     name_dialog: ModalSlot<TextInputDialog>,
     base_dialog: ModalSlot<ChoiceDialog>,
     about_slint_dialog: ModalSlot<AboutSlintDialog>,
@@ -125,61 +82,26 @@ impl App {
         desktop: Rc<dyn Desktop>,
         service: OptimizationRunService,
     ) -> Result<Rc<Self>, StartupError> {
-        let profiles = Profiles::new(app_dir);
-        let names = profiles.list();
-        if names.is_empty() {
-            return Err(StartupError::NoProfiles {
-                path: profiles.root().to_owned(),
-            });
-        }
-        let common = profiles.load_common()?;
-        let current = profiles.resolve(&common.profile);
-
+        let profile_form = ProfileForm::open(app_dir)?;
         let window = MainWindow::new()?;
-        let tab = |tab: Tab| TabInfo {
-            id: tab.id().into(),
-            title: tab.title().into(),
-            enabled: true,
-        };
         let app = Rc::new_cyclic(|me| Self {
             me: me.clone(),
-            loaded: RefCell::new(Loaded {
-                profile: profiles.open(&current),
-                common: common.clone(),
-                options: Options::default(),
-                // Nothing is read yet; the first `load_profile` sets it.
-                options_read: false,
-                settings: None,
-            }),
-            profiles,
+            window,
             desktop,
+            profile_form,
             runs: run_controller::RunController::new(service),
-            profile_names: Rc::new(VecModel::from(
-                names.iter().map(SharedString::from).collect::<Vec<_>>(),
-            )),
-            tabs: Rc::new(VecModel::from(
-                Tab::ALL.into_iter().map(tab).collect::<Vec<_>>(),
-            )),
             name_dialog: ModalSlot::default(),
             base_dialog: ModalSlot::default(),
             about_slint_dialog: ModalSlot::default(),
             formats_dialog: ModalSlot::default(),
             log: OnceCell::new(),
             drop_handled: Default::default(),
-            window,
         });
 
-        let ui = &app.window;
-        ui.set_profiles(ModelRc::from(app.profile_names.clone()));
-        ui.set_tabs(ModelRc::from(app.tabs.clone()));
-        // Before any Profile is shown, so each combo has an item for its value.
-        form::show_choices(ui);
-        // C++ `loadUi`: the common settings first.
-        ui.set_dark(common.dark_mode);
-        ui.set_show_advanced(common.show_advanced_settings);
-        ui.set_show_tutorials(common.show_tutorial);
         app.wire();
-        app.load_profile(&current);
+        for message in app.profile_form.initialize(&app.window) {
+            app.error("Profile", &message);
+        }
         app.first_start();
         Ok(app)
     }
@@ -246,7 +168,7 @@ impl App {
         ui.on_run_clicked(with(Self::run_clicked));
         ui.on_edit_unwanted(with(Self::edit_unwanted));
         self.wire_rules();
-        ui.on_step_tab(self.with_arg(Self::step_tab));
+        ui.on_step_tab(self.with_arg(|app, delta| app.profile_form.step_tab(&app.window, delta)));
         ui.window().on_close_requested({
             let app = app.clone();
             move || {
@@ -271,145 +193,37 @@ impl App {
 
     // ---- Profiles
 
-    /// The profile combo's `activated` (C++ `setGameMode(currentText)`).
+    /// Selects the Profile chosen in the Profile combo.
     fn profile_selected(&self, index: i32) {
-        let name = usize::try_from(index)
-            .ok()
-            .and_then(|index| self.profile_names.row_data(index));
-        if let Some(name) = name {
+        if let Some(name) = self.profile_form.profile_name(index) {
             self.select_profile(&name);
         }
     }
 
-    /// C++ `setGameMode`: saves the window into the current profile, then loads
-    /// `name` into it, and stamps a new Application Log for it.
+    /// Saves the window into the current Profile, loads `name` into it, and
+    /// stamps a new Application Log for it.
     fn select_profile(&self, name: &str) {
         self.save();
         self.load_profile(name);
         self.stamp_log(name);
     }
 
-    /// Loads profile `name` into the window: remembers it in `common.ini`, shows
-    /// its options and settings, enables the tabs it allows, and makes the
-    /// advanced groups read-only for a base profile.
+    /// Loads Profile `name` into the window and reports any load errors.
     fn load_profile(&self, name: &str) {
-        let ui = &self.window;
-        let profile = self.profiles.open(name);
-        let mut loaded = self.loaded.borrow_mut();
-
-        // C++ `Profiles::setCurrentProfile` writes the choice at once.
-        loaded.common.profile = name.to_owned();
-        if let Err(error) = self.profiles.save_common(&loaded.common) {
-            self.error(
-                "Profile",
-                &format!("The selected profile could not be remembered: {error}"),
-            );
-        }
-
-        let (options, options_read) = match profile.load_options(&loaded.options) {
-            Ok(options) => (options, true),
-            Err(error) => {
-                self.error(
-                    "Profile",
-                    &format!(
-                        "The profile's options could not be read: {error}\n\nThe window keeps \
-                         the options it showed, and changes to them are not saved into this \
-                         profile until it is selected again."
-                    ),
-                );
-                (loaded.options.clone(), false)
-            }
-        };
-        // Preparing's read: a Profile the run would refuse, including one with a
-        // line a save would drop, is reported now and its `profile.ini` never saved.
-        let settings = match profile.load_settings() {
-            Ok(settings) => Some(settings),
-            Err(error) => {
-                self.error(
-                    "Profile",
-                    &format!("The profile `{name}` could not be read: {error}"),
-                );
-                None
-            }
-        };
-
-        if let Some(index) = self
-            .profile_names
-            .iter()
-            .position(|candidate| candidate == name)
-        {
-            ui.set_profile_index(index as i32);
-        }
-        if let Some(settings) = &settings {
-            form::show_settings(ui, settings);
-        }
-        form::show_options(ui, &options);
-        ui.set_base_profile(profile.is_base());
-
-        loaded.profile = profile;
-        loaded.options = options;
-        loaded.options_read = options_read;
-        loaded.settings = settings;
-        // An unreadable profile enables no asset tab.
-        let capabilities = loaded.capabilities();
-        let settings_read = loaded.settings.is_some();
-        // `apply_rules` borrows `loaded` itself.
-        drop(loaded);
-        // The rules also hold for what was loaded, so a profile saved with a
-        // combination a rule holds back (Several Mods with Full Meshes, say) shows
-        // what the run will actually do, while keeping the choice.
-        self.apply_rules();
-        let admission = rules::admission(&self.window, capabilities.as_ref());
-        self.enable_tabs(&admission, settings_read);
-    }
-
-    /// Enables the asset tabs whose work groups the window's `admission` does
-    /// not hold back (none when `settings_read` is false, for an unreadable
-    /// `profile.ini`; see [`form::tab_enabled`]), and moves the selection off
-    /// a tab that becomes disabled to the first enabled one, so the window
-    /// never shows the controls of a tab the user cannot use.
-    fn enable_tabs(&self, admission: &Admission, settings_read: bool) {
-        for row in 0..self.tabs.row_count() {
-            let Some(mut tab) = self.tabs.row_data(row) else {
-                continue;
-            };
-            tab.enabled = Tab::from_id(&tab.id)
-                .is_none_or(|id| form::tab_enabled(id, admission, settings_read));
-            self.tabs.set_row_data(row, tab);
-        }
-        let current = self.window.get_current_tab();
-        if !self.tabs.iter().any(|tab| tab.id == current && tab.enabled)
-            && let Some(tab) = self.tabs.iter().find(|tab| tab.enabled)
-        {
-            self.window.set_current_tab(tab.id);
+        for message in self.profile_form.load_profile(&self.window, name) {
+            self.error("Profile", &message);
         }
     }
 
-    /// The tab bar's arrow, Home and End keys (GUI-5): selects the enabled
-    /// tab `delta` enabled tabs after the current one, or before it for a
-    /// negative `delta`, stopping at the last or first enabled tab.
-    fn step_tab(&self, delta: i32) {
-        let tabs: Vec<TabInfo> = self.tabs.iter().collect();
-        let current = self.window.get_current_tab();
-        let Some(mut at) = tabs.iter().position(|tab| tab.id == current) else {
-            return;
-        };
-        let forward = delta > 0;
-        for _ in 0..delta.unsigned_abs() {
-            let next = if forward {
-                tabs[at + 1..]
-                    .iter()
-                    .position(|tab| tab.enabled)
-                    .map(|offset| at + 1 + offset)
-            } else {
-                tabs[..at].iter().rposition(|tab| tab.enabled)
-            };
-            match next {
-                Some(next) => at = next,
-                None => break,
-            }
+    /// Which files saving should write right now: only `common.ini` while an
+    /// Optimization Run is active (so locked Profile files stay untouched until
+    /// it finishes), and all files otherwise.
+    fn save_scope(&self) -> SaveScope {
+        if self.runs.is_active() {
+            SaveScope::CommonOnly
+        } else {
+            SaveScope::All
         }
-        self.window.set_current_tab(tabs[at].id.clone());
     }
 
     /// Saves the common settings, then, unless an Optimization Run is active,
@@ -421,61 +235,11 @@ impl App {
     /// failures are only shown: a run reads its settings from `profile.ini` but
     /// takes its options from memory.
     pub fn save(&self) -> bool {
-        let failures = self.write_window();
+        let failures = self.profile_form.save(&self.window, self.save_scope());
         for message in &failures.messages {
             self.error("Save", message);
         }
-        !failures.settings
-    }
-
-    /// The writes of [`App::save`], without showing anything: returns what
-    /// could not be written, so the caller decides how to tell the user.
-    fn write_window(&self) -> SaveFailures {
-        let ui = &self.window;
-        let mut failures = SaveFailures::default();
-        let mut loaded = self.loaded.borrow_mut();
-        loaded.common.show_advanced_settings = ui.get_show_advanced();
-        loaded.common.dark_mode = ui.get_dark();
-        loaded.common.show_tutorial = ui.get_show_tutorials();
-        if let Err(error) = self.profiles.save_common(&loaded.common) {
-            failures
-                .messages
-                .push(format!("The common settings could not be saved: {error}"));
-        }
-        // While an Optimization Run is active, the window's locked controls
-        // still hold the settings saved when it started; wait until the run
-        // finishes (including during a deferred close, where `is_active()` is
-        // false) before writing profile options and settings.
-        if self.runs.is_active() {
-            return failures;
-        }
-
-        // An unreadable `profile.ini` disables every tab, yet says nothing of
-        // what the profile supports, so its asset options are kept as loaded
-        // (#580).
-        let options = form::read_options(ui, &loaded.options, loaded.settings.is_some());
-        // Options that could not be read from this profile came from the one
-        // before it; saving them would merge them over this profile's own
-        // file once it is readable again (GUI-3).
-        if loaded.options_read
-            && let Err(error) = loaded.profile.save_options(&options)
-        {
-            failures
-                .messages
-                .push(format!("The profile's options could not be saved: {error}"));
-        }
-        loaded.options = options;
-        if let Some(current) = &loaded.settings {
-            let settings = form::read_settings(ui, current);
-            if let Err(error) = loaded.profile.save_settings(&settings) {
-                failures.messages.push(format!(
-                    "The profile's settings could not be saved: {error}"
-                ));
-                failures.settings = true;
-            }
-            loaded.settings = Some(settings);
-        }
-        failures
+        !failures.profile_ini_failed
     }
 
     /// Saves the window and closes it, once no run holds it open.
@@ -488,7 +252,7 @@ impl App {
     /// leaves the window usable and, after a run whose end the close waited
     /// for, unlocks its controls.
     fn close_window(&self) {
-        let failures = self.write_window();
+        let failures = self.profile_form.save(&self.window, self.save_scope());
         if failures.messages.is_empty() {
             self.quit();
             return;
@@ -527,8 +291,8 @@ impl App {
         let _ = slint::quit_event_loop();
     }
 
-    /// C++ `createProfile`: a tutorial box, then the name, then the base profile;
-    /// creates the profile and selects it.
+    /// Shows the New profile tutorial, then prompts for a name and base
+    /// Profile before creating and selecting it.
     fn new_profile(&self) {
         let app = self.weak();
         self.tutorial(
@@ -555,14 +319,14 @@ impl App {
                     return;
                 };
                 let name = dialog.get_value().to_string();
-                // C++ returns on an empty name, as on Cancel.
+                // Treat an empty name as cancelling the dialog.
                 if name.is_empty() {
                     app.name_dialog.close();
                     return;
                 }
                 // Refused in place, before the base is asked for: the dialog
                 // stays open with the reason, so the name can be corrected.
-                if let Err(error) = app.profiles.check_new_name(&name) {
+                if let Err(error) = app.profile_form.check_new_name(&name) {
                     dialog.set_error(error.to_string().into());
                     return;
                 }
@@ -580,23 +344,23 @@ impl App {
         self.report_dialog_error(opened);
     }
 
-    /// Opens the "Base profile" dialog for the new profile `name`.
+    /// Opens the "Base profile" dialog for the new Profile `name`.
     fn ask_base_profile(&self, name: String) {
         let app = self.weak();
         let opened = self.base_dialog.open(&self.window, || {
             let dialog = ChoiceDialog::new()?;
             dialog.set_dialog_title("Base profile".into());
             dialog.set_label("Which profile do you want to use as a base?".into());
-            dialog.set_choices(ModelRc::from(self.profile_names.clone()));
+            dialog.set_choices(self.profile_form.profile_names());
             dialog.set_current_index(self.window.get_profile_index());
             let confirm = (app.clone(), dialog.as_weak());
             dialog.on_confirm(move || {
                 let (Some(app), Some(dialog)) = (confirm.0.upgrade(), confirm.1.upgrade()) else {
                     return;
                 };
-                let base = usize::try_from(dialog.get_current_index())
-                    .ok()
-                    .and_then(|index| app.profile_names.row_data(index))
+                let base = app
+                    .profile_form
+                    .profile_name(dialog.get_current_index())
                     .unwrap_or_default();
                 app.base_dialog.close();
                 app.create_profile(&name, &base);
@@ -612,23 +376,16 @@ impl App {
         self.report_dialog_error(opened);
     }
 
-    /// Creates profile `name` from `base`, refreshes the profile list and
-    /// selects the new profile.
+    /// Creates Profile `name` from `base`, refreshes the Profile list, and
+    /// selects the new Profile.
     fn create_profile(&self, name: &str, base: &str) {
-        if let Err(error) = self.profiles.create(name, base) {
+        if let Err(error) = self.profile_form.create_profile(name, base) {
             self.error(
                 "New profile",
                 &format!("The profile could not be created: {error}"),
             );
             return;
         }
-        let names: Vec<SharedString> = self
-            .profiles
-            .list()
-            .iter()
-            .map(SharedString::from)
-            .collect();
-        self.profile_names.set_vec(names);
         self.select_profile(name);
     }
 
@@ -664,7 +421,7 @@ impl App {
         );
     }
 
-    /// Help → About Slint, where C++ had About Qt.
+    /// Help → About Slint.
     fn about_slint(&self) {
         let app = self.weak();
         let opened = self.about_slint_dialog.open(&self.window, || {
@@ -679,20 +436,18 @@ impl App {
         self.report_dialog_error(opened);
     }
 
-    /// C++ `firstStart`: a standalone welcome box the first time CAO runs.
+    /// Shows a standalone welcome box the first time CAO runs and records it
+    /// in `common.ini`.
     fn first_start(&self) {
-        let mut loaded = self.loaded.borrow_mut();
-        if loaded.common.not_first_start {
+        let Some(saved) = self.profile_form.consume_first_start() else {
             return;
-        }
-        loaded.common.not_first_start = true;
-        if let Err(error) = self.profiles.save_common(&loaded.common) {
+        };
+        if let Err(error) = saved {
             self.error(
                 "Save",
                 &format!("The common settings could not be saved: {error}"),
             );
         }
-        drop(loaded);
         self.desktop.message(
             None,
             MessageLevel::Info,
@@ -731,8 +486,8 @@ impl App {
         }
     }
 
-    /// C++ `showTutorialWindow`: an information box when Tools → Show tutorials
-    /// is on. `then` runs after it closes, or at once when it is off.
+    /// Shows a tutorial information box when Tools → Show tutorials is on;
+    /// runs `then` after it closes, or immediately when tutorials are off.
     fn tutorial(&self, title: &str, text: &str, then: Box<dyn FnOnce()>) {
         if self.window.get_show_tutorials() {
             self.desktop.message(
@@ -769,41 +524,28 @@ impl App {
     }
 }
 
-// ---- The window's rules (`rules.rs`)
+// ---- Rules and Texture format selection
 
 impl App {
-    /// Connects the controls that trigger a rule to [`App::apply_rules`], the
-    /// call `load_profile` makes too after loading settings.
+    /// Connects the controls that trigger Admission Rules, Archive Rules
+    /// refreshes, or Archive Limit provenance updates.
     fn wire_rules(&self) {
         let ui = &self.window;
-        ui.on_game_selected(self.with_arg(|app, _| app.apply_rules()));
+        ui.on_game_selected(self.with_arg(|app, _| app.profile_form.refresh_rules(&app.window)));
         ui.on_mode_activated(self.with_arg(|app, _| app.mode_activated()));
+        ui.on_archive_limit_edited(self.with(|app| app.profile_form.archive_limit_edited()));
     }
 
-    /// Applies the window's rules under the loaded Profile's Profile
-    /// Capabilities, the ones that enable its tabs and that a run's request
-    /// is built with.
-    fn apply_rules(&self) {
-        let capabilities = self.loaded.borrow().capabilities();
-        rules::apply(&self.window, capabilities.as_ref());
-    }
-
-    /// The Textures tab's Edit button (C++ `TexturesFormatSelectDialog`): opens
-    /// the unwanted-formats dialog over a scratch copy of every format, checked
-    /// where the tab lists it.
+    /// The Textures tab's Edit button: opens the unwanted-formats dialog over a
+    /// scratch copy of every format, checked where the tab lists it.
     ///
     /// The dialog shows the scratch rows through a filter model; a checkbox's
     /// two-way binding writes through the filter into its scratch row, so the
     /// search hides rows without losing their state. OK replaces the tab's list
-    /// with the checked rows, in C++'s order; Cancel and the title bar drop the
-    /// scratch copy, where C++ committed on any close (deviation 2).
+    /// with the checked rows in canonical order; Cancel and closing the dialog
+    /// discard the scratch copy.
     fn edit_unwanted(&self) {
-        let listed: Vec<SharedString> = self
-            .window
-            .global::<TexturesTab>()
-            .get_unwanted()
-            .iter()
-            .collect();
+        let listed = self.profile_form.unwanted_formats(&self.window);
         let scratch = Rc::new(VecModel::from(
             UnwantedFormat::ALL
                 .iter()
@@ -813,7 +555,7 @@ impl App {
                 })
                 .collect::<Vec<_>>(),
         ));
-        // Lowercased, as C++'s `Qt::MatchContains` search ignores case.
+        // Case-insensitive substring filter.
         let search = Rc::new(RefCell::new(String::new()));
         let filtered = Rc::new(FilterModel::new(scratch.clone(), {
             let search = search.clone();
@@ -836,9 +578,7 @@ impl App {
                     .filter(|item| item.checked)
                     .map(|item| item.name)
                     .collect();
-                app.window
-                    .global::<TexturesTab>()
-                    .set_unwanted(ModelRc::new(VecModel::from(chosen)));
+                app.profile_form.set_unwanted_formats(&app.window, chosen);
                 app.formats_dialog.close();
             });
             let dismiss = app.clone();
@@ -852,11 +592,11 @@ impl App {
         self.report_dialog_error(opened);
     }
 
-    /// The mode combo's `activated`: applies the Several Mods rule and, for
-    /// Several Mods, shows C++'s tutorial box.
+    /// Applies the Admission Rules for the selected mode and shows the Several
+    /// Mods tutorial box when Several Mods is chosen.
     fn mode_activated(&self) {
-        self.apply_rules();
-        if form::chosen_mode(&self.window) == OptimizationMode::SeveralMods {
+        self.profile_form.refresh_rules(&self.window);
+        if self.profile_form.chosen_mode(&self.window) == OptimizationMode::SeveralMods {
             self.tutorial(
                 "Several mods option",
                 "You have selected the several mods option. This process may take a very long time, especially if you process BSA. \nThis process has only been tested on the Mod Organizer mods folder.",
@@ -883,8 +623,7 @@ impl App {
         }
         // `Profiles::new(app_dir)` keeps `<app_dir>/profiles`; the log goes
         // beside it, under `<app_dir>/logs`.
-        let app_dir = self.profiles.root().parent().unwrap_or(Path::new(""));
-        let attached = AttachedLog::attach(&self.window, log, app_dir);
+        let attached = AttachedLog::attach(&self.window, log, self.profile_form.app_dir());
         // Fails only if the cell is already set, which the early return above
         // rules out: the window lives on one thread, so nothing set it since.
         let _ = self.log.set(attached);
@@ -904,7 +643,7 @@ impl App {
         let Some(log) = self.log.get() else {
             return;
         };
-        let debug = self.loaded.borrow().options.debug_log;
+        let debug = self.profile_form.debug_log();
         let path = log.stamp_path(profile);
         // The profile session's runs log to this file even when it cannot be
         // opened now: each run start retries it, and refuses to start without it.

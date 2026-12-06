@@ -1,9 +1,8 @@
-// CAO's main window: a structural port of the C++ `src/MainWindow.ui` (#508), from the
-// `prototype/slint-main-window` branch (#466).
+// CAO's main window.
 //
 // The settings each tab edits live in one global per tab (`BsaTab`, `MeshesTab`,
-// `TexturesTab`, `AnimationsTab`), and the top rows and menu on `MainWindow`. Rust
-// fills them from the profile's models and reads them back (`src/form.rs`).
+// `TexturesTab`, `AnimationsTab`), and the top rows and menu on `MainWindow`.
+// `ProfileForm` fills them from the loaded Profile and reads them back.
 //
 // Slint has no enabled cascade: every tab-page control ANDs in `root.ed` (the run
 // lock, #510) and its group's `checked` by hand. Text does not grey out by itself.
@@ -21,8 +20,7 @@ export { HelpTip } from "widgets.slint";
 import { LogPage } from "log.slint";
 export { LogTab, LogRow, LogSeverity } from "log.slint";
 
-// The BSA tab (`bsaTab`). `separate-*` are the C++ `bBsaCreate*` checkboxes, which
-// show the inverse of `bBsaMerge*`.
+// The BSA tab. `separate-*` show the inverse of the `bBsaMerge*` options.
 export global BsaTab {
     in-out property <bool> extract;
     in-out property <bool> create;
@@ -35,23 +33,20 @@ export global BsaTab {
     in-out property <bool> separate-textures: true;
     in-out property <bool> separate-incompressible: true;
     // Advanced: the Archive Limit, the maximum uncompressed size in GB, and the
-    // game as an index into `games`, the Game combo's items, which Rust builds
-    // from the typed Profile model's game (`cao_archive_rules::Game`).
+    // game as an index into `games`, the Game combo's items, which `ProfileForm`
+    // builds from `cao_archive_rules::Game`. While the Profile gives no maximum
+    // size and the user has not edited the spin box, `ProfileForm` fills in the
+    // selected game's default Archive Limit.
     in-out property <float> archive-limit: 1.96;
-    // Whether the Profile gives a maximum size. While it gives none, Rust's
-    // rules (`rules.rs`) show the default of the game in the Game combo in `archive-limit`,
-    // and the Profile is saved without a size; the user editing the spin box
-    // gives one.
-    in-out property <bool> archive-limit-given: true;
     // The Archive Size Cap: the most GB the game in the Game combo's Archives
-    // may hold, or 0 for no cap: the BSA games stop at 2 GB. Rust's rules
-    // (`rules.rs`) set it from the game.
+    // may hold, or 0 for no cap (BSA games stop at 2 GB). `ProfileForm` updates
+    // it from the selected game's Archive Rules.
     in property <float> archive-size-cap: 0;
     in-out property <int> game-index: 1;
     in property <[string]> games;
 }
 
-// The Meshes tab (`meshesTab`). `process` is the checkable "Process meshes" group.
+// The Meshes tab. `process` is the checkable "Process meshes" group.
 export global MeshesTab {
     in-out property <bool> process: true;
     // The level radios, the user's level. Rust always sets all three, so they stay
@@ -72,14 +67,14 @@ export global MeshesTab {
     in property <[string]> streams;
 }
 
-// The Textures tab (`texturesTab`).
+// The Textures tab.
 export global TexturesTab {
     in-out property <bool> process: true;
     in-out property <bool> necessary: true;
     in-out property <bool> compress;
     in-out property <bool> mipmaps;
     // The checkable "Downsizing" group, and which of its radios is checked:
-    // 0 by ratio, 1 by fixed size, -1 neither (the `.ui` checks neither).
+    // 0 by ratio, 1 by fixed size, -1 neither.
     in-out property <bool> resize: true;
     in-out property <int> resize-mode: -1;
     in-out property <int> ratio-height: 2;
@@ -96,14 +91,14 @@ export global TexturesTab {
     in property <[string]> unwanted;
 }
 
-// The Animations tab (`AnimationsTab`).
+// The Animations tab.
 export global AnimationsTab {
     in-out property <bool> necessary: true;
 }
 
-// What the window's rules force the controls to show. Rust's `rules.rs` is the
+// What the window's rules force the controls to show. `ProfileForm` is the
 // one place the rules live: it sets these both when the user changes a control
-// and when settings load. A forced control shows its forced state and is
+// and when a Profile loads. A forced control shows its forced state and is
 // disabled, ANDed in with the run lock and its group. Every rule forces only
 // what a control shows: the user's choice stays in its tab's global, which no
 // rule writes, and shows again once the rule lifts.
@@ -253,13 +248,14 @@ export component MainWindow inherits Window {
     callback open-discord();
     callback about();
     callback about-slint();
-    // A rule trigger (`rules.rs`), besides `mode-activated`.
+    // Rule and Archive Limit triggers, besides `mode-activated`.
     callback game-selected(int);
+    callback archive-limit-edited();
 
-    // Qt's QTabWidget::setEnabled(false) disables every descendant. Slint has no enabled
-    // cascade, so every control in the tab pages ANDs this in by hand.
+    // Slint has no enabled cascade, so every control in the tab pages ANDs this
+    // in by hand to lock controls during an Optimization Run.
     property <bool> ed: !root.running;
-    // Advanced groups are read-only for base profiles (setAdvancedSettingsEnabled).
+    // Advanced groups are read-only for base Profiles.
     property <bool> adv-ed: root.ed && !root.base-profile;
 
     // The help of each HelpLabel, which is both the label's tip and the accessible
@@ -577,7 +573,7 @@ export component MainWindow inherits Window {
                                         minimum: 0.01;
                                         maximum: BsaTab.archive-size-cap > 0 ? BsaTab.archive-size-cap : 99.99;
                                         edited => {
-                                            BsaTab.archive-limit-given = true;
+                                            root.archive-limit-edited();
                                         }
                                     }
                                 }
@@ -957,7 +953,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Empty, as it was in MainWindow.ui; nothing fills it yet.
+                        // Advanced group placeholder; Animations has no advanced settings yet.
                         if root.show-advanced: GroupBox {
                             title: @tr("Advanced");
                             enabled: root.adv-ed;
@@ -973,7 +969,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        // progressBar: QProgressBar draws its format text inside the bar.
+        // Progress bar with centered format text.
         CaoProgressBar {
             label: @tr("Progress");
             indeterminate: root.progress-indeterminate;
@@ -981,7 +977,7 @@ export component MainWindow inherits Window {
             text: root.progress-text;
         }
 
-        // QMainWindow::statusBar()
+        // Status bar.
         Rectangle {
             height: 22px;
             Text {
