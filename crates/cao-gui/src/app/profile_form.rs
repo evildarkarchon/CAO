@@ -1,6 +1,6 @@
 //! The main window's Profile form: owns the Profile catalog, Profile names and
-//! tab bar models, loaded Profile state with explicit read provenance, and all
-//! synchronization with the settings-tab Slint globals.
+//! tab bar models, loaded Profile state with explicit read and edit provenance,
+//! settings-tab synchronization, and Admission Rule / Archive Rules display.
 //!
 //! [`ProfileForm`] exposes whole-transition methods and holds no `Desktop`
 //! reference: fallible transitions return structured failure data so `App`
@@ -11,12 +11,13 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::rc::Rc;
 
-use cao_archive_rules::Game;
+use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::admission::Admission;
 use cao_core::routing::ProfileCapabilities;
-use cao_gui_ui::{AnimationsTab, BsaTab, MainWindow, MeshesTab, TabInfo, TexturesTab};
+use cao_core::run::MeshLevel;
+use cao_gui_ui::{AnimationsTab, BsaTab, MainWindow, MeshesTab, RuleDisplay, TabInfo, TexturesTab};
 use cao_optimizers::profile::profile_capabilities;
-use cao_optimizers::run_request::WorkGroup;
+use cao_optimizers::run_request::{self, WorkGroup};
 use cao_profiles::{
     ArchiveSize, ClosedSet, CommonSettings, MeshFileVersion, MeshStreamVersion, MeshUserVersion,
     OptimizationMode, Options, Profile, ProfileError, ProfileSettings, Profiles, TextureFormat,
@@ -25,7 +26,6 @@ use cao_profiles::{
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use super::StartupError;
-use crate::rules;
 
 /// Bytes in one binary gigabyte (1024³): the maximum archive size is stored in
 /// bytes and shown in GB.
@@ -107,6 +107,40 @@ impl OptionsState {
     }
 }
 
+/// Edit provenance for the Maximum size spin box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveLimitSource {
+    /// `profile.ini` gave no maximum Archive size and the user has not edited
+    /// the spin box: it shows and follows the selected game's default Archive
+    /// Limit and saves as [`ArchiveSize::NOT_GIVEN`].
+    GameDefault,
+    /// `profile.ini` gave a maximum Archive size or the user edited the spin
+    /// box: Game combo changes leave the spin box alone, and saving updates
+    /// `max_bsa_uncompressed_size` whenever the two-decimal displayed value
+    /// differs from the loaded requested size.
+    Explicit,
+}
+
+/// A readable `profile.ini` paired with its Archive Limit edit provenance.
+struct LoadedSettings {
+    settings: ProfileSettings,
+    archive_limit: ArchiveLimitSource,
+}
+
+impl LoadedSettings {
+    fn from_loaded(settings: ProfileSettings) -> Self {
+        let archive_limit = if settings.max_bsa_uncompressed_size.requested().is_some() {
+            ArchiveLimitSource::Explicit
+        } else {
+            ArchiveLimitSource::GameDefault
+        };
+        Self {
+            settings,
+            archive_limit,
+        }
+    }
+}
+
 /// The window's last loaded Profile state, which saving writes back to.
 struct FormState {
     /// The selected Profile.
@@ -116,9 +150,10 @@ struct FormState {
     /// The selected Profile's options and whether they were read from its
     /// `settings.ini`.
     options: OptionsState,
-    /// The selected Profile's settings; `None` when its `profile.ini` could
-    /// not be read, in which case it is never written either.
-    settings: Option<ProfileSettings>,
+    /// The selected Profile's settings and Archive Limit provenance; `None`
+    /// when its `profile.ini` could not be read, in which case it is never
+    /// written either.
+    settings: Option<LoadedSettings>,
 }
 
 impl FormState {
@@ -126,12 +161,26 @@ impl FormState {
     /// tabs, that the window's rules show, and that a run's request is built
     /// with. `None` when its `profile.ini` could not be read.
     fn capabilities(&self) -> Option<ProfileCapabilities> {
-        self.settings.as_ref().map(profile_capabilities)
+        self.settings
+            .as_ref()
+            .map(|loaded| profile_capabilities(&loaded.settings))
+    }
+
+    /// Whether the Maximum size spin box tracks the Game combo's default
+    /// Archive Limit rather than an explicit size.
+    fn follows_game_default_archive_limit(&self) -> bool {
+        matches!(
+            self.settings,
+            Some(LoadedSettings {
+                archive_limit: ArchiveLimitSource::GameDefault,
+                ..
+            })
+        )
     }
 }
 
-/// Owns the main window's Profile catalog, tab model, loaded form state, and
-/// settings-tab control synchronization.
+/// Owns the main window's Profile catalog, tab model, loaded form state,
+/// settings-tab control synchronization, and Admission / Archive Rules display.
 pub(super) struct ProfileForm {
     profiles: Profiles,
     state: RefCell<FormState>,
@@ -219,7 +268,7 @@ impl ProfileForm {
     pub(super) fn load_profile(&self, ui: &MainWindow, name: &str) -> Vec<String> {
         let profile = self.profiles.open(name);
         let mut errors = Vec::new();
-        let (capabilities, settings_read) = {
+        let (capabilities, settings_read, follow_game_default) = {
             let mut state = self.state.borrow_mut();
 
             // Persist the selected Profile in `common.ini` immediately.
@@ -245,7 +294,7 @@ impl ProfileForm {
             // with a line a save would drop, is reported now and its
             // `profile.ini` is never saved.
             let settings = match profile.load_settings() {
-                Ok(settings) => Some(settings),
+                Ok(settings) => Some(LoadedSettings::from_loaded(settings)),
                 Err(error) => {
                     errors.push(format!("The profile `{name}` could not be read: {error}"));
                     None
@@ -259,8 +308,8 @@ impl ProfileForm {
             {
                 ui.set_profile_index(index as i32);
             }
-            if let Some(settings) = &settings {
-                show_settings(ui, settings);
+            if let Some(loaded) = &settings {
+                show_settings(ui, &loaded.settings);
             }
             show_options(ui, options.get());
             ui.set_base_profile(profile.is_base());
@@ -268,14 +317,18 @@ impl ProfileForm {
             state.profile = profile;
             state.options = options;
             state.settings = settings;
-            (state.capabilities(), state.settings.is_some())
+            (
+                state.capabilities(),
+                state.settings.is_some(),
+                state.follows_game_default_archive_limit(),
+            )
         };
 
         // Rules also apply to loaded combinations (such as Several Mods with
         // Full Meshes) so controls show what a run will actually do while
-        // preserving the user's underlying choices.
-        self.refresh_rules(ui);
-        let admission = rules::admission(ui, capabilities.as_ref());
+        // preserving the user's underlying choices. Evaluate `Admission` once
+        // and reuse it for tab enablement.
+        let admission = apply_rules(ui, capabilities.as_ref(), follow_game_default);
         self.enable_tabs(ui, &admission, settings_read);
         errors
     }
@@ -283,8 +336,24 @@ impl ProfileForm {
     /// Recomputes Admission Rule and Archive Rules display for the window's
     /// current mode, Game combo, and loaded Profile Capabilities.
     pub(super) fn refresh_rules(&self, ui: &MainWindow) {
-        let capabilities = self.state.borrow().capabilities();
-        rules::apply(ui, capabilities.as_ref());
+        let (capabilities, follow_game_default) = {
+            let state = self.state.borrow();
+            (
+                state.capabilities(),
+                state.follows_game_default_archive_limit(),
+            )
+        };
+        apply_rules(ui, capabilities.as_ref(), follow_game_default);
+    }
+
+    /// Records that the user edited the Maximum size spin box, switching its
+    /// provenance from [`ArchiveLimitSource::GameDefault`] to
+    /// [`ArchiveLimitSource::Explicit`]. No-op when `profile.ini` could not be
+    /// read.
+    pub(super) fn archive_limit_edited(&self) {
+        if let Some(loaded) = &mut self.state.borrow_mut().settings {
+            loaded.archive_limit = ArchiveLimitSource::Explicit;
+        }
     }
 
     /// Saves `common.ini` and, for [`SaveScope::All`], reads back and saves
@@ -292,6 +361,7 @@ impl ProfileForm {
     pub(super) fn save(&self, ui: &MainWindow, scope: SaveScope) -> SaveFailures {
         let mut failures = SaveFailures::default();
         let mut state = self.state.borrow_mut();
+        let state = &mut *state;
 
         state.common.show_advanced_settings = ui.get_show_advanced();
         state.common.dark_mode = ui.get_dark();
@@ -321,15 +391,15 @@ impl ProfileForm {
         }
         state.options.update(options);
 
-        if let Some(current) = &state.settings {
-            let settings = read_settings(ui, current);
+        if let Some(loaded) = &mut state.settings {
+            let settings = read_settings(ui, loaded);
             if let Err(error) = state.profile.save_settings(&settings) {
                 failures.messages.push(format!(
                     "The profile's settings could not be saved: {error}"
                 ));
                 failures.settings = true;
             }
-            state.settings = Some(settings);
+            loaded.settings = settings;
         }
 
         failures
@@ -558,6 +628,72 @@ impl Tab {
     }
 }
 
+/// Evaluates the window's [`Admission`] and [`ArchiveRules`] once and writes
+/// `RuleDisplay` and `BsaTab` directly from them, returning the `Admission` so
+/// Profile load can reuse it for tab enablement.
+///
+/// Every rule forces only what a control shows; none writes the user's choice
+/// in `BsaTab` or `MeshesTab`, so previewing FO4 or choosing Several Mods
+/// leaves saved choices intact and restores them once the rule lifts.
+///
+/// - **Admission Rules** (derived via [`run_request::admission`], the same
+///   builder a Run Request uses):
+///   - Several Mods caps the Mesh level at Necessary, forcing the level radios
+///     to Necessary with Medium and Full disabled while keeping "Process meshes"
+///     toggleable.
+///   - A missing Profile Capability holds back its work group, showing Extract
+///     BSA, Create BSA, and Delete backups unchecked and disabled when their
+///     Archive group is held back.
+/// - **Archive Rules** (from [`ArchiveRules::for_profile`] for the Game combo):
+///   - A game that keeps Textures in their own Archive (FO4) forces "Separate
+///     textures BSA" checked and disabled.
+///   - `BsaTab.archive-limit` is updated to the game's default only while
+///     `follow_game_default` is true; an explicit size — including one above the
+///     game's Archive Size Cap — stays untouched so hand-written values save
+///     verbatim and reappear when switching back to an uncapped game.
+///   - `BsaTab.archive-size-cap` always tracks the selected game's Archive Size
+///     Cap (`0.0` when uncapped or no game is selected).
+fn apply_rules(
+    ui: &MainWindow,
+    capabilities: Option<&ProfileCapabilities>,
+    follow_game_default: bool,
+) -> Admission {
+    let admission = run_request::admission(chosen_mode(ui), capabilities);
+    let bsa = ui.global::<BsaTab>();
+    let archive_rules = game_default_rules(bsa.get_game_index());
+
+    let extraction_held_back = WorkGroup::ArchiveExtraction.held_back(&admission);
+    let display = ui.global::<RuleDisplay>();
+    display.set_extract_forced_off(extraction_held_back);
+    display.set_create_forced_off(WorkGroup::ArchiveCreation.held_back(&admission));
+    display.set_delete_backups_forced_off(extraction_held_back);
+    display.set_necessary_meshes_forced(admission.highest_mesh_level() == MeshLevel::NECESSARY);
+    display.set_separate_textures_forced(
+        archive_rules
+            .as_ref()
+            .is_some_and(ArchiveRules::keeps_textures_separate),
+    );
+
+    if follow_game_default && let Some(rules) = &archive_rules {
+        bsa.set_archive_limit(gigabytes_of(rules.archive_limit()));
+    }
+    // 0 is the `.slint` side's "no cap".
+    bsa.set_archive_size_cap(
+        archive_rules
+            .as_ref()
+            .and_then(ArchiveRules::size_cap)
+            .map_or(0.0, gigabytes_of),
+    );
+
+    admission
+}
+
+/// The Archive Rules of a Profile that gives no maximum Archive size, for the
+/// game the Game combo shows at `game_index`; `None` for no selection.
+fn game_default_rules(game_index: i32) -> Option<ArchiveRules> {
+    game_at(game_index).map(|game| ArchiveRules::for_profile(game, None))
+}
+
 /// The mode the mode combo shows at `index`; `None` for no selection.
 fn mode_at(index: i32) -> Option<OptimizationMode> {
     item(&MODES, index).copied()
@@ -568,12 +704,12 @@ fn mode_at(index: i32) -> Option<OptimizationMode> {
 ///
 /// No selection, which [`show_options`] produces for an unsupported saved mode,
 /// reads as Single Mod: no Mesh level cap is applied, and Single Mod is saved.
-pub(crate) fn chosen_mode(ui: &MainWindow) -> OptimizationMode {
+fn chosen_mode(ui: &MainWindow) -> OptimizationMode {
     mode_at(ui.get_mode_index()).unwrap_or(OptimizationMode::SingleMod)
 }
 
 /// The game the Game combo shows at `index`; `None` for no selection.
-pub(crate) fn game_at(index: i32) -> Option<Game> {
+fn game_at(index: i32) -> Option<Game> {
     item(Game::ALL, index).copied()
 }
 
@@ -804,11 +940,15 @@ fn read_options(ui: &MainWindow, current: &Options, settings_read: bool) -> Opti
 /// name the window lists it by.
 fn show_settings(ui: &MainWindow, settings: &ProfileSettings) {
     let bsa = ui.global::<BsaTab>();
-    let requested = settings.max_bsa_uncompressed_size.requested();
-    bsa.set_archive_limit_given(requested.is_some());
-    // A size not given shows the game's default, filled in by rule refresh
-    // from the Game combo; 0 holds its place until then.
-    bsa.set_archive_limit(requested.map_or(0.0, gigabytes_of));
+    // Show the Profile's requested Archive Limit when given, or the game's
+    // default Archive Limit directly from `ArchiveRules` when not given.
+    // Explicit sizes are kept unclamped here so hand-written values above the
+    // game's Archive Size Cap stay intact until the user edits the spin box.
+    let archive_limit = settings
+        .max_bsa_uncompressed_size
+        .requested()
+        .unwrap_or_else(|| ArchiveRules::for_profile(settings.bsa_game, None).archive_limit());
+    bsa.set_archive_limit(gigabytes_of(archive_limit));
     bsa.set_game_index(choice_index(settings.bsa_game));
 
     let meshes = ui.global::<MeshesTab>();
@@ -829,10 +969,10 @@ fn show_settings(ui: &MainWindow, settings: &ProfileSettings) {
 }
 
 /// Reads the settings model back from the advanced groups, over `current`, the
-/// settings last loaded, which keep the Profile Capabilities the window does
-/// not edit.
-fn read_settings(ui: &MainWindow, current: &ProfileSettings) -> ProfileSettings {
-    let mut settings = current.clone();
+/// settings last loaded (and their Archive Limit provenance), which keep the
+/// Profile Capabilities the window does not edit.
+fn read_settings(ui: &MainWindow, current: &LoadedSettings) -> ProfileSettings {
+    let mut settings = current.settings.clone();
 
     let bsa = ui.global::<BsaTab>();
     if let Some(&game) = item(Game::ALL, bsa.get_game_index()) {
@@ -845,9 +985,10 @@ fn read_settings(ui: &MainWindow, current: &ProfileSettings) -> ProfileSettings 
     // size written with a unit keeps its text only while unchanged, so an
     // unedited size is kept as loaded rather than re-derived. Compare values as
     // displayed so the spin box's own rounding does not count as an edit.
-    if bsa.get_archive_limit_given() {
+    if current.archive_limit == ArchiveLimitSource::Explicit {
         let shown = gigabytes(bsa.get_archive_limit());
         let loaded = current
+            .settings
             .max_bsa_uncompressed_size
             .requested()
             .map(|bytes| gigabytes(gigabytes_of(bytes)));
@@ -892,7 +1033,7 @@ fn gigabytes(shown: f32) -> f64 {
 }
 
 /// `bytes` in the spin box's gigabytes (1024³ bytes each).
-pub(crate) fn gigabytes_of(bytes: u64) -> f32 {
+fn gigabytes_of(bytes: u64) -> f32 {
     (bytes as f64 / GIGABYTE) as f32
 }
 

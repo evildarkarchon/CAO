@@ -1,10 +1,10 @@
 //! The main window's behaviour: startup, Profile selection and creation, saving
-//! and loading settings, and the menu. Profile state and form synchronization
-//! are owned by [`profile_form`]; Optimization Runs are coordinated by
-//! [`run_controller`].
+//! and loading settings, and the menu. Profile state, form synchronization, and
+//! rule display are owned by [`profile_form`]; Optimization Runs are
+//! coordinated by [`run_controller`].
 
 mod input;
-pub(crate) mod profile_form;
+mod profile_form;
 mod run_controller;
 
 use std::cell::{OnceCell, RefCell};
@@ -51,7 +51,8 @@ pub struct App {
     me: Weak<Self>,
     window: MainWindow,
     desktop: Rc<dyn Desktop>,
-    /// Profile catalog, tab model, loaded form state, and settings-tab sync.
+    /// Profile catalog, tab model, loaded form state, settings-tab sync, and
+    /// rule display.
     profile_form: ProfileForm,
     /// Optimization Run lifecycle, event dispatch, and presentation sync.
     runs: run_controller::RunController,
@@ -526,12 +527,13 @@ impl App {
 // ---- Rules and Texture format selection
 
 impl App {
-    /// Connects the controls that trigger Admission Rules or Archive Rules
-    /// refreshes.
+    /// Connects the controls that trigger Admission Rules, Archive Rules
+    /// refreshes, or Archive Limit provenance updates.
     fn wire_rules(&self) {
         let ui = &self.window;
         ui.on_game_selected(self.with_arg(|app, _| app.profile_form.refresh_rules(&app.window)));
         ui.on_mode_activated(self.with_arg(|app, _| app.mode_activated()));
+        ui.on_archive_limit_edited(self.with(|app| app.profile_form.archive_limit_edited()));
     }
 
     /// The Textures tab's Edit button: opens the unwanted-formats dialog over a
