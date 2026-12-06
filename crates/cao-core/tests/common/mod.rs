@@ -261,10 +261,13 @@ pub fn relative_to_working_directory(target: &Path) -> PathBuf {
 /// partial sibling its manifest still owns, and returns the sibling.
 pub fn crashed_run_leftover(root: &Path, destination: &str) -> PathBuf {
     let mut crashed = TemporaryArtifactRegistry::new(cao_core::run::create_run_id());
-    let sibling = crashed.stage_file(root, &root.join(destination)).unwrap();
-    std::fs::write(&sibling.path, "partial output").unwrap();
-    // Dropping the registry without Safety Cleanup is what a crash leaves.
-    sibling.path
+    let receipt = crashed
+        .capture_and_stage_file(root, &root.join(destination))
+        .unwrap();
+    let path = receipt.path().unwrap().to_path_buf();
+    std::fs::write(&path, "partial output").unwrap();
+    // Dropping the receipt and registry without Safety Cleanup is what a crash leaves.
+    path
 }
 
 /// The Archives directly in `root`, by the fake game's two extensions.

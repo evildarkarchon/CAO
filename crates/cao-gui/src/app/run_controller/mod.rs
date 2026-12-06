@@ -634,18 +634,20 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt as _;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use cao_core::routing::ExecutionMode;
+    use cao_core::CompletedMutation;
+    use cao_core::execution::AssetExecutionResult;
+    use cao_core::routing::{ExecutionMode, RequestedWork};
     use cao_core::run::{
         CancellationToken, ModSelection, OptimizationRunResult, PhaseSkipReason, RunDiagnostic,
         RunDiagnosticCode, RunEvent, RunEventPayload, RunFailure, RunFailureCode, RunOutcome,
         RunPhase, RunPhaseRecord, RunProgress, RunRequest,
     };
     use cao_core::test_support::{
-        CountingCleanup, DeferredScheduler, RecordingSink, ScriptedToolset, ToolsetConfiguration,
-        execute_run,
+        DeferredScheduler, RecordingSink, ScriptedToolset, ToolsetConfiguration, execute_run,
     };
 
     use super::*;
@@ -686,36 +688,63 @@ mod tests {
         (service, handle)
     }
 
-    /// Produces a real terminal [`OptimizationRunResult`] with the given
-    /// Safety Cleanup failures over a tiny scratch Mod Root.
-    fn result_with_cleanup_failures(
-        name: &str,
-        cleanup_failures: Vec<RunFailure>,
-    ) -> Arc<OptimizationRunResult> {
+    /// Produces a real terminal [`OptimizationRunResult`] over a tiny scratch
+    /// Mod Root, optionally triggering a genuine `TemporaryArtifactCleanupFailed`
+    /// by holding a durable staged file open without delete sharing through
+    /// Safety Cleanup.
+    fn real_run_result(name: &str, trigger_cleanup_failure: bool) -> Arc<OptimizationRunResult> {
         let dir = std::env::temp_dir()
             .join("cao-gui-unit")
             .join("run_controller")
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let request = RunRequest::new(
-            "SkyrimSE",
-            ExecutionMode::DryRun,
-            ModSelection::SingleModRoot(dir.clone()),
-            Vec::new(),
-        );
-        let provider = ToolsetConfiguration::sse(Arc::new(ScriptedToolset::default()));
-        let mut cleanup = CountingCleanup {
-            failures: cleanup_failures,
-            ..CountingCleanup::default()
+        let locked_handle: Arc<Mutex<Option<std::fs::File>>> = Arc::default();
+        let (request, toolset) = if trigger_cleanup_failure {
+            let texture = dir.join("textures").join("a.dds");
+            std::fs::create_dir_all(texture.parent().unwrap()).unwrap();
+            std::fs::write(&texture, b"source").unwrap();
+            let request = RunRequest::new(
+                "SkyrimSE",
+                ExecutionMode::Apply,
+                ModSelection::SingleModRoot(dir.clone()),
+                vec![RequestedWork::NativeTextureOptimization],
+            );
+            let toolset = ScriptedToolset::default().with_assets({
+                let locked_handle = Arc::clone(&locked_handle);
+                move |_, mod_root, artifacts| {
+                    let receipt = artifacts
+                        .capture_and_stage_file(mod_root, &mod_root.join("temporary.dds"))
+                        .expect("the scenario's temporary is staged");
+                    let path = receipt.path().unwrap().to_path_buf();
+                    std::fs::write(&path, b"temporary").unwrap();
+                    let handle = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&path)
+                        .expect("holds the staged file open without delete sharing");
+                    *locked_handle.lock().unwrap() = Some(handle);
+                    Ok(AssetExecutionResult::success(CompletedMutation::None))
+                }
+            });
+            (request, toolset)
+        } else {
+            let request = RunRequest::new(
+                "SkyrimSE",
+                ExecutionMode::DryRun,
+                ModSelection::SingleModRoot(dir.clone()),
+                Vec::new(),
+            );
+            (request, ScriptedToolset::default())
         };
+        let provider = ToolsetConfiguration::sse(Arc::new(toolset));
         let result = Arc::new(execute_run(
             &request,
-            &mut cleanup,
             Some(&RecordingSink::default()),
             Some(&provider),
             &CancellationToken::new(),
         ));
+        locked_handle.lock().unwrap().take();
         let _ = std::fs::remove_dir_all(&dir);
         result
     }
@@ -889,18 +918,19 @@ mod tests {
     #[test]
     fn cleanup_failure_row_and_late_diagnostic_keep_terminal_label() {
         let _serial = serial();
-        let result = result_with_cleanup_failures(
-            "cleanup_and_late_diagnostic",
-            vec![
-                RunFailure::new(
-                    RunFailureCode::TemporaryArtifactCleanupFailed,
-                    RunPhase::SafetyCleanup,
-                    "cleanup failure",
-                )
-                .with_path("staging.tmp"),
-            ],
-        );
+        let result = real_run_result("cleanup_and_late_diagnostic", true);
         assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
+        assert_eq!(result.cleanup_failures().len(), 1);
+        let cleanup_failure = &result.cleanup_failures()[0];
+        assert_eq!(
+            cleanup_failure.code,
+            RunFailureCode::TemporaryArtifactCleanupFailed
+        );
+        let expected_row = format!(
+            "Cleanup Failure: {} | {}",
+            cleanup_failure.detail,
+            cleanup_failure.path.display()
+        );
 
         let (_service, handle) = start_deferred_handle();
         let run_id = handle.run_id().to_owned();
@@ -912,16 +942,16 @@ mod tests {
             EventEffect::Finished { handle, outcome } => {
                 drop(handle);
                 assert_eq!(outcome.level, MessageLevel::Warning);
-                assert_eq!(outcome.text, "Completed With Failures");
+                assert_eq!(
+                    outcome.text,
+                    "Completed With Failures - 0 / 0 attempts (0 succeeded, 0 failed)"
+                );
             }
             _ => panic!("expected Finished effect"),
         }
         assert_eq!(state.presentation.label, "Completed With Failures");
         assert!(
-            state
-                .presentation
-                .details
-                .contains(&"Cleanup Failure: cleanup failure | staging.tmp".to_owned()),
+            state.presentation.details.contains(&expected_row),
             "{:?}",
             state.presentation.details
         );
@@ -952,7 +982,7 @@ mod tests {
     #[test]
     fn lifecycle_transitions_and_idempotent_cancel_and_close() {
         let _serial = serial();
-        let result = result_with_cleanup_failures("lifecycle_transitions", Vec::new());
+        let result = real_run_result("lifecycle_transitions", false);
 
         let mut state = ControllerState::default();
         // Idle: unlocked, can start, may close, decline_close is a no-op.

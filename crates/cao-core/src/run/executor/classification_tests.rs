@@ -292,3 +292,39 @@ fn planned_archive_phases_leave_a_successful_dry_run_succeeded() {
 
     assert_eq!(classify_terminal_outcome(&evidence), RunOutcome::Succeeded);
 }
+
+/// An internal panic inside Safety Cleanup is retained as RunWorkEscaped at
+/// RunPhase::SafetyCleanup and classifies as Failed even when cancellation was
+/// observed.
+#[test]
+fn run_work_escaped_retained_at_safety_cleanup_classifies_as_failed_with_and_without_cancellation()
+{
+    for cancelled in [false, true] {
+        let mut evidence = MutableRunEvidence::new(None);
+        evidence
+            .record_phase(RunPhaseRecord::executed(RunPhase::Preparing, None))
+            .unwrap();
+        evidence
+            .record_phase(RunPhaseRecord::executed(RunPhase::SafetyCleanup, None))
+            .unwrap();
+        evidence.retain_failure(RunFailure::new(
+            RunFailureCode::RunWorkEscaped,
+            RunPhase::SafetyCleanup,
+            "Safety Cleanup panicked: internal error",
+        ));
+        if cancelled {
+            evidence.record_cancellation_observation();
+        }
+        let sealed = evidence.consume().unwrap();
+
+        assert_eq!(
+            classify_terminal_outcome(&sealed),
+            RunOutcome::Failed,
+            "cancelled={cancelled}"
+        );
+        assert_eq!(sealed.cancellation_observed(), cancelled);
+        assert_eq!(sealed.failures().len(), 1);
+        assert_eq!(sealed.failures()[0].code, RunFailureCode::RunWorkEscaped);
+        assert_eq!(sealed.failures()[0].phase, RunPhase::SafetyCleanup);
+    }
+}

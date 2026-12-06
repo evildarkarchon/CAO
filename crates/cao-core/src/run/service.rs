@@ -17,13 +17,12 @@ use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
-use crate::Error;
 use crate::run::{
     CancellationToken, OptimizationRunResult, RunConfigurationProvider, RunDiagnostic,
     RunDiagnosticCode, RunEvent, RunEventPayload, RunEvidenceInvariantPanic, RunExecutor,
     RunFailure, RunFailureCode, RunId, RunObservationSink, RunPhase, RunPhaseRecord, RunProgress,
-    RunRequest, RunScheduler, RunServices, RunSnapshot, SafetyCleanupService, ScheduledRunWorker,
-    StandardRunScheduler, create_run_id, run_worker_panic_detail, take_panic_message,
+    RunRequest, RunScheduler, RunServices, RunSnapshot, ScheduledRunWorker, StandardRunScheduler,
+    create_run_id, run_worker_panic_detail, take_panic_message,
 };
 
 /// Receives every Run Event of one run, in sequence order, on the Run Worker.
@@ -114,38 +113,12 @@ struct Dispatch {
     sequence: u64,
 }
 
-/// The run's Safety Cleanup Service, and whether its pass has started.
-struct TrackedCleanup {
-    service: Box<dyn SafetyCleanupService>,
-    performed: bool,
-}
-
-impl SafetyCleanupService for TrackedCleanup {
-    fn perform_safety_cleanup(&mut self) -> Result<Vec<RunFailure>, Error> {
-        self.performed = true;
-        self.service.perform_safety_cleanup()
-    }
-}
-
-/// The injected Safety Cleanup Service of a production run.
-///
-/// The Run Executor owns each run's Temporary Ownership registry and cleans it
-/// up itself, as C++ did, so nothing else is registered here.
-struct NoTemporaryArtifacts;
-
-impl SafetyCleanupService for NoTemporaryArtifacts {
-    fn perform_safety_cleanup(&mut self) -> Result<Vec<RunFailure>, Error> {
-        Ok(Vec::new())
-    }
-}
-
 /// The state one started run shares between its worker and its Run Handle.
 struct RunShared {
     run_id: RunId,
     request: RunRequest,
     configuration: Option<Arc<dyn RunConfigurationProvider>>,
     cancellation: CancellationToken,
-    cleanup: Mutex<TrackedCleanup>,
     published: Mutex<Published>,
     committed: Condvar,
     dispatch: Mutex<Dispatch>,
@@ -183,15 +156,14 @@ impl RunShared {
     ///
     /// A panic anywhere in the run, including a Run Evidence invariant
     /// violation the executor raises after cleanup, still commits a Failed
-    /// result, and Safety Cleanup still runs if it had not.
+    /// result, and publishes Safety Cleanup if it had not already been
+    /// published.
     fn execute(self: &Arc<Self>) {
         let _scope = ExecutionScope::enter(self);
         let executed = catch_unwind(AssertUnwindSafe(|| {
-            let mut cleanup = lock(&self.cleanup);
             RunExecutor.execute(
                 &self.request,
                 RunServices {
-                    safety_cleanup: &mut *cleanup,
                     observations: Some(self.as_ref()),
                     configuration: self.configuration.as_deref(),
                 },
@@ -207,16 +179,19 @@ impl RunShared {
                 Err(payload) => payload,
             };
             let detail = run_worker_panic_detail(payload);
-            let work_phase = lock(&self.published).work_phase;
-            let mut cleanup = lock(&self.cleanup);
-            // If the executor already performed and published Safety Cleanup,
-            // nothing may be published after it but the terminal event; the
-            // failure is still retained in the result.
-            let pending = !cleanup.performed;
+            let (work_phase, cleanup_pending) = {
+                let published = lock(&self.published);
+                (
+                    published.work_phase,
+                    published.phase != RunPhase::SafetyCleanup,
+                )
+            };
+            // If the executor already published Safety Cleanup, nothing may be
+            // published after it but the terminal event; the failure is still
+            // retained in the result.
             RunExecutor::terminal_failure(
                 RunFailure::new(RunFailureCode::RunWorkEscaped, work_phase, detail),
-                pending.then_some(&mut *cleanup as &mut dyn SafetyCleanupService),
-                pending.then_some(self.as_ref() as &dyn RunObservationSink),
+                cleanup_pending.then_some(self.as_ref() as &dyn RunObservationSink),
                 work_phase,
                 &self.cancellation,
                 self.run_id.clone(),
@@ -228,16 +203,12 @@ impl RunShared {
     /// Commits the result of a run whose worker could not be started.
     fn commit_scheduling_failure(self: &Arc<Self>, detail: String) {
         let _scope = ExecutionScope::enter(self);
-        let result = {
-            let mut cleanup = lock(&self.cleanup);
-            RunExecutor.scheduling_failure(
-                detail,
-                &mut *cleanup,
-                Some(self.as_ref()),
-                &self.cancellation,
-                self.run_id.clone(),
-            )
-        };
+        let result = RunExecutor.scheduling_failure(
+            detail,
+            Some(self.as_ref()),
+            &self.cancellation,
+            self.run_id.clone(),
+        );
         self.commit(result);
     }
 
@@ -493,10 +464,6 @@ impl OptimizationRunService {
                 request,
                 configuration: self.configuration.clone(),
                 cancellation: CancellationToken::new(),
-                cleanup: Mutex::new(TrackedCleanup {
-                    service: Box::new(NoTemporaryArtifacts),
-                    performed: false,
-                }),
                 published: Mutex::new(Published {
                     phase: RunPhase::Preparing,
                     work_phase: RunPhase::Preparing,

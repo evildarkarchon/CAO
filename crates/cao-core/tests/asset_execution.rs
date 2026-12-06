@@ -37,7 +37,7 @@ use cao_core::run::{
     OptimizationRunResult, RunExecutor, RunFailure, RunFailureCode, RunOutcome, RunPhase,
     RunServices, TemporaryArtifactRegistry, create_run_id, is_staging_name,
 };
-use cao_core::test_support::{CountingCleanup, ScriptedToolset};
+use cao_core::test_support::ScriptedToolset;
 use cao_core::{AttemptOutcome, CompletedMutation};
 use cao_winfs::{Access, Open, Share};
 use common::{canonical, converting_configuration, scratch_dir};
@@ -470,11 +470,9 @@ fn run(
 ) -> OptimizationRunResult {
     let backend = backend.clone();
     let toolset = ScriptedToolset::default().with_backend_factory(move || backend.clone());
-    let mut cleanup = CountingCleanup::default();
     RunExecutor.execute(
         &common::request(mode, root, requested),
         RunServices {
-            safety_cleanup: &mut cleanup,
             observations: None,
             configuration: Some(&*converting_configuration(Arc::new(toolset))),
         },

@@ -21,9 +21,9 @@ use crate::OperationFailure;
 use crate::execution::MutationState;
 use crate::run::{
     ArchiveFinalizationChoices, ArchiveFinalizationFailure, CancellationToken, RunExecutor,
-    RunOutcome, RunPhase, RunServices, create_run_id,
+    RunOutcome, RunPhase, RunPhaseRecord, RunServices, create_run_id,
 };
-use crate::test_support::{ArchiveRunRequest, CountingCleanup, ScriptedToolset};
+use crate::test_support::{ArchiveRunRequest, ScriptedToolset};
 
 /// A fresh, empty, canonical directory for one scenario under the system
 /// temporary directory: `CARGO_TARGET_TMPDIR` exists only for integration
@@ -65,12 +65,10 @@ fn a_panic_after_the_plan_reaching_the_outer_containment_keeps_the_streamed_atte
     );
     let configuration = run.configuration(ScriptedToolset::default());
     let writer = configuration.toolset.writer.clone();
-    let mut cleanup = CountingCleanup::default();
 
     let result = RunExecutor.execute_with_work(
         &run.request(),
         RunServices {
-            safety_cleanup: &mut cleanup,
             observations: None,
             configuration: Some(&configuration),
         },
@@ -129,7 +127,10 @@ fn a_panic_after_the_plan_reaching_the_outer_containment_keeps_the_streamed_atte
     // the panic was the phase's own: it escaped no further.
     assert_eq!(result.outcome(), RunOutcome::Failed);
     assert!(result.failures().is_empty(), "{:?}", result.failures());
-    assert_eq!(cleanup.passes, 1);
+    assert_eq!(
+        result.phases().last().map(RunPhaseRecord::phase),
+        Some(RunPhase::SafetyCleanup)
+    );
 }
 
 /// Cancellation observed during planning finishes the phase as cancelled
@@ -142,12 +143,10 @@ fn cancelled_planning_finishes_phase_as_cancelled_without_output_total() {
     std::fs::write(&texture, b"source bytes").unwrap();
     let run = ArchiveRunRequest::new(&root);
     let configuration = run.configuration(ScriptedToolset::default());
-    let mut cleanup = CountingCleanup::default();
 
     let result = RunExecutor.execute_with_work(
         &run.request(),
         RunServices {
-            safety_cleanup: &mut cleanup,
             observations: None,
             configuration: Some(&configuration),
         },
@@ -181,5 +180,8 @@ fn cancelled_planning_finishes_phase_as_cancelled_without_output_total() {
     assert_eq!(finalization.failure, None);
     assert!(finalization.attempts.is_empty());
     assert!(texture.exists());
-    assert_eq!(cleanup.passes, 1);
+    assert_eq!(
+        result.phases().last().map(RunPhaseRecord::phase),
+        Some(RunPhase::SafetyCleanup)
+    );
 }

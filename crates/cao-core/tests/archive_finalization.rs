@@ -1523,7 +1523,10 @@ fn staging_files_are_never_packed() {
     let assets = ScriptedToolset::default().with_assets(move |_, mod_root, artifacts| {
         let mut staged = staging.lock().unwrap();
         if staged.is_none() {
-            let path = artifacts.stage_archive_file(mod_root).unwrap().path;
+            let receipt = artifacts
+                .stage_archive_file_for_publication(mod_root)
+                .unwrap();
+            let path = receipt.path().unwrap().to_path_buf();
             std::fs::write(&path, b"temporary bytes").unwrap();
             *staged = Some(path);
         }

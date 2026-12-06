@@ -29,7 +29,7 @@ pub use archives::{
 };
 pub use artifacts::{
     PublicationPolicy, PublicationReceipt, PublicationResult, PublicationState, PublicationTarget,
-    Registration, StagedFile, TemporaryArtifactRegistry,
+    TemporaryArtifactRegistry,
 };
 pub(crate) use artifacts::{fingerprint, ineligibility, probe_ineligibility};
 pub use asset_attempt::{
@@ -41,10 +41,7 @@ pub use evidence::{
     ArchiveDiscoveryEvidence, OutputPlanBasis, PlannedArchiveExtraction, PlannedArchiveWork,
     PlannedOutputArchive, RoutedAssetAttempt, RunEvidence, RunObservationSink,
 };
-pub use executor::{
-    RunEvidenceInvariantPanic, RunExecutor, RunServices, SafetyCleanupService,
-    collect_safety_cleanup_failures,
-};
+pub use executor::{RunEvidenceInvariantPanic, RunExecutor, RunServices};
 pub(crate) use finalization::ArchiveFinalizationAccount;
 pub use finalization::{
     ArchiveFinalizationAttempt, ArchiveFinalizationChoices, ArchiveFinalizationFailure,

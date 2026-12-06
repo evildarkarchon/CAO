@@ -124,7 +124,7 @@ fn archive_cleanup_keeps_the_committed_entry() {
 
     assert!(!abandoned_path.exists());
     assert!(!committed_path.parent().unwrap().exists());
-    assert!(registry.stage_archive_file(&root).is_err());
+    assert!(registry.stage_archive_file_for_publication(&root).is_err());
     assert_eq!(read(&destination), "complete script");
 }
 
@@ -373,8 +373,9 @@ fn the_manifest_is_v3_with_the_run_child_first() {
     let run_id = create_run_id();
     let mut registry = TemporaryArtifactRegistry::new(run_id.clone());
     let sibling = registry
-        .stage_file(&root, &root.join("textures").join("example.dds"))
+        .capture_and_stage_file(&root, &root.join("textures").join("example.dds"))
         .unwrap();
+    let sibling_path = staged(&sibling);
 
     let text = manifest(&root);
     let lines: Vec<&str> = text.lines().collect();
@@ -389,7 +390,7 @@ fn the_manifest_is_v3_with_the_run_child_first() {
     assert!(is_nonce(child), "{child}");
     assert_eq!(lines[3], "2");
     assert_eq!(lines[4], format!("D \"run-{run_id}-{child}\""));
-    let name = sibling.path.file_name().unwrap().to_string_lossy();
+    let name = sibling_path.file_name().unwrap().to_string_lossy();
     assert_eq!(lines[5], format!("S \"textures/{name}\""));
     let nonce = name
         .strip_prefix(&format!(".cao-staging-texture-{run_id}-"))
@@ -397,6 +398,7 @@ fn the_manifest_is_v3_with_the_run_child_first() {
         .unwrap();
     assert!(is_nonce(nonce), "{name}");
     assert!(text.ends_with('\n'));
+    drop(sibling);
     assert!(registry.cleanup().is_empty());
 }
 
@@ -423,7 +425,11 @@ fn siblings_use_their_asset_namespace_and_a_lowercase_extension() {
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
         std::fs::write(&destination, "original").unwrap();
         let mut registry = registry();
-        let sibling = registry.stage_file(&root, &destination).unwrap().path;
+        let receipt = registry
+            .capture_and_stage_file(&root, &destination)
+            .unwrap();
+        let sibling = staged(&receipt);
+        drop(receipt);
         assert_eq!(sibling.parent(), destination.parent());
         assert_eq!(sibling.extension().unwrap(), extension);
         let name = sibling.file_name().unwrap().to_string_lossy();
@@ -440,7 +446,10 @@ fn a_malformed_run_id_creates_no_staging() {
     let root = mod_root("malformed-run-id");
     for run_id in ["", "has space", "slash/run", &"x".repeat(129)] {
         let mut registry = TemporaryArtifactRegistry::new(run_id.to_owned());
-        assert!(registry.stage_archive_file(&root).is_err(), "{run_id:?}");
+        assert!(
+            registry.stage_archive_file_for_publication(&root).is_err(),
+            "{run_id:?}"
+        );
         assert!(!staging(&root).exists(), "{run_id:?}");
     }
 }
@@ -452,7 +461,7 @@ fn other_extensions_cannot_be_staged_as_siblings() {
     let mut registry = registry();
     assert!(
         registry
-            .stage_file(&root, &root.join("plugin.esp"))
+            .capture_and_stage_file(&root, &root.join("plugin.esp"))
             .is_err()
     );
     assert!(!staging(&root).exists(), "nothing is created for a refusal");
@@ -466,7 +475,7 @@ fn an_unowned_reserved_directory_is_rejected() {
     let mut registry = registry();
     assert!(
         registry
-            .stage_file(&root, &root.join("texture.dds"))
+            .capture_and_stage_file(&root, &root.join("texture.dds"))
             .is_err()
     );
     assert!(std::fs::read_dir(staging(&root)).unwrap().next().is_none());
@@ -478,13 +487,18 @@ fn an_unowned_reserved_directory_is_rejected() {
 fn cleanup_continues_after_a_damaged_temporary() {
     let root = mod_root("damaged-temporary");
     let mut registry = registry();
-    let intact = registry.stage_file(&root, &root.join("first.dds")).unwrap();
-    let damaged = registry
-        .stage_file(&root, &root.join("second.dds"))
+    let intact = registry
+        .capture_and_stage_file(&root, &root.join("first.dds"))
         .unwrap();
-    std::fs::remove_file(&damaged.path).unwrap();
-    std::fs::create_dir(&damaged.path).unwrap();
-    std::fs::write(damaged.path.join("unregistered"), "keep").unwrap();
+    let intact_path = staged(&intact);
+    let damaged = registry
+        .capture_and_stage_file(&root, &root.join("second.dds"))
+        .unwrap();
+    let damaged_path = staged(&damaged);
+    drop((intact, damaged));
+    std::fs::remove_file(&damaged_path).unwrap();
+    std::fs::create_dir(&damaged_path).unwrap();
+    std::fs::write(damaged_path.join("unregistered"), "keep").unwrap();
 
     let failures = registry.cleanup();
 
@@ -493,9 +507,9 @@ fn cleanup_continues_after_a_damaged_temporary() {
         failures[0].code,
         RunFailureCode::TemporaryArtifactCleanupFailed
     );
-    assert_eq!(failures[0].path, damaged.path);
-    assert!(!intact.path.exists());
-    assert!(damaged.path.join("unregistered").exists());
+    assert_eq!(failures[0].path, damaged_path);
+    assert!(!intact_path.exists());
+    assert!(damaged_path.join("unregistered").exists());
 }
 
 /// Every ancestor of a staged Texture, Mesh or Animation sibling stays
@@ -557,56 +571,27 @@ fn a_prepared_clean_root_cannot_be_renamed() {
     assert!(!renaming_denied(&root));
 }
 
-/// A generic commit cannot release durable staging, before or after a
-/// separate move; only a receipt can.
+/// The staging ownership lock stays held after `registry.cleanup()` returns
+/// until `TemporaryArtifactRegistry` itself is dropped.
 #[test]
-fn a_generic_commit_cannot_release_a_durable_stage() {
-    let root = mod_root("generic-commit");
-    let destination = root.join("texture.dds");
-    std::fs::write(&destination, "original").unwrap();
+fn owner_lock_stays_held_after_cleanup_until_registry_is_dropped() {
+    let root = mod_root("owner-lock-after-cleanup");
     let mut registry = registry();
-    let sibling = registry.stage_file(&root, &destination).unwrap();
-    assert!(registry.commit(sibling.registration).is_err());
-    assert!(sibling.path.exists());
-    let archive = registry.stage_archive_file(&root).unwrap();
-    assert!(registry.commit(archive.registration).is_err());
-    let moved = root.join("separately-moved.dds");
-    std::fs::rename(&sibling.path, &moved).unwrap();
-    assert!(registry.commit(sibling.registration).is_err());
-    // Restoring the registered name makes retained ownership observable.
-    std::fs::rename(&moved, &sibling.path).unwrap();
+    let receipt = registry
+        .capture_and_stage_file(&root, &root.join("texture.dds"))
+        .unwrap();
+    let temporary = staged(&receipt);
+    drop(receipt);
 
     assert!(registry.cleanup().is_empty());
-    assert!(!sibling.path.exists());
-    assert!(!archive.path.exists());
-    assert_eq!(read(&destination), "original");
-}
+    assert!(!temporary.exists());
 
-/// A non-durable registration is removed by cleanup unless committed.
-#[test]
-fn registered_artifacts_are_removed_unless_committed() {
-    let root = mod_root("registered-artifacts");
-    let mut registry = registry();
-    let removed = root.join("scratch.tmp");
-    let retained = root.join("retained.tmp");
-    let first = registry.register_artifact(&removed).unwrap();
-    let second = registry.register_artifact(&retained).unwrap();
-    assert_ne!(first, second);
-    std::fs::write(&removed, "scratch").unwrap();
-    std::fs::write(&retained, "kept").unwrap();
-    registry.commit(second).unwrap();
-    assert!(registry.commit(second).is_err(), "a commit is one-use");
-    // An existing entry, or one already registered, is never adopted.
-    assert!(registry.register_artifact(&retained).is_err());
-    assert!(
-        registry
-            .register_artifact(&root.join("SCRATCH.tmp"))
-            .is_err()
-    );
+    let contender = recover(&root).expect("owner.lock stays held after cleanup returns");
+    assert_eq!(contender.code, RunFailureCode::StagingActive);
 
-    assert!(registry.cleanup().is_empty());
-    assert!(!removed.exists());
-    assert_eq!(read(&retained), "kept");
+    drop(registry);
+
+    assert_recovered(&root);
 }
 
 /// Both publication policies commit staged bytes, report a safe Committed
@@ -1001,10 +986,10 @@ fn an_unknown_staging_like_name_fails_closed() {
     {
         let mut producer = registry();
         std::fs::remove_dir(&unknown).unwrap();
-        let sibling = producer
-            .stage_file(&root, &root.join("texture.dds"))
+        let receipt = producer
+            .capture_and_stage_file(&root, &root.join("texture.dds"))
             .unwrap();
-        std::fs::write(&sibling.path, "partial").unwrap();
+        std::fs::write(staged(&receipt), "partial").unwrap();
     }
     std::fs::create_dir(&unknown).unwrap();
     let before = common::snapshot_tree(&root);
@@ -1026,7 +1011,8 @@ fn an_abandoned_archive_entry_is_recovered() {
     let root = mod_root("abandoned-archive-entry");
     let temporary = {
         let mut registry = registry();
-        let temporary = registry.stage_archive_file(&root).unwrap().path;
+        let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let temporary = staged(&receipt);
         assert!(temporary.is_file());
         assert_eq!(std::fs::metadata(&temporary).unwrap().len(), 0);
         let child = temporary.parent().unwrap();
@@ -1057,7 +1043,10 @@ fn abandoned_output_is_recovered() {
     std::fs::write(&destination, "original").unwrap();
     let temporary = {
         let mut registry = registry();
-        let temporary = registry.stage_file(&root, &destination).unwrap().path;
+        let receipt = registry
+            .capture_and_stage_file(&root, &destination)
+            .unwrap();
+        let temporary = staged(&receipt);
         assert!(temporary.is_file());
         assert_eq!(temporary.parent(), destination.parent());
         std::fs::write(&temporary, "partial").unwrap();
@@ -1077,10 +1066,12 @@ fn recovery_and_production_share_the_ownership_lock() {
     let root = mod_root("shared-lock");
     {
         let mut first = registry();
-        let staged = first.stage_file(&root, &root.join("texture.dds")).unwrap();
+        let receipt = first
+            .capture_and_stage_file(&root, &root.join("texture.dds"))
+            .unwrap();
         // This disk state also stands for a registration flushed before the
         // exclusive creation of its file.
-        std::fs::remove_file(&staged.path).unwrap();
+        std::fs::remove_file(staged(&receipt)).unwrap();
     }
     let mut second = registry();
     let failure = second
@@ -1090,10 +1081,14 @@ fn recovery_and_production_share_the_ownership_lock() {
     let contender = recover(&root).expect("the recovering run holds the lock");
     assert_eq!(contender.code, RunFailureCode::StagingActive);
 
-    let next = second.stage_file(&root, &root.join("texture.dds")).unwrap();
-    assert!(next.path.exists());
+    let next = second
+        .capture_and_stage_file(&root, &root.join("texture.dds"))
+        .unwrap();
+    let next_path = staged(&next);
+    drop(next);
+    assert!(next_path.exists());
     assert!(second.cleanup().is_empty());
-    assert!(!next.path.exists());
+    assert!(!next_path.exists());
     assert!(root.exists());
 }
 
@@ -1104,10 +1099,10 @@ fn a_cancelled_preparation_preserves_the_durable_sibling() {
     let root = mod_root("cancelled-recovery");
     let temporary = {
         let mut producer = registry();
-        let temporary = producer
-            .stage_file(&root, &root.join("texture.dds"))
-            .unwrap()
-            .path;
+        let receipt = producer
+            .capture_and_stage_file(&root, &root.join("texture.dds"))
+            .unwrap();
+        let temporary = staged(&receipt);
         std::fs::write(&temporary, "partial").unwrap();
         temporary
     };
@@ -1127,10 +1122,13 @@ fn recovery_skips_a_missing_sibling_parent() {
     let root = mod_root("missing-sibling-parent");
     let parent = root.join("textures").join("nested");
     std::fs::create_dir_all(&parent).unwrap();
-    let temporary = registry()
-        .stage_file(&root, &parent.join("texture.dds"))
-        .unwrap()
-        .path;
+    let temporary = {
+        let mut producer = registry();
+        let receipt = producer
+            .capture_and_stage_file(&root, &parent.join("texture.dds"))
+            .unwrap();
+        staged(&receipt)
+    };
     std::fs::remove_file(&temporary).unwrap();
     std::fs::remove_dir(&parent).unwrap();
 
@@ -1148,10 +1146,10 @@ fn malformed_sibling_ownership_is_preserved() {
     std::fs::create_dir(root.join("textures")).unwrap();
     let temporary = {
         let mut producer = registry();
-        let temporary = producer
-            .stage_file(&root, &root.join("textures").join("texture.dds"))
-            .unwrap()
-            .path;
+        let receipt = producer
+            .capture_and_stage_file(&root, &root.join("textures").join("texture.dds"))
+            .unwrap();
+        let temporary = staged(&receipt);
         std::fs::write(&temporary, "partial").unwrap();
         temporary
     };
@@ -1174,10 +1172,10 @@ fn an_uppercase_dds_destination_uses_a_recoverable_sibling() {
     let root = mod_root("uppercase-dds");
     let temporary = {
         let mut producer = registry();
-        let temporary = producer
-            .stage_file(&root, &root.join("Texture.DDS"))
-            .unwrap()
-            .path;
+        let receipt = producer
+            .capture_and_stage_file(&root, &root.join("Texture.DDS"))
+            .unwrap();
+        let temporary = staged(&receipt);
         assert_eq!(temporary.extension().unwrap(), "dds");
         std::fs::write(&temporary, "partial").unwrap();
         temporary
@@ -1204,7 +1202,10 @@ fn mesh_and_animation_sibling_recovery_preserves_the_original() {
         std::fs::write(&destination, "original").unwrap();
         let temporary = {
             let mut producer = registry();
-            let temporary = producer.stage_file(&root, &destination).unwrap().path;
+            let receipt = producer
+                .capture_and_stage_file(&root, &destination)
+                .unwrap();
+            let temporary = staged(&receipt);
             assert_eq!(temporary.parent(), destination.parent());
             assert!(
                 temporary
@@ -1233,10 +1234,10 @@ fn a_mismatched_sibling_extension_cannot_authorize_deletion() {
         let root = mod_root(&format!("mismatched-sibling-{destination}"));
         let temporary = {
             let mut producer = registry();
-            let temporary = producer
-                .stage_file(&root, &root.join(destination))
-                .unwrap()
-                .path;
+            let receipt = producer
+                .capture_and_stage_file(&root, &root.join(destination))
+                .unwrap();
+            let temporary = staged(&receipt);
             std::fs::write(&temporary, "partial").unwrap();
             temporary
         };
@@ -1264,10 +1265,13 @@ fn a_mismatched_sibling_extension_cannot_authorize_deletion() {
 fn partial_scratch_is_recovered_but_corrupt_ownership_is_preserved() {
     let root = mod_root("partial-scratch");
     let scratch = staging(&root).join("ownership.manifest.next");
-    let temporary = registry()
-        .stage_file(&root, &root.join("texture.dds"))
-        .unwrap()
-        .path;
+    let temporary = {
+        let mut producer = registry();
+        let receipt = producer
+            .capture_and_stage_file(&root, &root.join("texture.dds"))
+            .unwrap();
+        staged(&receipt)
+    };
     std::fs::write(&scratch, "partial replacement").unwrap();
 
     assert_recovered(&root);
@@ -1275,10 +1279,13 @@ fn partial_scratch_is_recovered_but_corrupt_ownership_is_preserved() {
     assert!(!temporary.exists());
     assert!(!scratch.exists());
 
-    let temporary = registry()
-        .stage_file(&root, &root.join("texture.dds"))
-        .unwrap()
-        .path;
+    let temporary = {
+        let mut producer = registry();
+        let receipt = producer
+            .capture_and_stage_file(&root, &root.join("texture.dds"))
+            .unwrap();
+        staged(&receipt)
+    };
     std::fs::write(staging(&root).join("ownership.manifest"), "corrupt").unwrap();
     std::fs::write(&scratch, "must stay").unwrap();
 

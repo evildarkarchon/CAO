@@ -51,12 +51,12 @@ use cao_core::run::{
     ArchiveExtractionFailure, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
     ArchivePrecedence, CancellationToken, CapacityShortage, ModSelection, MutationKind,
     MutationSummary, OptimizationRunResult, RunDiagnosticCode, RunDiagnosticSeverity,
-    RunFailureCode, RunObservationSink, RunOutcome, RunPhase, RunPhaseStatus, RunRequest,
-    SourceCleanup, WorkChoices,
+    RunFailureCode, RunObservationSink, RunOutcome, RunPhase, RunPhaseRecord, RunPhaseStatus,
+    RunRequest, SourceCleanup, WorkChoices,
 };
 use cao_core::test_support::{
-    CountingCleanup, FakeArchiveReader, FakeArchiveWriter, FakeEntry, FakeVolumeProbe, Observed,
-    RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, write_archive,
+    FakeArchiveReader, FakeArchiveWriter, FakeEntry, FakeVolumeProbe, Observed, RecordingSink,
+    ScriptedToolset, ToolsetConfiguration, entry, execute_run, write_archive,
 };
 use common::{canonical, junction, request, scratch_dir, snapshot_tree, write_tree};
 
@@ -95,9 +95,12 @@ fn execute_with(
     stop: &CancellationToken,
 ) -> OptimizationRunResult {
     let provider = ToolsetConfiguration::sse(Arc::clone(toolset));
-    let mut cleanup = CountingCleanup::default();
-    let result = execute_run(request, &mut cleanup, observations, Some(&provider), stop);
-    assert_eq!(cleanup.passes, 1, "Safety Cleanup always runs once");
+    let result = execute_run(request, observations, Some(&provider), stop);
+    assert_eq!(
+        result.phases().last().map(RunPhaseRecord::phase),
+        Some(RunPhase::SafetyCleanup),
+        "Safety Cleanup always ends a run"
+    );
     result
 }
 

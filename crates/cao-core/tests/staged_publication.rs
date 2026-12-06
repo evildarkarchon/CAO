@@ -394,10 +394,13 @@ fn apply_preparing_fails_on_active_staging() {
 /// partial sibling that the manifest still owns. Returns the sibling.
 fn crashed_run_leftover(root: &Path, destination: &str) -> PathBuf {
     let mut crashed = TemporaryArtifactRegistry::new(create_run_id());
-    let sibling = crashed.stage_file(root, &root.join(destination)).unwrap();
-    std::fs::write(&sibling.path, "partial output").unwrap();
-    // Dropping the registry without Safety Cleanup is what a crash leaves.
-    sibling.path
+    let receipt = crashed
+        .capture_and_stage_file(root, &root.join(destination))
+        .unwrap();
+    let path = receipt.path().unwrap().to_path_buf();
+    std::fs::write(&path, "partial output").unwrap();
+    // Dropping the receipt and registry without Safety Cleanup is what a crash leaves.
+    path
 }
 
 /// Spec (#492): Apply Preparing recovers a crashed run's leftover staging

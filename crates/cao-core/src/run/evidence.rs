@@ -901,14 +901,10 @@ impl<'a> MutableRunEvidence<'a> {
     pub fn record_safety_cleanup_failure(&mut self, failure: RunFailure) -> Result<(), Error> {
         if self.storage.current_phase() != Some(RunPhase::SafetyCleanup)
             || failure.phase != RunPhase::SafetyCleanup
-            || !matches!(
-                failure.code,
-                RunFailureCode::TemporaryArtifactCleanupFailed
-                    | RunFailureCode::SafetyCleanupServiceFailed
-            )
+            || failure.code != RunFailureCode::TemporaryArtifactCleanupFailed
         {
             return Err(Error::EvidenceInvariant(
-                "Safety Cleanup failures require the cleanup phase and a cleanup failure code",
+                "Safety Cleanup failures require the cleanup phase and TemporaryArtifactCleanupFailed",
             ));
         }
         self.storage.safety_cleanup_failures.push(failure);

@@ -20,9 +20,7 @@ use crate::run::{
     RunDiagnosticCode, RunFailureCode, RunObservationSink, RunOutcome, RunPhase, RunPhaseRecord,
     RunPreparation, RunRequest, TemporaryArtifactRegistry, create_run_id,
 };
-use crate::test_support::{
-    CountingCleanup, Observed, RecordingSink, ScriptedToolset, ToolsetConfiguration,
-};
+use crate::test_support::{Observed, RecordingSink, ScriptedToolset, ToolsetConfiguration};
 
 /// A fresh, empty directory for one scenario under the system temporary
 /// directory: `CARGO_TARGET_TMPDIR` exists only for integration tests.
@@ -59,18 +57,13 @@ fn provider() -> ToolsetConfiguration {
 }
 
 /// Runs `request` with `work` in place of the Toolset's work phases.
-fn execute(
-    request: &RunRequest,
-    cleanup: &mut CountingCleanup,
-    work: impl RunWork,
-) -> OptimizationRunResult {
-    execute_observed(request, cleanup, None, work)
+fn execute(request: &RunRequest, work: impl RunWork) -> OptimizationRunResult {
+    execute_observed(request, None, work)
 }
 
 /// [`execute`], with the run's facts also published to `observations`.
 fn execute_observed(
     request: &RunRequest,
-    cleanup: &mut CountingCleanup,
     observations: Option<&dyn RunObservationSink>,
     work: impl RunWork,
 ) -> OptimizationRunResult {
@@ -78,7 +71,6 @@ fn execute_observed(
     RunExecutor.execute_with_work(
         request,
         RunServices {
-            safety_cleanup: cleanup,
             observations,
             configuration: Some(&provider),
         },
@@ -164,12 +156,10 @@ fn escaped_work_fails_the_run_at_its_phase_and_safety_cleanup_still_removes_its_
     ];
     for (name, fault, detail) in rows {
         let (request, root) = texture_request(&format!("escaped-work-{}", name.replace(' ', "-")));
-        let mut cleanup = CountingCleanup::default();
         let mut staged = None;
         let result = catch_unwind(AssertUnwindSafe(|| {
             execute(
                 &request,
-                &mut cleanup,
                 |preparation, _choices, _toolset, evidence, artifacts, _stop| {
                     staged = Some(discover_and_stage(preparation, evidence, artifacts)?);
                     fault()
@@ -209,7 +199,6 @@ fn escaped_work_fails_the_run_at_its_phase_and_safety_cleanup_still_removes_its_
             ],
             "{name}"
         );
-        assert_eq!(cleanup.passes, 1, "{name}: exactly one Safety Cleanup pass");
         assert!(result.cleanup_failures().is_empty(), "{name}");
         assert_staging_removed(name, &staged.expect("the work staged"), &root);
     }
@@ -223,7 +212,6 @@ fn escaped_work_fails_the_run_at_its_phase_and_safety_cleanup_still_removes_its_
 fn a_diagnostic_retained_before_contained_work_panics_is_published_before_safety_cleanup() {
     let (request, root) = texture_request("diagnostic-before-panic");
     let sink = RecordingSink::default();
-    let mut cleanup = CountingCleanup::default();
     let retained = RunDiagnostic::new(
         RunDiagnosticCode::LinkedEntryExcluded,
         RunPhase::DiscoveringArchives,
@@ -233,7 +221,6 @@ fn a_diagnostic_retained_before_contained_work_panics_is_published_before_safety
     let expected = retained.clone();
     let result = execute_observed(
         &request,
-        &mut cleanup,
         Some(&sink),
         move |_preparation, _choices, _toolset, evidence, _artifacts, _stop| {
             evidence.record_phase(RunPhaseRecord::executed(
@@ -287,13 +274,11 @@ fn a_stop_reporting_backend_cancellation_is_recorded_at_safety_cleanup() {
         ("an ordinary stop", Stop::Halted),
     ] {
         let (request, _root) = texture_request(&format!("stop-{}", name.replace(' ', "-")));
-        let mut cleanup = CountingCleanup::default();
         let provider = provider();
         let stop = CancellationToken::new();
         let result = RunExecutor.execute_with_work(
             &request,
             RunServices {
-                safety_cleanup: &mut cleanup,
                 observations: None,
                 configuration: Some(&provider),
             },
@@ -323,7 +308,11 @@ fn a_stop_reporting_backend_cancellation_is_recorded_at_safety_cleanup() {
             !stop.is_cancelled(),
             "{name}: the caller's token is untouched"
         );
-        assert_eq!(cleanup.passes, 1, "{name}");
+        assert_eq!(
+            result.phases().last().map(RunPhaseRecord::phase),
+            Some(RunPhase::SafetyCleanup),
+            "{name}"
+        );
     }
 }
 
@@ -333,12 +322,10 @@ fn a_stop_reporting_backend_cancellation_is_recorded_at_safety_cleanup() {
 #[test]
 fn an_evidence_invariant_violation_panics_only_after_safety_cleanup() {
     let (request, root) = texture_request("invariant-after-cleanup");
-    let mut cleanup = CountingCleanup::default();
     let mut staged = None;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         execute(
             &request,
-            &mut cleanup,
             |preparation, _choices, _toolset, evidence, artifacts, _stop| {
                 staged = Some(discover_and_stage(preparation, evidence, artifacts)?);
                 // Opening Processing Assets before any Effective Asset Tree
@@ -359,7 +346,6 @@ fn an_evidence_invariant_violation_panics_only_after_safety_cleanup() {
         "{}",
         sealed.violation
     );
-    assert_eq!(cleanup.passes, 1, "Safety Cleanup ran before the panic");
     assert_staging_removed("invariant", &staged.expect("the work staged"), &root);
     let result = &sealed.result;
     assert_eq!(result.outcome(), RunOutcome::Failed);
@@ -372,4 +358,42 @@ fn an_evidence_invariant_violation_panics_only_after_safety_cleanup() {
         result.phases().last().unwrap().phase(),
         RunPhase::SafetyCleanup
     );
+}
+
+#[test]
+fn a_scheduling_failure_records_only_safety_cleanup_and_observes_cancellation() {
+    let token = CancellationToken::new();
+    let cancel_on_cleanup = token.clone();
+    let sink = RecordingSink::with_hook(move |observed| {
+        if matches!(
+            observed,
+            Observed::Phase(record) if record.phase() == RunPhase::SafetyCleanup
+        ) {
+            cancel_on_cleanup.cancel();
+        }
+    });
+    let result =
+        RunExecutor.scheduling_failure("scheduler exhausted", Some(&sink), &token, create_run_id());
+
+    assert_eq!(result.outcome(), RunOutcome::Failed);
+    assert_eq!(result.final_phase(), RunPhase::Preparing);
+    assert!(result.cancellation_observed());
+    assert_eq!(result.phases().len(), 1);
+    assert_eq!(result.phases()[0].phase(), RunPhase::SafetyCleanup);
+    assert_eq!(result.failures().len(), 1);
+    assert_eq!(result.failures()[0].code, RunFailureCode::SchedulingFailed);
+    assert_eq!(result.failures()[0].phase, RunPhase::Preparing);
+    assert_eq!(result.failures()[0].detail, "scheduler exhausted");
+    assert!(result.cleanup_failures().is_empty());
+
+    let observed = sink.observed();
+    assert_eq!(observed.len(), 2);
+    assert!(matches!(
+        &observed[0],
+        Observed::Failure(failure) if failure.code == RunFailureCode::SchedulingFailed
+    ));
+    assert!(matches!(
+        &observed[1],
+        Observed::Phase(record) if record.phase() == RunPhase::SafetyCleanup
+    ));
 }

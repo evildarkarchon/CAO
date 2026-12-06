@@ -53,15 +53,14 @@ use cao_core::run::{
     ArchiveFinalizationChoices, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
     ArchivePrecedence, ArchiveReader, CancellationToken, MeshChoices, MeshLevel, ModSelection,
     MutationKind, OptimizationRunResult, PhaseSkipReason, PublicationPolicy, PublicationState,
-    ResizeRatio, RunConfigurationProvider, RunDiagnosticCode, RunExecutor, RunFailure,
-    RunFailureCode, RunOutcome, RunPhase, RunPhaseRecord, RunPhaseStatus, RunProgress, RunRequest,
-    SafetyCleanupService, SelectedProfile, SourceCleanup, TemporaryArtifactRegistry,
-    TextureChoices, TextureResizeChoice, WorkChoices, create_run_id,
+    ResizeRatio, RunConfigurationProvider, RunDiagnosticCode, RunFailureCode, RunOutcome, RunPhase,
+    RunPhaseRecord, RunPhaseStatus, RunProgress, RunRequest, SelectedProfile, SourceCleanup,
+    TemporaryArtifactRegistry, TextureChoices, TextureResizeChoice, WorkChoices,
 };
 use cao_core::test_support::{
-    CallbackConfiguration, CountingCleanup, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe,
-    Observed, RecordingSink, ScriptedCleanup, ScriptedToolset, ToolsetConfiguration, entry,
-    execute_run, sse_capabilities, sse_profile, write_archive,
+    CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
+    RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, sse_capabilities,
+    sse_profile, write_archive,
 };
 use common::{
     canonical, no_work_request, request, scratch_dir, test_configuration,
@@ -76,21 +75,32 @@ const SHARE_WRITE_DELETE: u32 = 0x2 | 0x4;
 /// work runs only through the Run Toolset `configuration` returns.
 fn execute(
     request: &RunRequest,
-    cleanup: &mut CountingCleanup,
     configuration: Option<&dyn RunConfigurationProvider>,
     stop: &CancellationToken,
 ) -> OptimizationRunResult {
-    execute_run(request, cleanup, None, configuration, stop)
+    execute_run(request, None, configuration, stop)
+}
+
+/// Asserts that `SafetyCleanup` was recorded exactly once as the final phase
+/// with `Executed` status.
+fn assert_safety_cleanup_executed(result: &OptimizationRunResult, context: &str) {
+    let cleanup_count = result
+        .phases()
+        .iter()
+        .filter(|record| record.phase() == RunPhase::SafetyCleanup)
+        .count();
+    assert_eq!(cleanup_count, 1, "{context}: one Safety Cleanup phase");
+    let last = result.phases().last().unwrap();
+    assert_eq!(
+        (last.phase(), last.status()),
+        (RunPhase::SafetyCleanup, RunPhaseStatus::Executed),
+        "{context}"
+    );
 }
 
 /// The temporary a scripted port staged under the run's Temporary Ownership,
 /// shared between a scenario and its scripts so the scenario can prove
 /// Safety Cleanup removed it.
-///
-/// It stands in for the temporary C++ `ControlledAssetWork` staged before
-/// any Asset ran; a Toolset lends the registry only to its work, so a
-/// scenario stages from its scripted Asset attempts. Core's real Archive work
-/// stages its own files instead; see [`StagedArchiveWork`].
 #[derive(Clone, Default)]
 struct StagedTemporary(Arc<Mutex<Option<PathBuf>>>);
 
@@ -102,11 +112,12 @@ impl StagedTemporary {
         if staged.is_some() {
             return;
         }
-        let file = artifacts
-            .stage_file(root, &root.join("temporary.dds"))
+        let receipt = artifacts
+            .capture_and_stage_file(root, &root.join("temporary.dds"))
             .expect("the scenario's temporary is staged");
-        std::fs::write(&file.path, "temporary").unwrap();
-        *staged = Some(file.path);
+        let path = receipt.path().unwrap().to_path_buf();
+        std::fs::write(&path, "temporary").unwrap();
+        *staged = Some(path);
     }
 
     /// The staged temporary, if a script staged one.
@@ -118,6 +129,44 @@ impl StagedTemporary {
     fn assert_removed(&self) {
         let staged = self.path().expect("a port staged a temporary");
         assert!(!staged.exists(), "{} survived the run", staged.display());
+    }
+}
+
+/// Stages a durable temporary sibling and holds an open handle without delete
+/// sharing so Safety Cleanup records a real `TemporaryArtifactCleanupFailed`.
+#[derive(Clone, Default)]
+struct LockedTemporary(Arc<Mutex<Option<(PathBuf, std::fs::File)>>>);
+
+impl LockedTemporary {
+    /// Stages `temporary.dds` beside `root` and keeps it open without delete
+    /// sharing until this guard is dropped.
+    fn stage_locked(&self, root: &Path, artifacts: &mut TemporaryArtifactRegistry) {
+        let mut locked = self.0.lock().unwrap();
+        if locked.is_some() {
+            return;
+        }
+        let receipt = artifacts
+            .capture_and_stage_file(root, &root.join("temporary.dds"))
+            .expect("the scenario's temporary is staged");
+        let path = receipt.path().unwrap().to_path_buf();
+        std::fs::write(&path, "temporary").unwrap();
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("holds the staged temporary open without delete sharing");
+        *locked = Some((path, handle));
+    }
+
+    /// The staged temporary path that could not be removed during Safety Cleanup.
+    fn path(&self) -> PathBuf {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("a port staged a locked temporary")
+            .0
+            .clone()
     }
 }
 
@@ -177,10 +226,8 @@ fn a_no_work_run_traverses_every_phase_skipping_work_for_the_one_known_reason() 
             no_work_request().mod_selection().clone(),
             Vec::new(),
         );
-        let mut cleanup = CountingCleanup::default();
         let result = execute(
             &request,
-            &mut cleanup,
             Some(&*test_configuration()),
             &CancellationToken::new(),
         );
@@ -242,7 +289,6 @@ fn a_dry_run_asking_only_for_archive_work_plans_both_archive_phases() {
 
     let result = execute(
         &request,
-        &mut CountingCleanup::default(),
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -327,17 +373,10 @@ fn safety_cleanup_runs_exactly_once_on_every_terminal_path() {
         ),
     ];
     for (name, request, configuration, stop, outcome) in paths {
-        let mut cleanup = CountingCleanup::default();
-        let result = execute(&request, &mut cleanup, Some(configuration), &stop);
+        let result = execute(&request, Some(configuration), &stop);
 
         assert_eq!(result.outcome(), outcome, "{name}");
-        assert_eq!(cleanup.passes, 1, "{name}: one cleanup pass");
-        let last = result.phases().last().unwrap();
-        assert_eq!(
-            (last.phase(), last.status()),
-            (RunPhase::SafetyCleanup, RunPhaseStatus::Executed),
-            "{name}"
-        );
+        assert_safety_cleanup_executed(&result, name);
     }
 }
 
@@ -350,10 +389,8 @@ fn a_configuration_loading_failure_fails_preparing_with_its_detail() {
             "profile.ini is unreadable".to_owned(),
         ))
     }));
-    let mut cleanup = CountingCleanup::default();
     let result = execute(
         &no_work_request(),
-        &mut cleanup,
         Some(&provider),
         &CancellationToken::new(),
     );
@@ -372,14 +409,12 @@ fn a_configuration_loading_failure_fails_preparing_with_its_detail() {
     );
 }
 
-/// A panicking provider fails Preparing the way a throwing one did in C++.
+/// A panicking configuration provider fails Preparing with ConfigurationLoadingFailed.
 #[test]
 fn a_panicking_configuration_provider_fails_preparing() {
     let provider = CallbackConfiguration(Box::new(|_| panic!("the provider exploded")));
-    let mut cleanup = CountingCleanup::default();
     let result = execute(
         &no_work_request(),
-        &mut cleanup,
         Some(&provider),
         &CancellationToken::new(),
     );
@@ -394,19 +429,13 @@ fn a_panicking_configuration_provider_fails_preparing() {
             .detail
             .contains("the provider exploded")
     );
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "panicking provider");
 }
 
 /// A run without a configuration provider fails Preparing, not its start.
 #[test]
 fn a_missing_configuration_provider_fails_preparing() {
-    let mut cleanup = CountingCleanup::default();
-    let result = execute(
-        &no_work_request(),
-        &mut cleanup,
-        None,
-        &CancellationToken::new(),
-    );
+    let result = execute(&no_work_request(), None, &CancellationToken::new());
 
     assert_eq!(result.outcome(), RunOutcome::Failed);
     assert_eq!(
@@ -430,13 +459,7 @@ fn a_request_contradicting_the_profile_fails_preparing_with_every_conflict() {
         &root,
         &[RequestedWork::StandardMeshOptimization],
     );
-    let mut cleanup = CountingCleanup::default();
-    let result = execute(
-        &request,
-        &mut cleanup,
-        Some(&provider),
-        &CancellationToken::new(),
-    );
+    let result = execute(&request, Some(&provider), &CancellationToken::new());
 
     assert_eq!(result.outcome(), RunOutcome::Failed);
     let failure = &result.failures()[0];
@@ -463,10 +486,8 @@ fn a_selection_that_is_not_an_existing_directory_fails_preparing() {
             ModSelection::SingleModRoot(selection),
             Vec::new(),
         );
-        let mut cleanup = CountingCleanup::default();
         let result = execute(
             &request,
-            &mut cleanup,
             Some(&*test_configuration()),
             &CancellationToken::new(),
         );
@@ -491,10 +512,8 @@ fn a_filesystem_root_cannot_be_a_mod_root() {
             ModSelection::SingleModRoot(selection.clone()),
             Vec::new(),
         );
-        let mut cleanup = CountingCleanup::default();
         let result = execute(
             &request,
-            &mut cleanup,
             Some(&*test_configuration()),
             &CancellationToken::new(),
         );
@@ -511,7 +530,7 @@ fn a_filesystem_root_cannot_be_a_mod_root() {
             RunFailureCode::ModSelectionResolutionFailed
         );
         assert!(result.preparation().is_none());
-        assert_eq!(cleanup.passes, 1);
+        assert_safety_cleanup_executed(&result, "filesystem root");
     }
 }
 
@@ -527,8 +546,7 @@ fn cancellation_during_preparing_publishes_no_preparation() {
             Ok(sse_profile())
         }))
     };
-    let mut cleanup = CountingCleanup::default();
-    let result = execute(&no_work_request(), &mut cleanup, Some(&cancelling), &token);
+    let result = execute(&no_work_request(), Some(&cancelling), &token);
 
     assert_eq!(result.outcome(), RunOutcome::Cancelled);
     assert!(result.cancellation_observed());
@@ -539,72 +557,82 @@ fn cancellation_during_preparing_publishes_no_preparation() {
         .map(|record| record.phase())
         .collect();
     assert_eq!(phases, [RunPhase::Preparing, RunPhase::SafetyCleanup]);
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "cancel during preparing");
 }
 
-/// Origin: RunExecutorTests::cleanupFailuresPreserveThePrimaryOutcome and
-/// cleanupServiceExceptionsAreTerminal.
+/// A real unremovable durable temporary artifact during Safety Cleanup ends
+/// the run as Completed With Failures and is retained only in cleanup failures.
 #[test]
-fn cleanup_failures_complete_with_failures_but_a_failed_cleanup_service_is_fatal() {
-    let artifact_failure = RunFailure::new(
-        RunFailureCode::TemporaryArtifactCleanupFailed,
-        RunPhase::SafetyCleanup,
-        "a temporary file is still locked",
-    );
-    let mut cleanup = CountingCleanup {
-        failures: vec![artifact_failure.clone()],
-        ..CountingCleanup::default()
-    };
+fn cleanup_failures_complete_with_failures() {
+    let root = mod_root("cleanup-failure-cwf", &["textures/a.dds"]);
+    let locked = LockedTemporary::default();
+    let toolset = Arc::new(ScriptedToolset::default().with_assets({
+        let locked = locked.clone();
+        move |_, mod_root, artifacts| {
+            locked.stage_locked(mod_root, artifacts);
+            Ok(AssetExecutionResult::success(CompletedMutation::None))
+        }
+    }));
+
     let result = execute(
-        &no_work_request(),
-        &mut cleanup,
-        Some(&*test_configuration()),
+        &request(
+            ExecutionMode::Apply,
+            &root,
+            &[RequestedWork::NativeTextureOptimization],
+        ),
+        Some(&ToolsetConfiguration::sse(toolset)),
         &CancellationToken::new(),
     );
+
     assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
-    assert_eq!(result.cleanup_failures(), [artifact_failure]);
+    assert_eq!(result.cleanup_failures().len(), 1);
+    let failure = &result.cleanup_failures()[0];
+    assert_eq!(failure.code, RunFailureCode::TemporaryArtifactCleanupFailed);
+    assert_eq!(failure.phase, RunPhase::SafetyCleanup);
+    assert_eq!(failure.path, locked.path());
     assert!(
         result.failures().is_empty(),
         "cleanup failures are not Run Failures"
     );
-
-    let mut broken = CountingCleanup {
-        service_error: Some("the registry is gone".to_owned()),
-        ..CountingCleanup::default()
-    };
-    let result = execute(
-        &no_work_request(),
-        &mut broken,
-        Some(&*test_configuration()),
-        &CancellationToken::new(),
-    );
-    assert_eq!(result.outcome(), RunOutcome::Failed);
-    assert_eq!(
-        result.cleanup_failures()[0].code,
-        RunFailureCode::SafetyCleanupServiceFailed
-    );
+    assert_safety_cleanup_executed(&result, "cleanup failure");
 }
 
-/// Origin: RunExecutorTests::cleanupExceptionsPreserveCancellation.
+/// Cancellation wins over per-artifact Safety Cleanup failures while retaining
+/// the cleanup failure in Run Evidence.
 #[test]
 fn cancellation_wins_over_cleanup_failures() {
+    let root = mod_root("cleanup-failure-cancelled", &["textures/a.dds"]);
     let token = CancellationToken::new();
-    token.cancel();
-    let mut cleanup = CountingCleanup {
-        failures: vec![RunFailure::new(
-            RunFailureCode::TemporaryArtifactCleanupFailed,
-            RunPhase::SafetyCleanup,
-            "locked",
-        )],
-        ..CountingCleanup::default()
-    };
+    let locked = LockedTemporary::default();
+    let toolset = Arc::new(ScriptedToolset::default().with_assets({
+        let (locked, token) = (locked.clone(), token.clone());
+        move |_, mod_root, artifacts| {
+            locked.stage_locked(mod_root, artifacts);
+            token.cancel();
+            Ok(AssetExecutionResult::success(CompletedMutation::None))
+        }
+    }));
+
     let result = execute(
-        &no_work_request(),
-        &mut cleanup,
-        Some(&*test_configuration()),
+        &request(
+            ExecutionMode::Apply,
+            &root,
+            &[RequestedWork::NativeTextureOptimization],
+        ),
+        Some(&ToolsetConfiguration::sse(toolset)),
         &token,
     );
+
     assert_eq!(result.outcome(), RunOutcome::Cancelled);
+    assert!(result.cancellation_observed());
+    assert_eq!(result.cleanup_failures().len(), 1);
+    assert_eq!(
+        result.cleanup_failures()[0].code,
+        RunFailureCode::TemporaryArtifactCleanupFailed
+    );
+    assert_eq!(result.cleanup_failures()[0].path, locked.path());
+    assert!(result.failures().is_empty());
+    assert_safety_cleanup_executed(&result, "cancelled with cleanup failure");
 }
 
 /// Origin: RunExecutorTests::cancellationAfterAtomicAssetAttempt (cancellation
@@ -631,10 +659,8 @@ fn cancelling_between_assets_keeps_committed_mutations_and_cleans_up() {
         &root,
         &[RequestedWork::NativeTextureOptimization],
     );
-    let mut cleanup = CountingCleanup::default();
     let result = execute(
         &request,
-        &mut cleanup,
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &token,
     );
@@ -653,58 +679,11 @@ fn cancelling_between_assets_keeps_committed_mutations_and_cleans_up() {
         (summaries[0].committed, summaries[0].partial_or_unknown),
         (1, 0)
     );
-    assert_eq!(cleanup.passes, 1);
-    assert_eq!(
-        result.phases().last().unwrap().phase(),
-        RunPhase::SafetyCleanup
-    );
+    assert_safety_cleanup_executed(&result, "cancel between assets");
     assert!(
         result.phase(RunPhase::ArchiveFinalization).is_none(),
         "nothing is invented after the stop"
     );
-}
-
-/// Origin: RunExecutorTests::schedulingFailureRetainsOrderedCleanupEvidence.
-#[test]
-fn a_scheduling_failure_records_only_safety_cleanup() {
-    let token = CancellationToken::new();
-    let cleanup_failure = |detail| {
-        RunFailure::new(
-            RunFailureCode::TemporaryArtifactCleanupFailed,
-            RunPhase::SafetyCleanup,
-            detail,
-        )
-    };
-    let mut cleanup = ScriptedCleanup {
-        cancels: Some(token.clone()),
-        failures: vec![
-            cleanup_failure("first artifact"),
-            cleanup_failure("second artifact"),
-        ],
-        ..ScriptedCleanup::default()
-    };
-    let result = RunExecutor.scheduling_failure(
-        "scheduler exhausted",
-        &mut cleanup,
-        None,
-        &token,
-        create_run_id(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Failed);
-    assert_eq!(result.final_phase(), RunPhase::Preparing);
-    assert!(result.cancellation_observed());
-    assert_eq!(result.phases().len(), 1);
-    assert_eq!(result.phases()[0].phase(), RunPhase::SafetyCleanup);
-    assert_eq!(result.failures().len(), 1);
-    assert_eq!(result.failures()[0].code, RunFailureCode::SchedulingFailed);
-    let details: Vec<_> = result
-        .cleanup_failures()
-        .iter()
-        .map(|failure| failure.detail.as_str())
-        .collect();
-    assert_eq!(details, ["first artifact", "second artifact"]);
-    assert_eq!(cleanup.passes, 1);
 }
 
 /// Origin: RunExecutorTests::requestedWorkIsADeduplicatedClosedSetInEnumerationOrder.
@@ -797,11 +776,9 @@ fn processing_and_evidence_share_the_canonical_mod_root() {
             vec![RequestedWork::NativeTextureOptimization],
         );
         let toolset = Arc::new(ScriptedToolset::default());
-        let mut cleanup = CountingCleanup::default();
 
         let result = execute(
             &request,
-            &mut cleanup,
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &CancellationToken::new(),
         );
@@ -817,7 +794,7 @@ fn processing_and_evidence_share_the_canonical_mod_root() {
                 "{row}"
             );
         }
-        assert_eq!(cleanup.passes, 1, "{row}");
+        assert_safety_cleanup_executed(&result, row);
     }
 }
 
@@ -876,13 +853,10 @@ fn a_removed_conversion_keeps_its_attempt_after_a_later_interruption() {
                 RequestedWork::ArchiveCreation,
             ],
         );
-        let mut cleanup = CountingCleanup::default();
-
         // The profile's Conversion Preference turns the requested native
         // Texture work into conversion of the TGA.
         let result = execute(
             &request,
-            &mut cleanup,
             Some(&*common::converting_configuration(Arc::clone(&toolset))),
             &token,
         );
@@ -915,7 +889,7 @@ fn a_removed_conversion_keeps_its_attempt_after_a_later_interruption() {
             );
             assert!(!finalization.safe_to_continue, "{row}");
         }
-        assert_eq!(cleanup.passes, 1, "{row}");
+        assert_safety_cleanup_executed(&result, row);
         staged.assert_removed();
         let attempts = result.asset_attempts();
         assert_eq!(attempts.len(), 1, "{row}");
@@ -998,11 +972,8 @@ fn an_asset_retargeted_after_discovery_is_attributed_to_the_root_containing_it()
             ModSelection::ChildModRoots(mods.clone()),
             vec![RequestedWork::NativeTextureOptimization],
         );
-        let mut cleanup = CountingCleanup::default();
-
         let result = execute_run(
             &request,
-            &mut cleanup,
             Some(&sink),
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &CancellationToken::new(),
@@ -1028,7 +999,7 @@ fn an_asset_retargeted_after_discovery_is_attributed_to_the_root_containing_it()
             assert_eq!(attempt.mod_root, second, "{row}");
         }
         assert_eq!(read(&target.join("asset.dds")), "target bytes", "{row}");
-        assert_eq!(cleanup.passes, 1, "{row}");
+        assert_safety_cleanup_executed(&result, row);
     }
 }
 
@@ -1062,11 +1033,8 @@ fn applicable_work_reports_its_phases_whether_or_not_there_is_anything_to_do() {
                 RequestedWork::ArchiveExtraction,
             ],
         );
-        let mut cleanup = CountingCleanup::default();
-
         let result = execute(
             &request,
-            &mut cleanup,
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &CancellationToken::new(),
         );
@@ -1084,7 +1052,7 @@ fn applicable_work_reports_its_phases_whether_or_not_there_is_anything_to_do() {
         assert!(result.mutation_summaries().is_empty(), "{row}");
         // Nothing to do stages nothing, in either mode.
         assert!(!root.join(".cao-staging").exists(), "{row}");
-        assert_eq!(cleanup.passes, 1, "{row}");
+        assert_safety_cleanup_executed(&result, row);
         assert!(result.routing_ledger().is_some(), "{row}");
         assert_eq!(
             result.phase(RunPhase::ProcessingAssets),
@@ -1175,8 +1143,6 @@ fn each_work_phase_is_published_before_its_work_starts() {
             Ok(AssetExecutionResult::success(CompletedMutation::None))
         }),
     );
-    let mut cleanup = CountingCleanup::default();
-
     let result = execute_run(
         &request(
             ExecutionMode::Apply,
@@ -1186,7 +1152,6 @@ fn each_work_phase_is_published_before_its_work_starts() {
                 RequestedWork::ArchiveCreation,
             ],
         ),
-        &mut cleanup,
         Some(&sink),
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &CancellationToken::new(),
@@ -1226,16 +1191,14 @@ fn a_preparing_diagnostic_survives_work_without_an_observer() {
         vec![RequestedWork::NativeTextureOptimization],
     );
     let toolset = Arc::new(ScriptedToolset::default());
-    let mut cleanup = CountingCleanup::default();
 
     let result = execute(
         &request,
-        &mut cleanup,
         Some(&ignoring(&["ignored"], &toolset)),
         &CancellationToken::new(),
     );
 
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "preparing diagnostic");
     assert_eq!(result.outcome(), RunOutcome::Succeeded);
     assert!(result.routing_ledger().is_some());
     assert_eq!(result.diagnostics().len(), 1);
@@ -1311,11 +1274,8 @@ fn a_discovery_diagnostic_follows_the_attempt_and_can_cancel_finalization() {
             ModSelection::ChildModRoots(mods.clone()),
             vec![RequestedWork::NativeTextureOptimization],
         );
-        let mut cleanup = CountingCleanup::default();
-
         let result = execute_run(
             &request,
-            &mut cleanup,
             Some(&sink),
             Some(&ignoring(&["ignored"], &toolset)),
             &token,
@@ -1354,7 +1314,7 @@ fn a_discovery_diagnostic_follows_the_attempt_and_can_cancel_finalization() {
             "{row}"
         );
         assert!(result.failures().is_empty(), "{row}");
-        assert_eq!(cleanup.passes, 1, "{row}");
+        assert_safety_cleanup_executed(&result, row);
         staged.assert_removed();
     }
 }
@@ -1401,15 +1361,12 @@ fn a_panicking_progress_observer_keeps_the_failed_attempt() {
                 ))
             }
         }));
-        let mut cleanup = CountingCleanup::default();
-
         let result = execute_run(
             &request(
                 ExecutionMode::Apply,
                 &root,
                 &[RequestedWork::NativeTextureOptimization],
             ),
-            &mut cleanup,
             Some(&sink),
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &token,
@@ -1444,7 +1401,7 @@ fn a_panicking_progress_observer_keeps_the_failed_attempt() {
             "{row}"
         );
         assert_eq!(result.archive_finalization().is_some(), !cancels, "{row}");
-        assert_eq!(cleanup.passes, 1, "{row}");
+        assert_safety_cleanup_executed(&result, row);
         staged.assert_removed();
         assert_eq!(read(&root.join("asset.dds")), "original", "{row}");
     }
@@ -1473,7 +1430,6 @@ fn folders_an_optimized_and_packed_asset_leaves_empty_are_pruned() {
             Ok(AssetExecutionResult::success(CompletedMutation::Committed))
         }),
     );
-    let mut cleanup = CountingCleanup::default();
     let result = execute(
         &request(
             ExecutionMode::Apply,
@@ -1483,7 +1439,6 @@ fn folders_an_optimized_and_packed_asset_leaves_empty_are_pruned() {
                 RequestedWork::ArchiveCreation,
             ],
         ),
-        &mut cleanup,
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &CancellationToken::new(),
     );
@@ -1551,7 +1506,6 @@ fn mixed_asset_evidence_outlives_every_service() {
                 })
             }
         }));
-        let mut cleanup = CountingCleanup::default();
         let result = execute(
             &request(
                 ExecutionMode::Apply,
@@ -1561,11 +1515,10 @@ fn mixed_asset_evidence_outlives_every_service() {
                     RequestedWork::ArchiveCreation,
                 ],
             ),
-            &mut cleanup,
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &CancellationToken::new(),
         );
-        assert_eq!(cleanup.passes, 1);
+        assert_safety_cleanup_executed(&result, "mixed evidence");
         staged.assert_removed();
         (result, toolset.writer.writes())
     };
@@ -1705,14 +1658,12 @@ fn a_cancelled_finalization_keeps_its_committed_output() {
         writer: Arc::new(writer),
         ..ScriptedToolset::default()
     });
-    let mut cleanup = CountingCleanup::default();
     let result = execute(
         &request(
             ExecutionMode::Apply,
             &root,
             &[RequestedWork::ArchiveCreation],
         ),
-        &mut cleanup,
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &token,
     );
@@ -1722,7 +1673,7 @@ fn a_cancelled_finalization_keeps_its_committed_output() {
         1,
         "the second is never written"
     );
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "cancelled finalization");
     assert_eq!(result.outcome(), RunOutcome::Cancelled);
     assert_eq!(result.final_phase(), RunPhase::ArchiveFinalization);
     assert!(result.cancellation_observed());
@@ -1789,14 +1740,12 @@ fn a_committed_archive_without_its_loading_plugin_fails_the_run() {
         })),
         ..ScriptedToolset::default()
     });
-    let mut cleanup = CountingCleanup::default();
     let result = execute(
         &request(
             ExecutionMode::Apply,
             &root,
             &[RequestedWork::ArchiveCreation],
         ),
-        &mut cleanup,
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &CancellationToken::new(),
     );
@@ -1848,15 +1797,12 @@ fn an_unsafe_attempt_cancelled_mid_flight_fails_and_leaves_pending_work_untouche
             .with_safe_to_continue(false))
         }
     }));
-    let mut cleanup = CountingCleanup::default();
-
     let result = execute(
         &request(
             ExecutionMode::Apply,
             &root,
             &[RequestedWork::NativeTextureOptimization],
         ),
-        &mut cleanup,
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &token,
     );
@@ -1879,7 +1825,7 @@ fn an_unsafe_attempt_cancelled_mid_flight_fails_and_leaves_pending_work_untouche
         Some(RunProgress::determinate(2, 0, 1))
     );
     assert!(result.phase(RunPhase::ArchiveFinalization).is_none());
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "unsafe cancelled attempt");
     staged.assert_removed();
     assert_eq!(read(&root.join("a.dds")), "finished atomic attempt");
     assert_eq!(read(&root.join("b.dds")), "unattempted");
@@ -1906,8 +1852,6 @@ fn a_discovery_diagnostic_survives_a_failure_later_in_discovery() {
         volume_probe: Arc::new(FakeVolumeProbe::default().with_capacity(|_| Some(0))),
         ..ScriptedToolset::default()
     });
-    let mut cleanup = CountingCleanup::default();
-
     let result = execute(
         &request(
             ExecutionMode::Apply,
@@ -1917,7 +1861,6 @@ fn a_discovery_diagnostic_survives_a_failure_later_in_discovery() {
                 RequestedWork::ArchiveExtraction,
             ],
         ),
-        &mut cleanup,
         Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
         &CancellationToken::new(),
     );
@@ -1942,7 +1885,7 @@ fn a_discovery_diagnostic_survives_a_failure_later_in_discovery() {
     assert!(result.archive_extraction_attempts().is_empty());
     assert!(root.join("content.bsa").exists(), "nothing is extracted");
     assert!(result.phase(RunPhase::ArchiveFinalization).is_none());
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "discovery diagnostic survives failure");
 }
 
 /// Origin: RunExecutorTests::workPreparationFailurePreservesStaleArtifacts.
@@ -1960,15 +1903,12 @@ fn a_failing_work_configuration_leaves_stale_staging_untouched() {
             "FilesToNotPack.txt is unreadable".to_owned(),
         ))
     }));
-    let mut cleanup = CountingCleanup::default();
-
     let result = execute(
         &request(
             ExecutionMode::Apply,
             &root,
             &[RequestedWork::NativeTextureOptimization],
         ),
-        &mut cleanup,
         Some(&provider),
         &CancellationToken::new(),
     );
@@ -1985,7 +1925,7 @@ fn a_failing_work_configuration_leaves_stale_staging_untouched() {
     );
     assert!(result.preparation().is_none());
     assert_eq!(read(&leftover), "partial output");
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "failing work configuration");
 }
 
 /// Origin: RunExecutorTests::workArtifactsShareRecoveryAndAreCleanedAfterFailure
@@ -2025,7 +1965,6 @@ fn recovered_and_run_owned_staging_are_cleaned_even_after_a_later_failure() {
             }
         });
         let toolset = Arc::new(toolset);
-        let mut cleanup = CountingCleanup::default();
         // Archive creation gives the failure row an output to pack.
         let work: &[RequestedWork] = if fails {
             &[
@@ -2038,7 +1977,6 @@ fn recovered_and_run_owned_staging_are_cleaned_even_after_a_later_failure() {
 
         let result = execute(
             &request(ExecutionMode::Apply, &root, work),
-            &mut cleanup,
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &CancellationToken::new(),
         );
@@ -2086,30 +2024,28 @@ fn recovered_and_run_owned_staging_are_cleaned_even_after_a_later_failure() {
             "committed asset",
             "{row}"
         );
-        assert_eq!(cleanup.passes, 1, "{row}");
+        assert_safety_cleanup_executed(&result, row);
         assert!(result.cleanup_failures().is_empty(), "{row}");
-        assert_eq!(
-            result.phases().last().unwrap().phase(),
-            RunPhase::SafetyCleanup
-        );
     }
 }
 
-/// Origin: RunExecutorTests::fatalFailureRetainsConcurrentCancellation.
+/// A fatal Preparing failure stays Failed when cancellation arrives during
+/// Safety Cleanup and retains the cancellation observation.
 #[test]
 fn a_fatal_preparing_failure_stays_failed_when_cleanup_cancels() {
     let token = CancellationToken::new();
-    let mut cleanup = ScriptedCleanup {
-        cancels: Some(token.clone()),
-        failures: vec![RunFailure::new(
-            RunFailureCode::TemporaryArtifactCleanupFailed,
-            RunPhase::SafetyCleanup,
-            "retained temporary artifact",
-        )],
-        ..ScriptedCleanup::default()
-    };
+    let sink = RecordingSink::with_hook({
+        let token = token.clone();
+        move |observed| {
+            if let Observed::Phase(record) = observed
+                && record.phase() == RunPhase::SafetyCleanup
+            {
+                token.cancel();
+            }
+        }
+    });
 
-    let result = execute_run(&no_work_request(), &mut cleanup, None, None, &token);
+    let result = execute_run(&no_work_request(), Some(&sink), None, &token);
 
     assert_eq!(result.outcome(), RunOutcome::Failed);
     assert!(result.cancellation_observed());
@@ -2118,74 +2054,8 @@ fn a_fatal_preparing_failure_stays_failed_when_cleanup_cancels() {
         result.failures()[0].code,
         RunFailureCode::ConfigurationLoadingFailed
     );
-    assert_eq!(result.cleanup_failures().len(), 1);
-    assert_eq!(
-        result.cleanup_failures()[0].detail,
-        "retained temporary artifact"
-    );
-}
-
-/// Origin: RunExecutorTests::cleanupExceptionsPreserveCancellation. A
-/// panicking cleanup service that also cancels is a secondary cleanup
-/// failure, whether cancellation came before cleanup or during it.
-#[test]
-fn a_panicking_cleanup_service_never_replaces_cancellation() {
-    for cancel_before in [false, true] {
-        let token = CancellationToken::new();
-        if cancel_before {
-            token.cancel();
-        }
-        let mut cleanup = ScriptedCleanup {
-            cancels: Some(token.clone()),
-            panics: true,
-            ..ScriptedCleanup::default()
-        };
-
-        let result = execute_run(
-            &no_work_request(),
-            &mut cleanup,
-            None,
-            Some(&*test_configuration()),
-            &token,
-        );
-
-        assert_eq!(result.outcome(), RunOutcome::Cancelled, "{cancel_before}");
-        assert!(result.cancellation_observed());
-        assert_eq!(cleanup.passes, 1);
-        assert!(result.failures().is_empty());
-        assert_eq!(result.cleanup_failures().len(), 1);
-        assert_eq!(
-            result.cleanup_failures()[0].code,
-            RunFailureCode::SafetyCleanupServiceFailed
-        );
-    }
-}
-
-/// Origin: RunExecutorTests::cleanupServiceExceptionsAreTerminal (the
-/// non-standard exception, a panic here).
-#[test]
-fn a_panicking_cleanup_service_fails_the_run() {
-    let mut cleanup = ScriptedCleanup {
-        panics: true,
-        ..ScriptedCleanup::default()
-    };
-
-    let result = execute_run(
-        &no_work_request(),
-        &mut cleanup,
-        None,
-        Some(&*test_configuration()),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Failed);
-    assert_eq!(cleanup.passes, 1);
-    assert!(result.failures().is_empty());
-    assert_eq!(result.cleanup_failures().len(), 1);
-    assert_eq!(
-        result.cleanup_failures()[0].code,
-        RunFailureCode::SafetyCleanupServiceFailed
-    );
+    assert!(result.cleanup_failures().is_empty());
+    assert_safety_cleanup_executed(&result, "fatal preparing with cancel during cleanup");
 }
 
 /// The work fact one row of the terminal precedence table establishes.
@@ -2217,35 +2087,42 @@ fn terminal_precedence_classifies_each_outcome_and_keeps_every_fact() {
         (WorkFact::ContainedFailure, true, true, Cancelled),
         (WorkFact::UnsafeMutation, true, true, Failed),
     ];
-    let root = mod_root("terminal-precedence", &["textures/a.dds"]);
-    for (fact, cleanup_fails, cancelled, expected) in table {
+    for (index, (fact, cleanup_fails, cancelled, expected)) in table.into_iter().enumerate() {
         let case = format!("{fact:?}, cleanup failure {cleanup_fails}, cancelled {cancelled}");
+        let root = mod_root(&format!("terminal-precedence-{index}"), &["textures/a.dds"]);
         let token = CancellationToken::new();
-        let toolset = Arc::new(ScriptedToolset::default().with_assets(move |_, _, _| {
-            Ok(match fact {
-                WorkFact::ContainedFailure => {
-                    AssetExecutionResult::failed(AssetExecutionFailure::LoadFailed, "contained")
+        let locked = LockedTemporary::default();
+        let toolset = Arc::new(ScriptedToolset::default().with_assets({
+            let locked = locked.clone();
+            move |_, mod_root, artifacts| {
+                if cleanup_fails {
+                    locked.stage_locked(mod_root, artifacts);
                 }
-                WorkFact::UnsafeMutation => {
-                    AssetExecutionResult::failed(AssetExecutionFailure::CommitFailed, "unknown")
-                        .with_mutation(MutationState::PartialOrUnknown)
-                }
-                WorkFact::Succeeded => AssetExecutionResult::success(CompletedMutation::None),
-            })
+                Ok(match fact {
+                    WorkFact::ContainedFailure => {
+                        AssetExecutionResult::failed(AssetExecutionFailure::LoadFailed, "contained")
+                    }
+                    WorkFact::UnsafeMutation => {
+                        AssetExecutionResult::failed(AssetExecutionFailure::CommitFailed, "unknown")
+                            .with_mutation(MutationState::PartialOrUnknown)
+                    }
+                    WorkFact::Succeeded => AssetExecutionResult::success(CompletedMutation::None),
+                })
+            }
         }));
-        let mut cleanup = ScriptedCleanup {
-            cancels: cancelled.then(|| token.clone()),
-            failures: if cleanup_fails {
-                vec![RunFailure::new(
-                    RunFailureCode::TemporaryArtifactCleanupFailed,
-                    RunPhase::SafetyCleanup,
-                    "retained artifact",
-                )]
-            } else {
-                Vec::new()
-            },
-            ..ScriptedCleanup::default()
-        };
+        let sink = RecordingSink::with_hook({
+            let token = token.clone();
+            move |observed| {
+                if cancelled
+                    && matches!(
+                        observed,
+                        Observed::Phase(record) if record.phase() == RunPhase::SafetyCleanup
+                    )
+                {
+                    token.cancel();
+                }
+            }
+        });
 
         let result = execute_run(
             &request(
@@ -2253,8 +2130,7 @@ fn terminal_precedence_classifies_each_outcome_and_keeps_every_fact() {
                 &root,
                 &[RequestedWork::NativeTextureOptimization],
             ),
-            &mut cleanup,
-            None,
+            Some(&sink),
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &token,
         );
@@ -2267,7 +2143,12 @@ fn terminal_precedence_classifies_each_outcome_and_keeps_every_fact() {
             "{case}"
         );
         if cleanup_fails {
-            assert_eq!(result.cleanup_failures()[0].detail, "retained artifact");
+            assert_eq!(
+                result.cleanup_failures()[0].code,
+                RunFailureCode::TemporaryArtifactCleanupFailed,
+                "{case}"
+            );
+            assert_eq!(result.cleanup_failures()[0].path, locked.path(), "{case}");
         }
         assert_eq!(result.asset_attempts().len(), 1, "{case}");
         assert_eq!(
@@ -2294,11 +2175,9 @@ fn a_failed_staging_recovery_still_performs_safety_cleanup() {
     let mut permissions = std::fs::metadata(&leftover).unwrap().permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(&leftover, permissions.clone()).unwrap();
-    let mut cleanup = CountingCleanup::default();
 
     let result = execute(
         &request(ExecutionMode::Apply, &root, &[]),
-        &mut cleanup,
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -2315,7 +2194,7 @@ fn a_failed_staging_recovery_still_performs_safety_cleanup() {
         RunFailureCode::StagingRecoveryFailed
     );
     assert_eq!(result.failures()[0].path, leftover);
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "failed staging recovery");
     assert_eq!(read(&leftover), "partial output");
 }
 
@@ -2333,7 +2212,6 @@ fn active_staging_blocks_apply_until_its_owner_exits() {
 
     let blocked = execute(
         &request,
-        &mut CountingCleanup::default(),
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -2344,7 +2222,6 @@ fn active_staging_blocks_apply_until_its_owner_exits() {
 
     let recovered = execute(
         &request,
-        &mut CountingCleanup::default(),
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -2357,48 +2234,41 @@ fn active_staging_blocks_apply_until_its_owner_exits() {
     assert!(!leftover.exists());
 }
 
-/// A Safety Cleanup Service that starts a second run over the same Mod Root
-/// during its pass and records whether staging blocked it.
-struct NestedRunCleanup {
-    request: RunRequest,
-    blocked: Option<bool>,
-}
-
-impl SafetyCleanupService for NestedRunCleanup {
-    fn perform_safety_cleanup(&mut self) -> Result<Vec<RunFailure>, Error> {
-        let nested = execute(
-            &self.request,
-            &mut CountingCleanup::default(),
-            Some(&*test_configuration()),
-            &CancellationToken::new(),
-        );
-        self.blocked = Some(
-            nested
-                .failures()
-                .first()
-                .is_some_and(|failure| failure.code == RunFailureCode::StagingActive),
-        );
-        Ok(Vec::new())
-    }
-}
-
-/// Origin: RunExecutorTests::recoveryLockSurvivesThroughSafetyCleanup. The run
-/// keeps the staging lock it took during recovery through its whole Safety
-/// Cleanup pass, so a nested run is blocked; the next run succeeds.
+/// The run keeps the staging lock it took during recovery into Safety Cleanup,
+/// so a contending run launched when Safety Cleanup is published fails with
+/// StagingActive; once the run finishes and drops its registry, the next run
+/// succeeds.
 #[test]
 fn the_recovery_lock_is_held_through_safety_cleanup() {
     let root = mod_root("lock-through-cleanup", &["textures/a.dds"]);
     let _leftover = common::crashed_run_leftover(&root, "textures/a.dds");
     let request = request(ExecutionMode::Apply, &root, &[]);
-    let mut cleanup = NestedRunCleanup {
-        request: request.clone(),
-        blocked: None,
-    };
+    let blocked = Arc::new(Mutex::new(None));
+    let sink = RecordingSink::with_hook({
+        let (request, blocked) = (request.clone(), Arc::clone(&blocked));
+        move |observed| {
+            if matches!(
+                observed,
+                Observed::Phase(record) if record.phase() == RunPhase::SafetyCleanup
+            ) {
+                let contending = execute(
+                    &request,
+                    Some(&*test_configuration()),
+                    &CancellationToken::new(),
+                );
+                *blocked.lock().unwrap() = Some(
+                    contending
+                        .failures()
+                        .first()
+                        .is_some_and(|failure| failure.code == RunFailureCode::StagingActive),
+                );
+            }
+        }
+    });
 
     let result = execute_run(
         &request,
-        &mut cleanup,
-        None,
+        Some(&sink),
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -2409,10 +2279,9 @@ fn the_recovery_lock_is_held_through_safety_cleanup() {
         "{:?}",
         result.failures()
     );
-    assert_eq!(cleanup.blocked, Some(true));
+    assert_eq!(*blocked.lock().unwrap(), Some(true));
     let next = execute(
         &request,
-        &mut CountingCleanup::default(),
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -2437,11 +2306,8 @@ fn verified_stale_staging_is_recovered_before_the_first_work_phase() {
             }
         }
     });
-    let mut cleanup = CountingCleanup::default();
-
     let result = execute_run(
         &request(ExecutionMode::Apply, &root, &[]),
-        &mut cleanup,
         Some(&sink),
         Some(&*test_configuration()),
         &CancellationToken::new(),
@@ -2453,7 +2319,7 @@ fn verified_stale_staging_is_recovered_before_the_first_work_phase() {
     let staging = root.join(".cao-staging");
     assert!(staging.join("owner.lock").exists());
     assert!(staging.join("ownership.manifest").exists());
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "recovered before work");
 }
 
 /// Origin: RunExecutorTests::unownedStagingBlocksApplyAndRemainsUntouched.
@@ -2463,11 +2329,9 @@ fn an_unowned_staging_directory_blocks_apply_and_is_untouched() {
     let user = root.join(".cao-staging").join("user.dds");
     std::fs::create_dir_all(user.parent().unwrap()).unwrap();
     std::fs::write(&user, "retain me").unwrap();
-    let mut cleanup = CountingCleanup::default();
 
     let result = execute(
         &request(ExecutionMode::Apply, &root, &[]),
-        &mut cleanup,
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -2480,7 +2344,7 @@ fn an_unowned_staging_directory_blocks_apply_and_is_untouched() {
         canonical(&root.join(".cao-staging"))
     );
     assert!(!result.failures()[0].detail.is_empty());
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "unowned staging");
     assert_eq!(read(&user), "retain me");
 }
 
@@ -2508,16 +2372,10 @@ fn preparing_retains_the_resolved_root_and_policy() {
         ModSelection::SingleModRoot(root.join(".")),
         Vec::new(),
     );
-    let mut cleanup = CountingCleanup::default();
 
-    let result = execute(
-        &request,
-        &mut cleanup,
-        Some(&provider),
-        &CancellationToken::new(),
-    );
+    let result = execute(&request, Some(&provider), &CancellationToken::new());
 
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "resolved root");
     assert_eq!(
         result.outcome(),
         RunOutcome::Succeeded,
@@ -2574,12 +2432,7 @@ fn the_provider_loads_from_the_runs_run_request() {
         Ok(sse_profile())
     }));
 
-    let result = execute(
-        &request,
-        &mut CountingCleanup::default(),
-        Some(&provider),
-        &CancellationToken::new(),
-    );
+    let result = execute(&request, Some(&provider), &CancellationToken::new());
 
     assert_eq!(
         result.outcome(),
@@ -2603,11 +2456,9 @@ fn an_ambiguous_archive_extension_fails_preparing_before_any_work_phase() {
     let provider = CallbackConfiguration(Box::new(|_| {
         Ok(SelectedProfile::new(sse_capabilities(".dds")))
     }));
-    let mut cleanup = CountingCleanup::default();
 
     let result = execute(
         &no_work_request(),
-        &mut cleanup,
         Some(&provider),
         &CancellationToken::new(),
     );
@@ -2624,7 +2475,7 @@ fn an_ambiguous_archive_extension_fails_preparing_before_any_work_phase() {
     assert!(result.preparation().is_none());
     let phases: Vec<_> = result.phases().iter().map(RunPhaseRecord::phase).collect();
     assert_eq!(phases, [RunPhase::Preparing, RunPhase::SafetyCleanup]);
-    assert_eq!(cleanup.passes, 1);
+    assert_safety_cleanup_executed(&result, "ambiguous archive extension");
 }
 
 /// Origin: RunExecutorTests::archivePrecedenceIntentIsRetained. Explicit
@@ -2636,11 +2487,9 @@ fn explicit_archive_precedence_is_retained_through_preparing() {
     let request =
         no_work_request().with_archive_precedence(ArchivePrecedence::ExplicitOrder(order.clone()));
     order.clear();
-    let mut cleanup = CountingCleanup::default();
 
     let result = execute(
         &request,
-        &mut cleanup,
         Some(&*test_configuration()),
         &CancellationToken::new(),
     );
@@ -2675,7 +2524,6 @@ fn a_failed_preparing_mutates_no_asset_or_archive() {
         };
         let before = (modified("asset.dds"), modified("source.bsa"));
         let unsupporting = unsupporting_configuration();
-        let mut cleanup = CountingCleanup::default();
 
         let result = execute(
             &request(
@@ -2686,7 +2534,6 @@ fn a_failed_preparing_mutates_no_asset_or_archive() {
                     RequestedWork::ArchiveExtraction,
                 ],
             ),
-            &mut cleanup,
             Some(&*unsupporting),
             &CancellationToken::new(),
         );
@@ -2710,14 +2557,12 @@ fn a_failed_preparing_mutates_no_asset_or_archive() {
 /// The run stops in Preparing on a Policy Conflict.
 #[test]
 fn a_run_stopped_in_preparing_records_only_the_phases_it_traversed() {
-    let mut cleanup = CountingCleanup::default();
     let result = execute(
         &request(
             ExecutionMode::Apply,
             &common::test_mod_root(),
             &[RequestedWork::ArchiveExtraction],
         ),
-        &mut cleanup,
         Some(&*unsupporting_configuration()),
         &CancellationToken::new(),
     );
@@ -2754,270 +2599,73 @@ fn determinate_progress_starts_at_zero_and_failures_advance_it() {
     );
 }
 
-/// Origin: RunExecutorTests::registeredArtifactsAreCleanedAndCommittedOutputSurvives.
-/// The run's cleanup service removes what was registered and not committed,
-/// keeps the committed output, and a consumed registration cannot be
-/// committed afterwards.
+/// A real Safety Cleanup failure is retained in `cleanup_failures`, is never
+/// published as a `RunFailure` event to the observation sink, and remains
+/// secondary to cancellation requested when Safety Cleanup is published.
 #[test]
-fn registered_artifacts_are_cleaned_and_committed_output_survives() {
-    let root = mod_root("registry-commit", &[]);
-    let mut registry = TemporaryArtifactRegistry::new(create_run_id());
-    let temporary = registry
-        .register_artifact(&root.join("temporary.bin"))
-        .unwrap();
-    let output = registry
-        .register_artifact(&root.join("output.bin"))
-        .unwrap();
-    assert!(
-        !root.join("temporary.bin").exists(),
-        "registering creates nothing"
-    );
-    std::fs::write(root.join("temporary.bin"), "temporary").unwrap();
-    std::fs::write(root.join("output.bin"), "output").unwrap();
-    registry.commit(output).unwrap();
-
-    let result = execute_run(
-        &no_work_request(),
-        &mut registry,
-        None,
-        Some(&*test_configuration()),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Succeeded);
-    assert!(!root.join("temporary.bin").exists());
-    assert_eq!(read(&root.join("output.bin")), "output");
-    assert!(registry.commit(temporary).is_err());
-}
-
-/// Origin: RunExecutorTests::cleanupFailuresAreAggregatedWithoutDeletingRetainedMaterial.
-/// Every registered artifact is attempted; a registered directory still
-/// holding committed or unregistered files is kept and reported, in reverse
-/// registration order, and nothing retained is deleted.
-#[test]
-fn cleanup_failures_are_aggregated_without_deleting_retained_material() {
-    let root = mod_root("registry-aggregated", &[]);
-    let mut registry = TemporaryArtifactRegistry::new(create_run_id());
-    for directory in ["temporary", "staging", "evidence"] {
-        registry.register_artifact(&root.join(directory)).unwrap();
-        std::fs::create_dir(root.join(directory)).unwrap();
-    }
-    let committed = registry
-        .register_artifact(&root.join("staging/committed.bin"))
-        .unwrap();
-    std::fs::write(root.join("staging/committed.bin"), "committed").unwrap();
-    registry.commit(committed).unwrap();
-    std::fs::write(root.join("staging/backup.bsa"), "backup").unwrap();
-    std::fs::write(root.join("evidence/failed.bin"), "failed output").unwrap();
-
-    let result = execute_run(
-        &no_work_request(),
-        &mut registry,
-        None,
-        Some(&*test_configuration()),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
-    let failures = result.cleanup_failures();
-    let paths: Vec<_> = failures
-        .iter()
-        .map(|failure| failure.path.clone())
-        .collect();
-    assert_eq!(paths, [root.join("evidence"), root.join("staging")]);
-    for failure in failures {
-        assert_eq!(failure.code, RunFailureCode::TemporaryArtifactCleanupFailed);
-        assert_eq!(failure.phase, RunPhase::SafetyCleanup);
-        assert!(!failure.detail.is_empty());
-    }
-    assert!(result.failures().is_empty());
-    assert!(!root.join("temporary").exists());
-    assert_eq!(read(&root.join("staging/committed.bin")), "committed");
-    assert_eq!(read(&root.join("staging/backup.bsa")), "backup");
-    assert_eq!(read(&root.join("evidence/failed.bin")), "failed output");
-}
-
-/// Origin: RunExecutorTests::registeredArtifactsAreCleanedOnEveryTerminalPath.
-/// Registered nested directories, and a registered file never created, are
-/// cleaned in reverse order on every terminal path; the consumed registry
-/// then cleans nothing more and accepts no registration.
-#[test]
-fn registered_artifacts_are_cleaned_on_every_terminal_path() {
-    for expected in [
-        RunOutcome::Succeeded,
-        RunOutcome::Cancelled,
-        RunOutcome::Failed,
-    ] {
-        let root = mod_root(&format!("registry-terminal-{expected:?}"), &[]);
-        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
-        let staging = root.join("staging");
-        let child = staging.join("child");
-        registry.register_artifact(&staging).unwrap();
-        registry.register_artifact(&child).unwrap();
-        registry
-            .register_artifact(&child.join("never-created.bin"))
-            .unwrap();
-        std::fs::create_dir_all(&child).unwrap();
-        let token = CancellationToken::new();
-        if expected == RunOutcome::Cancelled {
-            token.cancel();
-        }
-        let configuration = test_configuration();
-        let provider: Option<&dyn RunConfigurationProvider> =
-            (expected != RunOutcome::Failed).then_some(&*configuration);
-
-        let result = execute_run(&no_work_request(), &mut registry, None, provider, &token);
-
-        assert_eq!(result.outcome(), expected);
-        assert!(result.cleanup_failures().is_empty(), "{expected:?}");
-        assert!(!staging.exists(), "{expected:?}");
-        let cleanups = result
-            .phases()
-            .iter()
-            .filter(|record| record.phase() == RunPhase::SafetyCleanup)
-            .count();
-        assert_eq!(cleanups, 1, "{expected:?}");
-        std::fs::create_dir_all(&child).unwrap();
-        assert!(registry.cleanup().is_empty());
-        assert!(child.exists(), "a consumed registry deletes nothing more");
-        assert!(registry.register_artifact(&root.join("late.bin")).is_err());
-    }
-}
-
-/// Origin: RunExecutorTests::cleanupFailuresPreserveThePrimaryOutcome (both
-/// paths). A cleanup failure stays secondary to cancellation requested when
-/// Safety Cleanup is published, and to a fatal Preparing failure, which alone
-/// is published as a Run Failure.
-#[test]
-fn a_cleanup_failure_never_replaces_the_primary_outcome() {
-    for fatal in [false, true] {
-        let root = mod_root(&format!("cleanup-secondary-{fatal}"), &[]);
-        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
-        registry.register_artifact(&root.join("retained")).unwrap();
-        std::fs::create_dir(root.join("retained")).unwrap();
-        std::fs::write(root.join("retained/unregistered"), "keep").unwrap();
+fn a_cleanup_failure_is_never_published_as_a_run_failure_and_stays_secondary_to_cancellation() {
+    for cancelled in [false, true] {
+        let root = mod_root(
+            &format!("cleanup-unpublished-{cancelled}"),
+            &["textures/a.dds"],
+        );
+        let locked = LockedTemporary::default();
+        let toolset = Arc::new(ScriptedToolset::default().with_assets({
+            let locked = locked.clone();
+            move |_, mod_root, artifacts| {
+                locked.stage_locked(mod_root, artifacts);
+                Ok(AssetExecutionResult::success(CompletedMutation::None))
+            }
+        }));
         let token = CancellationToken::new();
         let sink = RecordingSink::with_hook({
             let token = token.clone();
             move |observed| {
-                if let Observed::Phase(record) = observed
-                    && record.phase() == RunPhase::SafetyCleanup
+                if cancelled
+                    && matches!(
+                        observed,
+                        Observed::Phase(record) if record.phase() == RunPhase::SafetyCleanup
+                    )
                 {
                     token.cancel();
                 }
             }
         });
-        let configuration = test_configuration();
-        let provider: Option<&dyn RunConfigurationProvider> = (!fatal).then_some(&*configuration);
 
         let result = execute_run(
-            &no_work_request(),
-            &mut registry,
+            &request(
+                ExecutionMode::Apply,
+                &root,
+                &[RequestedWork::NativeTextureOptimization],
+            ),
             Some(&sink),
-            provider,
+            Some(&ToolsetConfiguration::sse(toolset)),
             &token,
         );
 
-        let expected = if fatal {
-            RunOutcome::Failed
-        } else {
+        let expected = if cancelled {
             RunOutcome::Cancelled
+        } else {
+            RunOutcome::CompletedWithFailures
         };
-        assert_eq!(result.outcome(), expected);
-        assert_eq!(result.cleanup_failures().len(), 1, "{fatal}");
-        assert_eq!(result.failures().len(), usize::from(fatal));
-        let published: Vec<_> = sink
+        assert_eq!(result.outcome(), expected, "cancelled={cancelled}");
+        assert_eq!(result.cleanup_failures().len(), 1, "cancelled={cancelled}");
+        assert_eq!(
+            result.cleanup_failures()[0].code,
+            RunFailureCode::TemporaryArtifactCleanupFailed
+        );
+        assert_eq!(result.cleanup_failures()[0].path, locked.path());
+        assert!(result.failures().is_empty(), "cancelled={cancelled}");
+        let published_failures: Vec<_> = sink
             .observed()
             .into_iter()
-            .filter_map(|observed| match observed {
-                Observed::Failure(failure) => Some(failure.phase),
-                _ => None,
-            })
+            .filter(|observed| matches!(observed, Observed::Failure(_)))
             .collect();
-        let expected: &[RunPhase] = if fatal { &[RunPhase::Preparing] } else { &[] };
-        assert_eq!(published, expected, "cleanup failures are never published");
-        assert_eq!(read(&root.join("retained/unregistered")), "keep");
+        assert!(
+            published_failures.is_empty(),
+            "cleanup failures are never published as RunFailure events: {published_failures:?}"
+        );
     }
-}
-
-/// Origin: RunExecutorTests::artifactRegistrationRejectsUnownedPaths. The
-/// registry refuses every path that could transfer cleanup ownership of
-/// something it does not own, and committed output survives the run.
-#[test]
-fn artifact_registration_rejects_paths_it_cannot_own() {
-    let root = mod_root("registry-rejections", &[]);
-    let mut registry = TemporaryArtifactRegistry::new(create_run_id());
-    let mut other = TemporaryArtifactRegistry::new(create_run_id());
-    let output = root.join("Output.bin");
-    let registration = registry.register_artifact(&output).unwrap();
-    std::fs::write(&output, "committed").unwrap();
-
-    for (case, path) in [
-        ("the root itself", root.clone()),
-        ("a relative path", PathBuf::from("relative.bin")),
-        ("a lexical duplicate", root.join(".").join("Output.bin")),
-        ("a case alias", root.join("output.bin")),
-        ("a trailing dot", root.join("trailing.")),
-        ("a trailing space", root.join("trailing ")),
-        ("an alternate data stream", root.join("stream.bin:stream")),
-    ] {
-        assert!(registry.register_artifact(&path).is_err(), "{case}");
-    }
-    assert!(other.commit(registration).is_err(), "a foreign commit");
-    registry.commit(registration).unwrap();
-    assert!(registry.commit(registration).is_err(), "a second commit");
-    assert!(
-        registry.register_artifact(&output).is_err(),
-        "a committed path"
-    );
-
-    let result = execute_run(
-        &no_work_request(),
-        &mut registry,
-        None,
-        Some(&*test_configuration()),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(result.outcome(), RunOutcome::Succeeded);
-    assert_eq!(read(&output), "committed");
-}
-
-/// Origin: RunExecutorTests::cleanupDoesNotFollowAReplacedParent. A registered
-/// directory replaced by a link to unrelated material is never followed:
-/// the target's files survive, and the run reports the cleanup failure. A
-/// junction stands in for the C++ directory symlink.
-#[test]
-fn cleanup_does_not_follow_a_replaced_parent() {
-    let root = mod_root("registry-replaced-parent", &["unrelated/asset.bin"]);
-    std::fs::write(root.join("unrelated/asset.bin"), "original").unwrap();
-    let staging = root.join("staging");
-    let mut registry = TemporaryArtifactRegistry::new(create_run_id());
-    registry.register_artifact(&staging).unwrap();
-    registry
-        .register_artifact(&staging.join("asset.bin"))
-        .unwrap();
-    common::junction(&staging, &root.join("unrelated"));
-
-    let result = execute_run(
-        &no_work_request(),
-        &mut registry,
-        None,
-        Some(&*test_configuration()),
-        &CancellationToken::new(),
-    );
-
-    assert_eq!(read(&root.join("unrelated/asset.bin")), "original");
-    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
-    // Only the child is refused: its parent is no longer the one registered.
-    assert_eq!(
-        result.cleanup_failures().len(),
-        1,
-        "{:?}",
-        result.cleanup_failures()
-    );
-    assert_eq!(result.cleanup_failures()[0].path, staging.join("asset.bin"));
-    assert!(!staging.exists(), "the link itself is removed");
 }
 
 /// Spec (#493): cancellation at every work milestone. Cancelling as each
@@ -3070,7 +2718,6 @@ fn cancelling_at_each_work_milestone_stops_at_that_phase() {
             reader: Arc::new(reader),
             ..ScriptedToolset::default()
         });
-        let mut cleanup = CountingCleanup::default();
 
         let result = execute_run(
             &request(
@@ -3081,7 +2728,6 @@ fn cancelling_at_each_work_milestone_stops_at_that_phase() {
                     RequestedWork::ArchiveExtraction,
                 ],
             ),
-            &mut cleanup,
             Some(&sink),
             Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
             &token,
@@ -3125,7 +2771,7 @@ fn cancelling_at_each_work_milestone_stops_at_that_phase() {
         );
         assert!(result.archive_finalization().is_none(), "{milestone:?}");
         assert!(result.failures().is_empty(), "{milestone:?}");
-        assert_eq!(cleanup.passes, 1, "{milestone:?}");
+        assert_safety_cleanup_executed(&result, &format!("{milestone:?}"));
         if extracted {
             staged.assert_removed();
         } else {
