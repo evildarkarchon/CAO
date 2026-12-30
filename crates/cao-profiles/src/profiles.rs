@@ -5,6 +5,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use cao_archive_rules::ArchiveRules;
+use cao_core::run::SelectedProfile;
+
 use crate::auxiliary;
 use crate::common::CommonSettings;
 use crate::error::ProfileError;
@@ -197,6 +200,24 @@ impl Profiles {
     }
 }
 
+/// One Optimization Run's Preparing read of a Profile, assembled once by
+/// [`Profile::load_for_run`] so routing, Archive work, and Asset backends
+/// all act on the same read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedProfile {
+    /// Core's Selected Profile: Profile Capabilities, Conversion Preference,
+    /// ignored-mods list, and Packing Exclusions.
+    pub selected: SelectedProfile,
+    /// The Profile's Archive Rules, derived from `settings`, matching the
+    /// Archive extension carried by `selected.capabilities()`.
+    pub archive_rules: ArchiveRules,
+    /// The Profile's `profile.ini` settings, used by native backends for
+    /// Texture Target and Mesh Target mapping.
+    pub settings: ProfileSettings,
+    /// The Headpart Meshes listed in `customHeadparts.txt` (with SSE fallback).
+    pub custom_headparts: Vec<String>,
+}
+
 /// One profile: a directory under `profiles/` with its `profile.ini`, `settings.ini`
 /// and auxiliary text files.
 #[derive(Debug, Clone)]
@@ -344,6 +365,41 @@ impl Profile {
             });
         }
         ProfileSettings::read(&ini)
+    }
+
+    /// Reads `profile.ini`, `ignoredMods.txt`, `FilesToNotPack.txt`, and
+    /// `customHeadparts.txt` once in that order (with per-file fallback to
+    /// `profiles/SSE` for missing auxiliary lists) and assembles one
+    /// Optimization Run's [`PreparedProfile`].
+    ///
+    /// Both `archive_rules` and `selected.capabilities()` are derived from the
+    /// single loaded [`ProfileSettings`], so routing, Archive Finalization,
+    /// and Asset backends all see the same Profile facts.
+    ///
+    /// # Errors
+    /// - [`ProfileError::Unavailable`], [`ProfileError::Ini`],
+    ///   [`ProfileError::Malformed`], [`ProfileError::UnsupportedBsaGame`], or
+    ///   [`ProfileError::UnsupportedValue`] when `profile.ini` cannot be read.
+    /// - [`ProfileError::AuxiliaryList`] when any of `ignoredMods.txt`,
+    ///   `FilesToNotPack.txt`, or `customHeadparts.txt` exists but cannot be
+    ///   read.
+    pub fn load_for_run(&self) -> Result<PreparedProfile, ProfileError> {
+        let settings = self.load_settings()?;
+        let ignored_mods = self.ignored_mods()?;
+        let files_to_not_pack = self.files_to_not_pack()?;
+        let custom_headparts = self.custom_headparts()?;
+        let archive_rules = settings.archive_rules();
+        let capabilities = settings.capabilities();
+        let selected = SelectedProfile::new(capabilities)
+            .with_conversion_preference(settings.textures_convert_tga)
+            .with_ignored_mods(ignored_mods)
+            .with_packing_exclusions(files_to_not_pack);
+        Ok(PreparedProfile {
+            selected,
+            archive_rules,
+            settings,
+            custom_headparts,
+        })
     }
 
     /// Reads `profile.ini`, which unlike the other INI files must exist.

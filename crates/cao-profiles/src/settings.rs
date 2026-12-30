@@ -1,7 +1,8 @@
 //! The settings model of a profile's `profile.ini`: the game it targets and what
 //! each Asset Kind may do under it.
 
-use cao_archive_rules::Game;
+use cao_archive_rules::{ArchiveRules, Game};
+use cao_core::routing::{ProfileCapabilities, ProfileCapability};
 
 use crate::archive_size::ArchiveSize;
 use crate::closed::{self, ClosedSet};
@@ -17,7 +18,8 @@ use crate::texture::{TextureFormat, UnwantedFormat};
 /// Only these three exist because `cao-archive-rules` has Archive Rules only
 /// for them; any other number is refused rather than packed by another game's
 /// rules. `bsaGame` keeps its own read and error
-/// ([`ProfileError::UnsupportedBsaGame`]) rather than [`closed::read`]'s.
+/// ([`ProfileError::UnsupportedBsaGame`]) rather than
+/// [`ProfileError::UnsupportedValue`].
 impl ClosedSet for Game {
     const ALL: &'static [Self] = &[Self::Tes5, Self::Sse, Self::Fo4];
 
@@ -55,18 +57,16 @@ fn read_game(value: &Value) -> Result<Game, ProfileError> {
 /// closed sets ([`crate::ClosedSet`]) that `0` is outside, so a missing one is
 /// unreadable. Keys this model does not hold, such as the dead
 /// `[Animations] animationFormat` (deviation 10), are never read and survive a save.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileSettings {
     /// The Profile Capability for Archive extraction and creation
     /// (`[BSA] bsaEnabled`); the GUI enables its Archives tab from it.
     pub bsa_enabled: bool,
     /// The largest uncompressed Archive to create, in whole bytes
     /// (`[BSA] maxBsaUncompressedSize`), or not given when the key is missing.
-    /// The packer groups files by it, as the Profile's Archive Limit, never
-    /// past the game's Archive Size Cap; a size not given takes the game's
-    /// default. Those rules live in `cao-archive-rules`
-    /// (`ArchiveRules::for_profile`, which takes [`ArchiveSize::requested`]),
-    /// so the composition root applies them.
+    /// [`ProfileSettings::archive_rules`] turns this into the Profile's
+    /// Archive Limit via [`ArchiveRules::for_profile`], applying the game's
+    /// default when not given and clamping to the game's Archive Size Cap.
     pub max_bsa_uncompressed_size: ArchiveSize,
     /// The game whose archive naming, versions and Loading Plugin rules apply
     /// (`[BSA] bsaGame`).
@@ -173,5 +173,42 @@ impl ProfileSettings {
             "Textures/texturesCompressInterface",
             self.textures_compress_interface,
         );
+    }
+
+    /// The Profile's Archive Rules: its game's archive tables with its Archive
+    /// Limit, using `max_bsa_uncompressed_size` or the game's default when it
+    /// gives none, never past the game's Archive Size Cap.
+    pub fn archive_rules(&self) -> ArchiveRules {
+        ArchiveRules::for_profile(self.bsa_game, self.max_bsa_uncompressed_size.requested())
+    }
+
+    /// The Profile Capabilities these settings declare, with the Archive
+    /// extension derived from [`ProfileSettings::archive_rules`] so routing
+    /// and Archive work always agree on the same `ProfileSettings`.
+    pub fn capabilities(&self) -> ProfileCapabilities {
+        let archive_rules = self.archive_rules();
+        let textures = self.textures_enabled;
+        let meshes = self.meshes_enabled;
+        let archives = self.bsa_enabled;
+        let supported = [
+            (textures, ProfileCapability::NativeTextureOptimization),
+            (textures, ProfileCapability::ConvertibleTextureConversion),
+            (meshes, ProfileCapability::StandardMeshOptimization),
+            (meshes, ProfileCapability::TerrainMeshOptimization),
+            (
+                self.animations_enabled,
+                ProfileCapability::AnimationOptimization,
+            ),
+            (archives, ProfileCapability::ArchiveExtraction),
+            // Reference maintenance belongs to Texture conversion.
+            (textures, ProfileCapability::MeshReferenceMaintenance),
+            (archives, ProfileCapability::ArchiveCreation),
+        ];
+        let capabilities: Vec<_> = supported
+            .into_iter()
+            .filter(|(supported, _)| *supported)
+            .map(|(_, capability)| capability)
+            .collect();
+        ProfileCapabilities::define(archive_rules.extension, &capabilities)
     }
 }

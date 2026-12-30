@@ -1,89 +1,16 @@
-//! The one place a Profile becomes run facts.
+//! Native target adapters from a Profile's `profile.ini` settings.
 //!
-//! From a Profile's `profile.ini`, this module derives its Archive Rules
-//! (`cao-archive-rules`'s [`ArchiveRules`], built once per read), its Profile
-//! Capabilities with the Archive extension those rules write, and the
-//! backend's `TextureProfile` (its Texture Target and interface-compression
-//! rule) and Mesh Target.
-//! Preparing compiles a run's routing and builds its Toolset and work from
-//! these, and the GUI gates its asset tabs from the same Profile
-//! Capabilities, so the two never disagree about what a Profile supports.
+//! Pure-Rust Archive Rules, Profile Capabilities, and Selected Profile assembly
+//! live in `cao-profiles`. This module keeps only the native conversions to
+//! DirectXTex's `TextureProfile` (`DXGI_FORMAT`) and nifly's Mesh Target
+//! (`NifVersion`), so the texture and mesh implementations stay free of
+//! `cao-profiles` imports.
 
-use cao_archive_rules::ArchiveRules;
-use cao_core::routing::{ProfileCapabilities, ProfileCapability};
 use cao_profiles::{ClosedSet, ProfileSettings};
 use directxtex::DXGI_FORMAT;
 use nifly_sys::NifVersion;
 
 use crate::textures::TextureProfile;
-
-/// A Profile's Archive Rules: its game's tables with its Archive Limit, its
-/// `maxBsaUncompressedSize` or the game's default when it gives none, never
-/// past the game's Archive Size Cap (see [`ArchiveRules::for_profile`]).
-///
-/// Build it once per Profile read and derive every Archive fact from that
-/// one value: a run takes it with its Profile Capabilities from
-/// [`rules_and_capabilities`], and hands it directly to
-/// [`RunToolset::new`](cao_core::run::RunToolset::new), so Archive Finalization
-/// and the Archive extension the capabilities declare cannot disagree.
-pub(crate) fn archive_rules(settings: &ProfileSettings) -> ArchiveRules {
-    ArchiveRules::for_profile(
-        settings.bsa_game,
-        settings.max_bsa_uncompressed_size.requested(),
-    )
-}
-
-/// A profile's [`archive_rules`] and the Profile Capabilities its settings
-/// declare, built from that one rules value, so the capabilities' Archive
-/// extension is the one those rules write. A run hands the rules to its
-/// Toolset and compiles its routing from the capabilities.
-pub(crate) fn rules_and_capabilities(
-    settings: &ProfileSettings,
-) -> (ArchiveRules, ProfileCapabilities) {
-    let rules = archive_rules(settings);
-    let capabilities = capabilities_with(settings, &rules);
-    (rules, capabilities)
-}
-
-/// The Profile Capabilities a profile's settings declare, with the Archive
-/// extension its Archive Rules write; for a caller, such as the GUI's asset
-/// tabs, that needs no rules of its own.
-pub fn profile_capabilities(settings: &ProfileSettings) -> ProfileCapabilities {
-    rules_and_capabilities(settings).1
-}
-
-/// The Profile Capabilities `settings` declare, with the Archive extension
-/// `archive_rules` write. This is the one place profile settings become
-/// capabilities; it is private so every caller gets `archive_rules` from
-/// [`rules_and_capabilities`], and so from the same `settings`.
-fn capabilities_with(
-    settings: &ProfileSettings,
-    archive_rules: &ArchiveRules,
-) -> ProfileCapabilities {
-    let textures = settings.textures_enabled;
-    let meshes = settings.meshes_enabled;
-    let archives = settings.bsa_enabled;
-    let supported = [
-        (textures, ProfileCapability::NativeTextureOptimization),
-        (textures, ProfileCapability::ConvertibleTextureConversion),
-        (meshes, ProfileCapability::StandardMeshOptimization),
-        (meshes, ProfileCapability::TerrainMeshOptimization),
-        (
-            settings.animations_enabled,
-            ProfileCapability::AnimationOptimization,
-        ),
-        (archives, ProfileCapability::ArchiveExtraction),
-        // Reference maintenance belongs to Texture conversion.
-        (textures, ProfileCapability::MeshReferenceMaintenance),
-        (archives, ProfileCapability::ArchiveCreation),
-    ];
-    let capabilities: Vec<_> = supported
-        .into_iter()
-        .filter(|(supported, _)| *supported)
-        .map(|(_, capability)| capability)
-        .collect();
-    ProfileCapabilities::define(archive_rules.extension, &capabilities)
-}
 
 /// The profile's Texture Target (`texturesFormat`, `texturesUnwantedFormats`)
 /// and interface-compression rule (`texturesCompressInterface`), as the

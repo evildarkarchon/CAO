@@ -16,7 +16,7 @@ use cao_core::admission::Admission;
 use cao_core::routing::ProfileCapabilities;
 use cao_core::run::MeshLevel;
 use cao_gui_ui::{AnimationsTab, BsaTab, MainWindow, MeshesTab, RuleDisplay, TabInfo, TexturesTab};
-use cao_optimizers::{WorkGroup, profile_capabilities};
+use cao_optimizers::WorkGroup;
 use cao_profiles::{
     ArchiveSize, ClosedSet, CommonSettings, MeshFileVersion, MeshStreamVersion, MeshUserVersion,
     OptimizationMode, Options, Profile, ProfileError, ProfileSettings, Profiles, TextureFormat,
@@ -162,7 +162,7 @@ impl FormState {
     fn capabilities(&self) -> Option<ProfileCapabilities> {
         self.settings
             .as_ref()
-            .map(|loaded| profile_capabilities(&loaded.settings))
+            .map(|loaded| loaded.settings.capabilities())
     }
 
     /// Whether the Maximum size spin box tracks the Game combo's default

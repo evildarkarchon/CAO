@@ -10,10 +10,10 @@ use crate::ini::{IniFile, Value};
 /// The largest uncompressed Archive a Profile asks to create, in whole bytes,
 /// or [`ArchiveSize::NOT_GIVEN`] when it asks for none.
 ///
-/// This is only the Profile's request. `cao-archive-rules`'s
-/// `ArchiveRules::for_profile` turns it into the Profile's Archive Limit: the
-/// game's default when it is not given, and never past the game's Archive Size
-/// Cap.
+/// This is only the Profile's request. [`crate::ProfileSettings::archive_rules`]
+/// passes it to `cao-archive-rules`'s `ArchiveRules::for_profile` to compute
+/// the Profile's Archive Limit: the game's default when it is not given, and
+/// never past the game's Archive Size Cap.
 ///
 /// `profile.ini` has always stored it as a double (the shipped Profiles hold
 /// `2104533975.04`); the packer truncated it to whole bytes, so the read does

@@ -17,7 +17,7 @@ use cao_core::routing::{
 use cao_core::run::{
     OptimizationRunResult, RunDiagnosticCode, RunFailureCode, RunOutcome, RunPhase,
 };
-use cao_optimizers::{profile_capabilities, run_request, run_service};
+use cao_optimizers::{run_request, run_service};
 use cao_profiles::{OptimizationMode, Options, Profiles};
 use common::{
     app_dir, canonical, dry_run_textures, edit_profile, profile_options, serial, snapshot_tree,
@@ -100,7 +100,7 @@ fn a_dry_run_built_with_capabilities_lacking_archive_support_holds_back_archive_
     let app = app_dir("capability-admission-archives");
     let options = dry_run_create_without_archive_support(&app);
     let settings = Profiles::new(&app).open("SSE").load_settings().unwrap();
-    let capabilities = profile_capabilities(&settings);
+    let capabilities = settings.capabilities();
 
     let request = run_request("SSE", &options, Some(&capabilities)).unwrap();
 
@@ -143,7 +143,7 @@ fn a_request_built_with_the_profile_capabilities_holds_back_unsupported_work() {
     let app = app_dir("capability-admission");
     let options = fo4_mesh_options(&app);
     let settings = Profiles::new(&app).open("FO4").load_settings().unwrap();
-    let capabilities = profile_capabilities(&settings);
+    let capabilities = settings.capabilities();
 
     let request = run_request("FO4", &options, Some(&capabilities)).unwrap();
 

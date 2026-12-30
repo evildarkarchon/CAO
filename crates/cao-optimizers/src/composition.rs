@@ -27,14 +27,14 @@ use cao_core::run::{
     MeshChoices, OptimizationRunService, RunConfigurationProvider, RunDiagnostic,
     RunDiagnosticCode, RunPhase, RunRequest, RunToolset, SelectedProfile, TextureChoices,
 };
-use cao_profiles::{ProfileError, ProfileSettings, Profiles};
+use cao_profiles::{PreparedProfile, ProfileSettings, Profiles};
 
 use crate::animations::Hkxcmd;
 use crate::archives::{ArchiveFileReader, ArchiveFileWriter, VolumeProbes};
 use crate::backend::OptimizerBackend;
 use crate::headparts::{HeadpartList, ScanCancelled, scan_headparts};
 use crate::meshes::{MeshOptimizer, recognises_headparts};
-use crate::profile::{mesh_target, rules_and_capabilities, texture_profile};
+use crate::profile::{mesh_target, texture_profile};
 
 /// The production Optimization Run Service for the install at `app_dir`,
 /// wired with the profile-backed Run Configuration Provider.
@@ -55,33 +55,14 @@ pub fn run_service(app_dir: &Path) -> OptimizationRunService {
     OptimizationRunService::new(Some(Arc::new(ProfileConfigurationProvider::new(app_dir))))
 }
 
-/// What Preparing read from the selected profile for the backend and Archive
-/// Finalization, pinned for the whole run. Core's share of the same read is
-/// the [`SelectedProfile`]; these facts stay private to the production
-/// provider, so core never learns DXGI formats or NIF versions.
-#[derive(Debug)]
-struct PreparedProfile {
-    /// `profile.ini`.
-    settings: ProfileSettings,
-    /// The Profile's Archive Rules, built once from `settings`: the same
-    /// value the Selected Profile's Archive extension came from, so Archive
-    /// Finalization and the headpart scan follow exactly the rules routing
-    /// used.
-    archive_rules: ArchiveRules,
-    /// The Headpart Meshes `customHeadparts.txt` lists, loaded alongside
-    /// `FilesToNotPack.txt`.
-    custom_headparts: Vec<String>,
-}
-
 /// The Run Configuration Provider over a `profiles/` directory.
 ///
-/// Each load re-reads the profile the run's Run Request names
-/// (`profile.ini`, `ignoredMods.txt`, `FilesToNotPack.txt` and
-/// `customHeadparts.txt`) during Preparing, on the Run Worker. From that one
-/// read it builds the run's [`SelectedProfile`] and its production Run
-/// Toolset, so the run's work uses the very same profile facts its routing
-/// did. The run's Work Choices and Mod Selection come from the same request,
-/// so the provider holds no per-run state and can serve any number of runs.
+/// Each load delegates to [`Profile::load_for_run`](cao_profiles::Profile::load_for_run)
+/// during Preparing, on the Run Worker, reading the profile the run's Run
+/// Request names once and building the run's [`SelectedProfile`] and
+/// production Run Toolset from that read. The run's Work Choices and Mod
+/// Selection come from the same request, so the provider holds no per-run
+/// state and can serve any number of runs.
 struct ProfileConfigurationProvider {
     profiles: Profiles,
     /// The app directory's `bin/hkxcmd.exe`. It is never used to convert:
@@ -102,67 +83,38 @@ impl ProfileConfigurationProvider {
             hkxcmd: Hkxcmd::in_app_dir(app_dir),
         }
     }
-
-    /// Reads the named profile once, returning the Selected Profile its
-    /// routing compiles from and the backend's facts the run's work is built
-    /// from.
-    ///
-    /// # Errors
-    /// [`Error::ConfigurationLoading`] when `profile.ini` cannot be read, or
-    /// `ignoredMods.txt`, `FilesToNotPack.txt` or `customHeadparts.txt`
-    /// exists but cannot be read.
-    fn read_profile(
-        &self,
-        profile_identity: &str,
-    ) -> Result<(SelectedProfile, PreparedProfile), Error> {
-        let failed = |error: ProfileError| Error::ConfigurationLoading(error.to_string());
-        let profile = self.profiles.open(profile_identity);
-        // The same strict read the GUI made when the Profile was selected, so
-        // the run refuses exactly the Profiles the window reported.
-        let settings = profile.load_settings().map_err(failed)?;
-        let ignored_mods = profile.ignored_mods().map_err(failed)?;
-        // A missing list is empty, and finalization logs a missing or empty
-        // `FilesToNotPack.txt`; one that exists but cannot be read refuses the
-        // run, as `ignoredMods.txt` does, rather than pack what it excludes.
-        let files_to_not_pack = profile.files_to_not_pack().map_err(failed)?;
-        let custom_headparts = profile.custom_headparts().map_err(failed)?;
-        // Every Archive fact of the run comes from this one value: the
-        // Archive extension routing compiles from here, and Archive
-        // Finalization and the headpart scan's plugin extensions use it later.
-        let (archive_rules, capabilities) = rules_and_capabilities(&settings);
-        let selected = SelectedProfile::new(capabilities)
-            .with_conversion_preference(settings.textures_convert_tga)
-            .with_ignored_mods(ignored_mods)
-            .with_packing_exclusions(files_to_not_pack);
-        Ok((
-            selected,
-            PreparedProfile {
-                settings,
-                archive_rules,
-                custom_headparts,
-            },
-        ))
-    }
 }
 
 impl RunConfigurationProvider for ProfileConfigurationProvider {
-    /// Reads the profile `request` names once and builds the run's Selected
-    /// Profile and production Run Toolset from that read. Built only after
-    /// every read succeeded, so work never sees a partial profile.
+    /// Reads the profile `request` names once via
+    /// [`Profile::load_for_run`](cao_profiles::Profile::load_for_run) and
+    /// builds the run's Selected Profile and production Run Toolset from that
+    /// read. Built only after every read succeeded, so work never sees a
+    /// partial profile.
     ///
     /// The backend consumes the request's Texture and Mesh Work Choices
     /// directly, and the headpart scan walks the request's Mod Selection
     /// directory.
     fn load(&self, request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
-        let (selected, profile) = self.read_profile(request.profile_identity())?;
+        let PreparedProfile {
+            selected,
+            archive_rules,
+            settings,
+            custom_headparts,
+        } = self
+            .profiles
+            .open(request.profile_identity())
+            .load_for_run()
+            .map_err(|error| Error::ConfigurationLoading(error.to_string()))?;
         let choices = request.work_choices();
-        let archive_rules = profile.archive_rules;
         let factory = OptimizerBackendFactory {
             textures: choices.textures,
             meshes: choices.meshes,
             selected_folder: request.mod_selection().directory().to_path_buf(),
             hkxcmd: self.hkxcmd.clone(),
-            profile,
+            settings,
+            archive_rules,
+            custom_headparts,
         };
         // One reader serves discovery, extraction and finalization for the
         // whole run: the Toolset holds only this one.
@@ -206,9 +158,14 @@ struct OptimizerBackendFactory {
     /// This run's copy of the app directory's `bin/hkxcmd.exe`, so each run
     /// checks for the executable once.
     hkxcmd: Hkxcmd,
-    /// The profile Preparing read, which the backend's Texture Target, Mesh
-    /// Target and custom Headpart Meshes come from.
-    profile: PreparedProfile,
+    /// `profile.ini` from Preparing's read, which the backend's Texture Target
+    /// and Mesh Target come from.
+    settings: ProfileSettings,
+    /// The Profile's Archive Rules from the same read, whose plugin extensions
+    /// drive the headpart scan.
+    archive_rules: ArchiveRules,
+    /// The Headpart Meshes listed in `customHeadparts.txt`.
+    custom_headparts: Vec<String>,
 }
 
 impl OptimizerBackendFactory {
@@ -229,10 +186,9 @@ impl OptimizerBackendFactory {
         if !recognises_headparts(&self.meshes) {
             return Ok((HeadpartList::default(), Vec::new()));
         }
-        let profile = &self.profile;
-        let extensions = profile.archive_rules.plugin_extensions;
+        let extensions = self.archive_rules.plugin_extensions;
         let scan = scan_headparts(
-            &profile.custom_headparts,
+            &self.custom_headparts,
             &self.selected_folder,
             extensions,
             &|| stop.is_cancelled(),
@@ -267,7 +223,7 @@ impl AssetBackendFactory for OptimizerBackendFactory {
         let Ok((headparts, diagnostics)) = self.list_headparts(stop) else {
             return Ok(BackendCreation::Cancelled);
         };
-        let settings = &self.profile.settings;
+        let settings = &self.settings;
         let meshes =
             MeshOptimizer::new(self.meshes, mesh_target(settings)).with_headparts(headparts);
         // The Run Toolset calls this on the Run Worker, the thread that must
@@ -294,13 +250,12 @@ impl AssetBackendFactory for OptimizerBackendFactory {
 
 #[cfg(test)]
 mod tests {
-    use cao_core::routing::{ProfileCapabilities, ProfileCapability};
     use cao_core::run::MeshLevel;
 
     use super::*;
     use crate::device::join_single_threaded_apartment;
     use crate::run_request::run_request;
-    use crate::test_support::{app_dir, edit_profile, profile_options, write};
+    use crate::test_support::{app_dir, profile_options};
 
     /// The Run Request `run_request` builds under the profile identity `profile`
     /// from the options saved in the `settings.ini` of the profile
@@ -309,113 +264,52 @@ mod tests {
         run_request(profile, &profile_options(app, saved_options_profile), None).unwrap()
     }
 
-    /// The Selected Profile the production provider loads from the shipped FO4
-    /// profile: its Profile Capabilities and Archive extension, its Conversion
-    /// Preference, and the ignored-mods list and Packing Exclusions read with
-    /// it, together with the Run Toolset built from the same read.
+    /// `ProfileConfigurationProvider::load` delegates Preparing profile reads
+    /// to `Profile::load_for_run` and maps `ProfileError` into
+    /// `Error::ConfigurationLoading` with the exact error message.
     #[test]
-    fn the_provider_loads_the_selected_profile_from_the_profile_files() {
-        let app = app_dir("provider-selected-profile");
-        write(
-            &app.join("profiles/SSE"),
-            "ignoredMods.txt",
-            b"# comment\n  Tool   Mod  \n\n",
-        );
-        write(
-            &app.join("profiles/FO4"),
-            "FilesToNotPack.txt",
-            b"# comment\nreadme.txt\n  meshes/kept  \n",
-        );
-
-        // Built from the app directory alone: the run's intent comes from the
-        // request each load is given.
+    fn the_provider_delegates_to_load_for_run_and_maps_profile_errors() {
+        let app = app_dir("provider-delegation");
         let provider = ProfileConfigurationProvider::new(&app);
+        let expected = Profiles::new(&app).open("FO4").load_for_run().unwrap();
 
-        // FO4 has no ignoredMods.txt of its own, so it falls back to SSE's.
-        // The contract's return type guarantees the Toolset is built.
-        let (profile, _toolset) = provider.load(&saved_request(&app, "FO4", "FO4")).unwrap();
+        let (selected, _toolset) = provider.load(&saved_request(&app, "FO4", "FO4")).unwrap();
+        assert_eq!(selected, expected.selected);
 
-        // FO4 enables Textures and Archives, but neither Meshes nor Animations.
-        // Mesh Reference Maintenance belongs to Texture conversion.
-        assert_eq!(
-            profile.capabilities(),
-            &ProfileCapabilities::define(
-                ".ba2",
-                &[
-                    ProfileCapability::NativeTextureOptimization,
-                    ProfileCapability::ConvertibleTextureConversion,
-                    ProfileCapability::MeshReferenceMaintenance,
-                    ProfileCapability::ArchiveExtraction,
-                    ProfileCapability::ArchiveCreation,
-                ]
-            )
-        );
-        assert!(profile.prefers_conversion());
-        assert_eq!(profile.ignored_mods(), ["Tool Mod"]);
-        assert_eq!(profile.packing_exclusions(), ["readme.txt", "meshes/kept"]);
-
-        // The profile read is the one the request names.
+        // Missing profile maps `ProfileError::Unavailable` into `ConfigurationLoading`.
+        let missing_expected = Profiles::new(&app)
+            .open("MissingProfile")
+            .load_for_run()
+            .unwrap_err()
+            .to_string();
+        let missing_error = provider
+            .load(&saved_request(&app, "FO4", "MissingProfile"))
+            .err()
+            .expect("missing profile must fail provider load");
         assert!(
-            provider
-                .load(&saved_request(&app, "FO4", "MissingProfile"))
-                .is_err()
+            matches!(&missing_error, Error::ConfigurationLoading(detail) if detail == &missing_expected),
+            "{missing_error:?}"
         );
-    }
 
-    /// Each load reads the profile afresh, as each run's Preparing does, so an
-    /// edit between two loads is in the second Selected Profile.
-    #[test]
-    fn the_provider_loads_an_updated_selected_profile() {
-        let app = app_dir("provider-updated");
-        let provider = ProfileConfigurationProvider::new(&app);
-        let request = saved_request(&app, "FO4", "FO4");
-        let (first, _) = provider.load(&request).unwrap();
-        assert!(first.prefers_conversion());
-
-        // Edited between two loads, as between two runs' Preparing.
-        edit_profile(&app, "FO4", "bsaGame", "4");
-        edit_profile(&app, "FO4", "bsaEnabled", "false");
-        edit_profile(&app, "FO4", "texturesConvertTga", "false");
-        edit_profile(&app, "FO4", "meshesEnabled", "true");
-        let (second, _) = provider.load(&request).unwrap();
-
-        assert_eq!(
-            second.capabilities(),
-            &ProfileCapabilities::define(
-                ".bsa",
-                &[
-                    ProfileCapability::NativeTextureOptimization,
-                    ProfileCapability::ConvertibleTextureConversion,
-                    ProfileCapability::StandardMeshOptimization,
-                    ProfileCapability::TerrainMeshOptimization,
-                    ProfileCapability::MeshReferenceMaintenance,
-                ]
-            )
+        // An unreadable auxiliary list maps `ProfileError::AuxiliaryList` into `ConfigurationLoading`.
+        std::fs::create_dir(app.join("profiles/FO4/FilesToNotPack.txt")).unwrap();
+        let aux_expected = Profiles::new(&app)
+            .open("FO4")
+            .load_for_run()
+            .unwrap_err()
+            .to_string();
+        let aux_error = provider
+            .load(&saved_request(&app, "FO4", "FO4"))
+            .err()
+            .expect("unreadable auxiliary list must fail provider load");
+        assert!(
+            matches!(&aux_error, Error::ConfigurationLoading(detail) if detail == &aux_expected),
+            "{aux_error:?}"
         );
-        assert!(!second.prefers_conversion());
-    }
-
-    /// Each auxiliary list that exists but cannot be read refuses the run at
-    /// Preparing, naming the file, rather than reading as empty: an empty
-    /// `FilesToNotPack.txt` would pack, and then delete, the loose files it keeps
-    /// out of Archives (GUI-2).
-    #[test]
-    fn the_provider_rejects_an_unreadable_auxiliary_list() {
-        for name in [
-            "ignoredMods.txt",
-            "FilesToNotPack.txt",
-            "customHeadparts.txt",
-        ] {
-            let app = app_dir(&format!("provider-unreadable-{name}"));
-            // A directory under the file's name exists but cannot be read as a file.
-            std::fs::create_dir(app.join("profiles/FO4").join(name)).unwrap();
-            let provider = ProfileConfigurationProvider::new(&app);
-            let error = provider
-                .load(&saved_request(&app, "FO4", "FO4"))
-                .err()
-                .unwrap_or_else(|| panic!("{name}: the run was not refused"));
-            assert!(error.to_string().contains(name), "{name}: {error}");
-        }
+        assert!(
+            aux_error.to_string().contains("FilesToNotPack.txt"),
+            "{aux_error}"
+        );
     }
 
     /// A plugin whose HDPT group claims more bytes than the file holds: an
@@ -452,16 +346,15 @@ mod tests {
             ..MeshChoices::default()
         };
         let settings = profile.load_settings().unwrap();
+        let archive_rules = settings.archive_rules();
         let mut factory = OptimizerBackendFactory {
             textures: TextureChoices::default(),
             meshes,
             selected_folder: selection.clone(),
             hkxcmd: Hkxcmd::in_app_dir(&app_dir),
-            profile: PreparedProfile {
-                archive_rules: crate::profile::archive_rules(&settings),
-                settings,
-                custom_headparts: Vec::new(),
-            },
+            settings,
+            archive_rules,
+            custom_headparts: Vec::new(),
         };
 
         // The thread exits after the attempt, leaving its apartment; neither
