@@ -6,10 +6,10 @@
 //! and its Run Worker sit above it (ADR-0001).
 //!
 //! The configuration provider returns a Run Toolset with the run's Selected
-//! Profile, and the executor runs every work phase itself: Asset attempts
-//! through the Toolset's Asset attempt port, and Archive discovery,
-//! extraction and Archive Finalization as core's own modules over the
-//! Toolset's Archive seams. Every Optimization Run has a Run Toolset.
+//! Profile, and the executor runs every work phase itself: Asset processing,
+//! Archive discovery, Archive extraction and Archive Finalization as core's
+//! own modules over the Toolset's Asset backend and Archive seams. Every
+//! Optimization Run has a Run Toolset.
 //!
 //! The executor owns the run's Run Evidence and lends it mutably to each step
 //! in turn. Run Evidence enforces the canonical Run Phase order: the
@@ -181,9 +181,10 @@ fn prepare_run(
 ///
 /// Phases are observed only through the run's Run Observation Sink and
 /// cancellation only through `stop`. Each panic is contained once, by the
-/// module that owns its rule: the work phases contain an Asset attempt's,
-/// and Archive extraction and Archive Finalization their own. Errors are
-/// Run Evidence invariant violations; a stop says why the work stopped.
+/// module that owns its rule: [`BoundToolset`] contains Asset processing
+/// panics, and Archive extraction and Archive Finalization contain their own.
+/// Errors are Run Evidence invariant violations; a stop says why the work
+/// stopped.
 fn execute_toolset(
     preparation: &RunPreparation,
     choices: &WorkChoices,

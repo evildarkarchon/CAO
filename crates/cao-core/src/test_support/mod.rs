@@ -7,12 +7,14 @@
 //! Each fake here stands in for one seam trait, and fixture trees are real
 //! directories the scenarios create themselves.
 //!
-//! [`ScriptedToolset`] scripts a run's Asset attempt results, and
-//! [`ToolsetConfiguration`] returns a fresh Run Toolset over it to each run,
-//! so a scenario drives the real Run Executor through its Toolset path. The
-//! Toolset is built through the production constructor, so the run does core's
-//! real extraction and Archive Finalization over the scripted fake reader,
-//! writer, volume probe and [`ArchiveRules`](cao_archive_rules::ArchiveRules).
+//! [`ScriptedToolset`] configures a run's Asset backend (defaulting to a
+//! no-op backend) and fake Archive seams, and [`ToolsetConfiguration`] returns
+//! a fresh Run Toolset over it to each run, so a scenario drives the real Run
+//! Executor through its Toolset path. The Toolset is built through the
+//! production constructor, so the run does core's real Asset processing,
+//! Archive extraction and Archive Finalization over the configured backend,
+//! fake reader, writer, volume probe and
+//! [`ArchiveRules`](cao_archive_rules::ArchiveRules).
 //! [`ToolsetConfiguration::sse`] provides the all-supported [`sse_profile`]
 //! most scenarios configure, and [`execute_run`] runs a request through the
 //! real Run Executor with the services a scenario supplies.
@@ -49,6 +51,6 @@ pub use scheduling::{
     CountingInlineScheduler, DeferredScheduler, ExhaustedScheduler, GatedScheduler, WorkerHook,
 };
 pub use toolset::{
-    AssetAdapterMaker, AssetAttemptScript, AssetAttempts, ProviderLoads, ScriptedToolset,
-    SeamsBuilder, SeamsConfiguration, ToolsetConfiguration, execute_run,
+    AssetAttempts, AssetFactoryMaker, ProviderLoads, ScriptedToolset, SeamsBuilder,
+    SeamsConfiguration, ToolsetConfiguration, execute_run,
 };

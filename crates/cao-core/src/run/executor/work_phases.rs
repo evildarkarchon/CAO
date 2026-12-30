@@ -1,16 +1,16 @@
 //! The Run Executor's work phases: Archive-first discovery, definitive routing,
-//! Asset attempts and Archive Finalization.
+//! Asset processing and Archive Finalization.
 //!
 //! The executor calls [`run_work_phases`] with its mode-bound Run Toolset;
 //! the function walks each Mod Root for Archives, runs Archive discovery's
 //! preflight through [`BoundToolset::preflight_archives`], runs Extracting
 //! Archives through [`BoundToolset::extract_archives`], routes the Effective
-//! Asset Tree once, offers every Routed Asset to the Asset attempt port in
-//! Texture, Mesh, Animation order, recording each completed attempt before
-//! reporting it, and runs Archive Finalization through
+//! Asset Tree once, runs Processing Assets through
+//! [`BoundToolset::process_assets`], and runs Archive Finalization through
 //! [`BoundToolset::finalize_archives`]. The Toolset owns both Apply and Dry
-//! Run behavior for Archive extraction and Archive Finalization, so this
-//! module never branches on Execution Mode or reaches into the Archive seams.
+//! Run behavior for Asset processing, Archive extraction, and Archive
+//! Finalization, so this module never branches on Execution Mode or reaches
+//! into the Asset or Archive seams.
 //!
 //! Loose Assets take precedence over Archived Assets, and Archive Precedence
 //! decides between Archives in one Mod Root. Before the first extraction, a
@@ -23,22 +23,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use super::Stop;
 use crate::Error;
-use crate::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
-use crate::routing::{
-    AssetKind, AssetRouter, OptimizerTarget, RoutingDecision, RoutingLedger, SkipReason,
-};
+use crate::routing::{AssetKind, AssetRouter, RoutingDecision, RoutingLedger, SkipReason};
 use crate::run::archives::{Preflight, RootArchives, archive_order_key, relative_game_path};
 use crate::run::capacity::record_capacity_warning;
 use crate::run::{
-    ArchiveExtractionPlan, AssetInitializationCancelled, BoundToolset, CancellationToken,
-    MutableRunEvidence, RoutedAssetAttempt, RunDiagnostic, RunDiagnosticCode, RunPhase,
-    RunPhaseRecord, RunPreparation, TemporaryArtifactRegistry, WorkChoices, is_staging_name,
-    take_panic_message,
+    ArchiveExtractionPlan, BoundToolset, CancellationToken, MutableRunEvidence, RunDiagnostic,
+    RunDiagnosticCode, RunPhase, RunPhaseRecord, RunPreparation, TemporaryArtifactRegistry,
+    WorkChoices, is_staging_name,
 };
 
 /// Walks Mod Roots for regular files under the scope rules both discovery passes share.
@@ -169,21 +164,6 @@ impl Discovery<'_> {
     }
 }
 
-/// The Mod Root an Asset is attributed to: the longest prepared root
-/// containing it once links are resolved.
-///
-/// Resolution happens as the attempt starts, before it can remove a converted
-/// source, so a folder swapped for a link after discovery is attributed to
-/// the root it really leads into, or to none (C++ `weakly_canonical`). A path
-/// that cannot be resolved is attributed by its own spelling.
-fn attributed_mod_root<'p>(path: &Path, mod_roots: &'p [PathBuf]) -> Option<&'p PathBuf> {
-    let resolved = cao_winfs::weakly_canonical(path).unwrap_or_else(|_| path.to_path_buf());
-    mod_roots
-        .iter()
-        .filter(|root| resolved.starts_with(root))
-        .max_by_key(|root| root.as_os_str().len())
-}
-
 /// What a work Run Phase hands the run: whether the next phase runs, and what
 /// it needs from this one.
 ///
@@ -209,10 +189,9 @@ struct DiscoveredArchives {
     plans: Vec<ArchiveExtractionPlan>,
 }
 
-/// Runs Archive-first discovery, definitive routing, Asset attempts and
-/// Archive Finalization through `toolset`'s Asset attempt port and over its
-/// Archive seams. Archive extraction and Archive Finalization follow
-/// `choices`, the Run Request's Work Choices.
+/// Runs Archive-first discovery, definitive routing, Asset processing and
+/// Archive Finalization through `toolset`. Archive extraction and Archive
+/// Finalization follow `choices`, the Run Request's Work Choices.
 ///
 /// Completed facts enter `evidence`, which the executor lends for the whole
 /// call, before the run's Run Observation Sink sees them. The work phases
@@ -232,12 +211,11 @@ struct DiscoveredArchives {
 /// Archive counts at the end of the Archive pass and the nested Archive
 /// count after a complete definitive pass, so no exit carries them either.
 ///
-/// An Asset attempt's panic is contained here, as an unsafe Operation
-/// Failure with unknown mutation. Archive extraction and Archive
-/// Finalization contain their own panics and own their Apply vs Dry Run
-/// behavior behind [`BoundToolset`], so they are called without a second
-/// layer. Errors are Run Evidence invariant violations, which the executor
-/// raises after Safety Cleanup.
+/// Asset processing, Archive extraction and Archive Finalization contain
+/// their own panics and own their Apply vs Dry Run behavior behind
+/// [`BoundToolset`], so they are called without a second layer. Errors are
+/// Run Evidence invariant violations, which the executor raises after Safety
+/// Cleanup.
 ///
 /// Each work Run Phase runs in its own function or [`BoundToolset`] step;
 /// this function only chains them, stopping at the first `Break` and
@@ -290,7 +268,7 @@ pub(super) fn run_work_phases(
         ControlFlow::Break(stopped) => return Ok(ControlFlow::Break(stopped)),
     };
     if let stopped @ ControlFlow::Break(_) =
-        process_assets(preparation, toolset, evidence, ledger, artifacts, stop)?
+        toolset.process_assets(preparation, evidence, ledger, artifacts, stop)?
     {
         return Ok(stopped);
     }
@@ -465,110 +443,6 @@ fn build_effective_asset_tree(
     // partial one records none, so it reports no nested Archives.
     evidence.record_nested_archive_count(nested_archives.len())?;
     Ok(ControlFlow::Continue(router.route_all(&effective_paths)))
-}
-
-/// Runs the Processing Assets phase: opens it with `ledger` and offers every
-/// Routed Asset to `toolset`'s Asset attempt port in Texture, Mesh, Animation
-/// order, recording each completed attempt through the phase's handle before
-/// reporting it.
-///
-/// Cancellation is observed before each attempt and once more after the
-/// last; an attempt in flight always finishes. An attempt's panic is
-/// contained as an unsafe Operation Failure with unknown mutation, and an
-/// attempt that is not safe to continue stops the work. An Asset backend's
-/// report of cancellation stops it too, as [`Stop::BackendCancelled`], the
-/// one stop whose reason the executor needs.
-fn process_assets(
-    preparation: &RunPreparation,
-    toolset: &mut BoundToolset,
-    evidence: &mut MutableRunEvidence<'_>,
-    ledger: RoutingLedger,
-    artifacts: &mut TemporaryArtifactRegistry,
-    stop: &CancellationToken,
-) -> PhaseFlow {
-    // The evidence retains the ledger it opens Processing Assets with; this
-    // copy lets the loop iterate it while the handle records attempts.
-    let mut assets = evidence.open_processing_assets(ledger.clone())?;
-    for target in [
-        OptimizerTarget::Texture,
-        OptimizerTarget::Mesh,
-        OptimizerTarget::Animation,
-    ] {
-        for asset in ledger.routed_assets_for(target) {
-            if stop.is_cancelled() {
-                return Ok(ControlFlow::Break(Stop::Halted));
-            }
-            let path = asset.execution_path();
-            let attempt = match attributed_mod_root(path, preparation.mod_roots()) {
-                None => (
-                    PathBuf::new(),
-                    AssetExecutionResult::failed(
-                        AssetExecutionFailure::BackendException,
-                        "Routed Asset is outside prepared Mod Roots",
-                    )
-                    .with_mutation(MutationState::PartialOrUnknown)
-                    .with_safe_to_continue(false)
-                    .with_path(path),
-                ),
-                Some(mod_root) => {
-                    // An Asset attempt's diagnostics are retained, not published,
-                    // so they publish with the run's other deferred diagnostics.
-                    // The open phase's handle holds the evidence, so they are
-                    // retained through it.
-                    let mut retain =
-                        |diagnostic: RunDiagnostic| assets.retain_diagnostic(diagnostic);
-                    match catch_unwind(AssertUnwindSafe(|| {
-                        toolset.asset_attempt().attempt(
-                            asset,
-                            mod_root,
-                            artifacts,
-                            stop,
-                            &mut retain,
-                        )
-                    })) {
-                        Ok(Ok(result)) => (mod_root.clone(), result),
-                        Ok(Err(AssetInitializationCancelled)) => {
-                            // The backend reported this cancellation; the token
-                            // need not show it, so the stop carries it to the
-                            // executor's one sample at Safety Cleanup rather
-                            // than the work phases recording it themselves.
-                            return Ok(ControlFlow::Break(Stop::BackendCancelled));
-                        }
-                        // A panic cannot establish whether durable bytes were committed.
-                        Err(payload) => (
-                            mod_root.clone(),
-                            AssetExecutionResult::failed(
-                                AssetExecutionFailure::BackendException,
-                                take_panic_message(payload),
-                            )
-                            .with_mutation(MutationState::PartialOrUnknown)
-                            .with_safe_to_continue(false)
-                            .with_path(path),
-                        ),
-                    }
-                }
-            };
-            let (mod_root, result) = attempt;
-            let safe_to_continue = result.safe_to_continue();
-            assets.record(RoutedAssetAttempt {
-                mod_root,
-                asset: asset.clone(),
-                result,
-            })?;
-            // A failed attempt still completes progress, but uncertain mutation
-            // makes every later attempt and Archive Finalization unsafe.
-            if !safe_to_continue {
-                return Ok(ControlFlow::Break(Stop::Halted));
-            }
-        }
-    }
-    // Cancellation raised during the last attempt has no later loop head to
-    // observe it, and a finalizer need not check it either.
-    Ok(if stop.is_cancelled() {
-        ControlFlow::Break(Stop::Halted)
-    } else {
-        ControlFlow::Continue(())
-    })
 }
 
 /// Reports whether routing recognizes the path as an Archive, enabled or not.

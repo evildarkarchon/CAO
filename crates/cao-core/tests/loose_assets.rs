@@ -28,8 +28,8 @@ use cao_core::run::{
     RunPhaseRecord, RunPhaseStatus, RunProgress, RunRequest, RunServices, create_run_id,
 };
 use cao_core::test_support::{
-    EventLog, FakeArchiveWriter, FakeBackend, FakeBackendFactory, GatedScheduler, Observed,
-    RecordingSink, ScriptedToolset, entry, write_archive,
+    EventLog, FakeArchiveWriter, FakeBackendFactory, GatedScheduler, Observed, RecordingSink,
+    ScriptedToolset, entry, write_archive,
 };
 use common::{
     HandleSlot, backend_toolset, canonical, converting_configuration, junction, reclaim, request,
@@ -458,12 +458,10 @@ struct CancellingFactory {
 }
 
 impl AssetBackendFactory for CancellingFactory {
-    type Backend = FakeBackend;
-
     fn create(
         &mut self,
         _stop: &CancellationToken,
-    ) -> Result<BackendCreation<FakeBackend>, BackendCreationError> {
+    ) -> Result<BackendCreation, BackendCreationError> {
         self.creations.fetch_add(1, Ordering::SeqCst);
         Ok(BackendCreation::Cancelled)
     }

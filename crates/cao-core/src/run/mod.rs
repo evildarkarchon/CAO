@@ -1,12 +1,10 @@
 //! The Optimization Run: its lifecycle, evidence, executor, scheduling and service.
 //!
-//! Ported from the C++ `cao::run` module (`src/Run`). The public entry point is
-//! [`OptimizationRunService`]; beneath it, [`RunExecutor`] is the synchronous,
-//! deterministic seam (ADR-0001).
+//! The public entry point is [`OptimizationRunService`]; beneath it,
+//! [`RunExecutor`] is the synchronous, deterministic seam (ADR-0001).
 
 mod archives;
 mod artifacts;
-mod asset_attempt;
 mod byte_size;
 mod capacity;
 mod evidence;
@@ -32,9 +30,6 @@ pub use artifacts::{
     TemporaryArtifactRegistry,
 };
 pub(crate) use artifacts::{fingerprint, ineligibility, probe_ineligibility};
-pub use asset_attempt::{
-    AssetAttemptAdapter, AssetBackendFactory, BackendCreation, BackendCreationError,
-};
 pub use byte_size::ByteSize;
 pub use capacity::CapacityShortage;
 pub use evidence::{
@@ -64,7 +59,9 @@ pub use service::{OptimizationRunService, RunEventDispatcher, RunHandle, StartEr
 pub use source_pin::{LoadingPluginPin, SourceDirectoryPins, SourceFilePin, SourcePinError};
 pub use staging::{StagingError, is_staging_name};
 pub(crate) use toolset::BoundToolset;
-pub use toolset::{ArchiveSeams, AssetAttemptPort, AssetInitializationCancelled, RunToolset};
+pub use toolset::{
+    ArchiveSeams, AssetBackendFactory, BackendCreation, BackendCreationError, RunToolset,
+};
 pub use work_choices::{
     MeshChoices, MeshLevel, ResizeRatio, ResizeSize, TextureChoices, TextureResizeChoice,
     WorkChoiceError, WorkChoices,

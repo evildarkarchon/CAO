@@ -31,9 +31,9 @@ use cao_core::run::{
     WorkChoices,
 };
 use cao_core::test_support::{
-    CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
-    RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, sse_capabilities,
-    sse_profile, write_archive,
+    CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory,
+    FakeVolumeProbe, Observed, RecordingSink, ScriptedToolset, ToolsetConfiguration, entry,
+    execute_run, sse_capabilities, sse_profile, write_archive,
 };
 use common::{
     canonical, no_work_request, request, scratch_dir, test_configuration,
@@ -955,7 +955,9 @@ fn an_asset_retargeted_after_discovery_is_attributed_to_the_root_containing_it()
                 }
             }
         });
-        let toolset = Arc::new(ScriptedToolset::default());
+        let factory = FakeBackendFactory::default();
+        let creations = Arc::clone(&factory.creations);
+        let toolset = Arc::new(ScriptedToolset::default().with_backend(factory));
         let request = RunRequest::new(
             "SkyrimSE",
             ExecutionMode::Apply,
@@ -980,12 +982,37 @@ fn an_asset_retargeted_after_discovery_is_attributed_to_the_root_containing_it()
         if outside {
             assert_eq!(result.outcome(), RunOutcome::Failed, "{row}");
             assert_eq!(result.asset_attempts().len(), 1, "{row}");
+            assert_eq!(
+                creations.load(Ordering::SeqCst),
+                0,
+                "{row}: out-of-root asset is rejected before backend creation"
+            );
             assert!(toolset.attempted().is_empty(), "{row}: never offered");
             assert_eq!(attempt.mod_root, PathBuf::new(), "{row}");
+            assert_eq!(
+                attempt.result.failure(),
+                Some(AssetExecutionFailure::BackendException),
+                "{row}"
+            );
             assert!(!attempt.result.safe_to_continue(), "{row}");
         } else {
-            assert_eq!(result.outcome(), RunOutcome::Succeeded, "{row}");
+            assert_eq!(
+                creations.load(Ordering::SeqCst),
+                1,
+                "{row}: attributed asset reaches backend creation"
+            );
+            assert_eq!(
+                result.outcome(),
+                RunOutcome::CompletedWithFailures,
+                "{row}: real Apply confinement refuses the junction-retargeted destination"
+            );
             assert_eq!(attempt.mod_root, second, "{row}");
+            assert_eq!(
+                attempt.result.failure(),
+                Some(AssetExecutionFailure::StagingFailed),
+                "{row}"
+            );
+            assert!(attempt.result.safe_to_continue(), "{row}");
         }
         assert_eq!(read(&target.join("asset.dds")), "target bytes", "{row}");
         assert_safety_cleanup_executed(&result, row);

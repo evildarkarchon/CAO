@@ -1,8 +1,8 @@
 //! The Run Executor driven through a Run Toolset: the configuration provider
-//! returns the run's Asset attempt port and Archive seams beside its Run
-//! Configuration, and the executor runs every work phase itself (#550), with
-//! core's own Archive extraction and Archive Finalization over the seams
-//! (#581).
+//! returns the run's Asset backend factory and Archive seams beside its
+//! Selected Profile, and the executor runs every work phase itself, with core's
+//! own Asset processing, Archive extraction, and Archive Finalization behind
+//! the Toolset.
 //!
 //! These scenarios prove the Toolset path at the executor's interface,
 //! including that each panic is contained once, by the module that owns its
@@ -14,18 +14,26 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cao_core::execution::{AssetBackendError, AssetExecutionFailure, LoadFailure, MutationState};
-use cao_core::routing::{ExecutionMode, RequestedWork};
+use cao_archive_rules::{ArchiveRules, Game};
+use cao_core::Error;
+use cao_core::execution::{
+    AssetBackendError, AssetExecutionBackend, AssetExecutionFailure, AssetExecutionResult,
+    ExecutionTarget, LoadFailure, MutationState,
+};
+use cao_core::routing::{
+    AssetOperations, ExecutionMode, MeshVariant, RequestedWork, RoutedAsset, TextureVariant,
+};
 use cao_core::run::{
     ArchiveExtractionFailure, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
-    CancellationToken, ModSelection, OptimizationRunResult, RunConfigurationProvider,
-    RunDiagnostic, RunDiagnosticCode, RunOutcome, RunPhase, RunPhaseRecord, RunPhaseStatus,
-    RunRequest,
+    ArchiveSeams, AssetBackendFactory, BackendCreation, BackendCreationError, CancellationToken,
+    ModSelection, OptimizationRunResult, RunConfigurationProvider, RunDiagnostic,
+    RunDiagnosticCode, RunOutcome, RunPhase, RunPhaseRecord, RunPhaseStatus, RunRequest,
+    RunToolset, SelectedProfile,
 };
 use cao_core::test_support::{
     CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory,
-    FixedConfiguration, Observed, RecordingSink, ScriptedToolset, ToolsetConfiguration, entry,
-    execute_run, sse_profile, write_archive,
+    FakeVolumeProbe, FixedConfiguration, Observed, RecordingSink, ScriptedToolset,
+    ToolsetConfiguration, entry, execute_run, sse_profile, write_archive,
 };
 use common::{canonical, request, scratch_dir, snapshot_tree, write_tree};
 
@@ -393,7 +401,7 @@ fn an_extraction_left_partial_is_unknown_mutation_that_stops_the_run() {
 }
 
 #[test]
-fn an_asset_attempt_port_panic_is_an_unsafe_operation_failure() {
+fn a_backend_panic_is_an_unsafe_operation_failure() {
     let root = scratch_dir("toolset-asset-panic");
     write_tree(&root, &["textures/a.dds", "textures/b.dds"]);
     let toolset =
@@ -423,7 +431,7 @@ fn an_asset_attempt_port_panic_is_an_unsafe_operation_failure() {
         MutationState::PartialOrUnknown
     );
     assert!(!attempt.result.safe_to_continue());
-    assert!(result.failures().is_empty(), "contained at the port");
+    assert!(result.failures().is_empty(), "contained by BoundToolset");
     assert!(
         result.archive_finalization().is_none(),
         "unsafe work never reaches Archive Finalization"
@@ -431,7 +439,7 @@ fn an_asset_attempt_port_panic_is_an_unsafe_operation_failure() {
 }
 
 #[test]
-fn a_fake_backend_runs_behind_the_production_asset_attempt_adapter() {
+fn a_fake_backend_runs_behind_the_run_toolset() {
     let root = scratch_dir("toolset-fake-backend");
     write_tree(&root, &["textures/a.dds", "textures/unloadable.dds"]);
     let diagnostic = RunDiagnostic::new(
@@ -744,6 +752,189 @@ fn an_asset_hook_honors_cancelling_at_attempt() {
         b"committed"
     );
     assert!(result.archive_finalization().is_none());
+}
+
+/// Direct `RunToolset::new` accepts an object-safe `Box<dyn AssetBackendFactory>`
+/// without an intermediate adapter, lazily creates the backend once, retains
+/// creation diagnostics, and runs Quarantine after `attempt_finished`.
+#[test]
+fn run_toolset_accepts_an_object_safe_backend_factory_directly() {
+    struct DirectFactoryProvider {
+        factory: FakeBackendFactory,
+    }
+
+    impl RunConfigurationProvider for DirectFactoryProvider {
+        fn load(&self, _request: &RunRequest) -> Result<(SelectedProfile, RunToolset), Error> {
+            let factory: Box<dyn AssetBackendFactory> = Box::new(self.factory.clone());
+            let seams = ArchiveSeams {
+                reader: Arc::new(FakeArchiveReader::default()),
+                volume_probe: Arc::new(FakeVolumeProbe::default()),
+                writer: Arc::new(FakeArchiveWriter::default()),
+            };
+            Ok((
+                sse_profile(),
+                RunToolset::new(factory, seams, ArchiveRules::for_profile(Game::Sse, None)),
+            ))
+        }
+    }
+
+    let root = scratch_dir("toolset-direct-factory");
+    write_tree(&root, &["textures/a.dds", "textures/unloadable.dds"]);
+    let diagnostic = RunDiagnostic::new(
+        RunDiagnosticCode::PluginUnreadable,
+        RunPhase::ProcessingAssets,
+        "an unreadable plugin",
+    );
+    let factory = FakeBackendFactory {
+        diagnostics: vec![diagnostic.clone()],
+        ..FakeBackendFactory::default()
+    };
+    let creations = Arc::clone(&factory.creations);
+    let provider = DirectFactoryProvider { factory };
+    let sink = RecordingSink::default();
+
+    let result = execute_run(
+        &request(
+            ExecutionMode::Apply,
+            &root,
+            &[RequestedWork::NativeTextureOptimization],
+        ),
+        Some(&sink),
+        Some(&provider),
+        &CancellationToken::new(),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
+    assert_eq!(creations.load(Ordering::SeqCst), 1);
+    assert_eq!(result.diagnostics(), std::slice::from_ref(&diagnostic));
+    assert!(sink.observed().contains(&Observed::Diagnostic(diagnostic)));
+    assert!(root.join("textures/unloadable.dds.caobad").exists());
+}
+
+/// Panics inside `AssetBackendFactory::create` or
+/// `AssetExecutionBackend::attempt_finished` are contained by the Run Toolset
+/// as unsafe `BackendException` Operation Failures with `PartialOrUnknown`
+/// mutation, stopping later attempts and Archive Finalization.
+#[test]
+fn factory_and_attempt_finished_panics_are_contained_as_unsafe_backend_exceptions() {
+    struct PanickingFactory;
+
+    impl AssetBackendFactory for PanickingFactory {
+        fn create(
+            &mut self,
+            _stop: &CancellationToken,
+        ) -> Result<BackendCreation, BackendCreationError> {
+            panic!("factory create panicked");
+        }
+    }
+
+    struct PanickingFinishedBackend;
+
+    impl AssetExecutionBackend for PanickingFinishedBackend {
+        fn optimize_texture(
+            &mut self,
+            _path: &Path,
+            _variant: TextureVariant,
+            _operations: AssetOperations,
+            _target: &mut ExecutionTarget<'_>,
+        ) -> Result<(), AssetBackendError> {
+            Ok(())
+        }
+
+        fn optimize_mesh(
+            &mut self,
+            _path: &Path,
+            _variant: MeshVariant,
+            _operations: AssetOperations,
+            _mod_root: &Path,
+            _target: &mut ExecutionTarget<'_>,
+        ) -> Result<(), AssetBackendError> {
+            Ok(())
+        }
+
+        fn optimize_animation(
+            &mut self,
+            _path: &Path,
+            _target: &mut ExecutionTarget<'_>,
+        ) -> Result<(), AssetBackendError> {
+            Ok(())
+        }
+
+        fn attempt_finished(&mut self, _asset: &RoutedAsset, _result: &AssetExecutionResult) {
+            panic!("attempt_finished panicked");
+        }
+    }
+
+    struct PanickingFinishedFactory;
+
+    impl AssetBackendFactory for PanickingFinishedFactory {
+        fn create(
+            &mut self,
+            _stop: &CancellationToken,
+        ) -> Result<BackendCreation, BackendCreationError> {
+            Ok(BackendCreation::Created {
+                backend: Box::new(PanickingFinishedBackend),
+                diagnostics: Vec::new(),
+            })
+        }
+    }
+
+    for (row, expected_message, toolset) in [
+        (
+            "factory create",
+            "factory create panicked",
+            Arc::new(ScriptedToolset::default().with_backend_factory(|| PanickingFactory)),
+        ),
+        (
+            "attempt_finished",
+            "attempt_finished panicked",
+            Arc::new(ScriptedToolset::default().with_backend_factory(|| PanickingFinishedFactory)),
+        ),
+    ] {
+        let root = canonical(&scratch_dir(&format!(
+            "toolset-panic-{}",
+            row.replace(' ', "-")
+        )));
+        write_tree(&root, &["textures/a.dds", "textures/b.dds"]);
+
+        let result = execute(
+            &request(
+                ExecutionMode::Apply,
+                &root,
+                &[RequestedWork::NativeTextureOptimization],
+            ),
+            &ToolsetConfiguration::sse(Arc::clone(&toolset)),
+            &RecordingSink::default(),
+            &CancellationToken::new(),
+        );
+
+        assert_eq!(result.outcome(), RunOutcome::Failed, "{row}");
+        assert!(result.failures().is_empty(), "{row}: contained as attempt");
+        assert!(result.archive_finalization().is_none(), "{row}");
+        let [attempt] = result.asset_attempts() else {
+            panic!(
+                "{row}: expected one attempt, got {:?}",
+                result.asset_attempts()
+            );
+        };
+        assert_eq!(
+            attempt.result.failure(),
+            Some(AssetExecutionFailure::BackendException),
+            "{row}"
+        );
+        assert_eq!(
+            attempt.result.mutation_state(),
+            MutationState::PartialOrUnknown,
+            "{row}"
+        );
+        assert!(!attempt.result.safe_to_continue(), "{row}");
+        assert_eq!(
+            attempt.result.affected_path(),
+            root.join("textures").join("a.dds"),
+            "{row}"
+        );
+        assert_eq!(attempt.result.message(), expected_message, "{row}");
+    }
 }
 
 /// The Apply or Dry Run request over native Textures and Archive extraction

@@ -7,54 +7,36 @@ use std::sync::{Arc, Mutex};
 
 use cao_archive_rules::{ArchiveRules, Game};
 
-use crate::CompletedMutation;
 use crate::Error;
 use crate::execution::{
     AssetBackendError, AssetExecutionBackend, AssetExecutionResult, ExecutionTarget,
 };
 use crate::routing::{AssetOperations, MeshVariant, RoutedAsset, TextureVariant};
 use crate::run::{
-    ArchiveSeams, AssetAttemptAdapter, AssetAttemptPort, AssetBackendFactory,
-    AssetInitializationCancelled, BackendCreation, BackendCreationError, CancellationToken,
-    OptimizationRunResult, RunConfigurationProvider, RunDiagnostic, RunExecutor,
-    RunObservationSink, RunRequest, RunServices, RunToolset, SelectedProfile,
-    TemporaryArtifactRegistry, create_run_id,
+    ArchiveSeams, AssetBackendFactory, BackendCreation, BackendCreationError, CancellationToken,
+    OptimizationRunResult, RunConfigurationProvider, RunExecutor, RunObservationSink, RunRequest,
+    RunServices, RunToolset, SelectedProfile, create_run_id,
 };
 use crate::test_support::{
     FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory, FakeVolumeProbe, sse_profile,
 };
 
-/// What a scripted Asset attempt returns for one Routed Asset and its frozen
-/// Mod Root. It may stage through the lent registry, or panic.
-pub type AssetAttemptScript = Box<
-    dyn Fn(
-            &RoutedAsset,
-            &Path,
-            &mut TemporaryArtifactRegistry,
-        ) -> Result<AssetExecutionResult, AssetInitializationCancelled>
-        + Send
-        + Sync,
->;
+/// Makes a fresh [`AssetBackendFactory`] for each Toolset.
+pub type AssetFactoryMaker = Box<dyn Fn() -> Box<dyn AssetBackendFactory> + Send + Sync>;
 
-/// Makes a fresh Asset attempt port for each Toolset: the production
-/// [`AssetAttemptAdapter`] over a scenario's own backend factory.
-pub type AssetAdapterMaker = Box<dyn Fn() -> Box<dyn AssetAttemptPort> + Send + Sync>;
-
-/// How a [`ScriptedToolset`]'s Asset attempts are produced.
+/// How a [`ScriptedToolset`]'s Asset backend is produced.
 #[derive(Default)]
 pub enum AssetAttempts {
-    /// Every attempt succeeds with no mutation.
+    /// Every Asset runs through a minimal no-op backend that reports no
+    /// changes.
     #[default]
     Succeeding,
-    /// Every attempt returns what this script returns.
-    Scripted(AssetAttemptScript),
-    /// Attempts go through the production [`AssetAttemptAdapter`] over a
-    /// clone of this fake backend factory, which each run's Toolset creates
-    /// its backend from afresh.
+    /// Attempts go through a clone of this fake backend factory, which each
+    /// run's Toolset creates its backend from afresh.
     FakeBackend(FakeBackendFactory),
-    /// Attempts go through the production [`AssetAttemptAdapter`] this makes
-    /// afresh for each run's Toolset, over a scenario's own backend factory.
-    Adapter(AssetAdapterMaker),
+    /// Attempts go through the backend factory this makes afresh for each
+    /// run's Toolset.
+    Factory(AssetFactoryMaker),
 }
 
 /// A Run Toolset scripted per scenario, shared between the scenario and the
@@ -85,8 +67,8 @@ pub struct ScriptedToolset {
     /// The Archive writer core's Archive Finalization writes through; keep a
     /// clone to read its writes.
     pub writer: Arc<FakeArchiveWriter>,
-    /// Each Asset attempt's execution path and the Mod Root it was handed.
-    pub attempts: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// Each attempted Asset's execution path, in order.
+    pub attempts: Mutex<Vec<PathBuf>>,
 }
 
 impl Default for ScriptedToolset {
@@ -104,27 +86,8 @@ impl Default for ScriptedToolset {
 }
 
 impl ScriptedToolset {
-    /// Scripts every Asset attempt's result.
-    pub fn with_assets(
-        self,
-        script: impl Fn(
-            &RoutedAsset,
-            &Path,
-            &mut TemporaryArtifactRegistry,
-        ) -> Result<AssetExecutionResult, AssetInitializationCancelled>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self {
-            assets: AssetAttempts::Scripted(Box::new(script)),
-            ..self
-        }
-    }
-
-    /// Drives Asset attempts through the production Asset attempt adapter
-    /// over `factory`'s fake backend; keep clones of its shared logs to
-    /// observe it.
+    /// Drives Asset attempts through `factory`'s fake backend; keep clones of
+    /// its shared logs to observe it.
     pub fn with_backend(self, factory: FakeBackendFactory) -> Self {
         Self {
             assets: AssetAttempts::FakeBackend(factory),
@@ -132,17 +95,15 @@ impl ScriptedToolset {
         }
     }
 
-    /// Drives Asset attempts through the production Asset attempt adapter
-    /// over a backend factory `make` creates afresh for each Toolset, for a
-    /// scenario whose backend the shared fake backend cannot stand in for.
+    /// Drives Asset attempts through a backend factory `make` creates afresh
+    /// for each Toolset, for a scenario whose backend the shared fake backend
+    /// cannot stand in for.
     pub fn with_backend_factory<F>(self, make: impl Fn() -> F + Send + Sync + 'static) -> Self
     where
         F: AssetBackendFactory + 'static,
     {
         Self {
-            assets: AssetAttempts::Adapter(Box::new(move || {
-                Box::new(AssetAttemptAdapter::new(make()))
-            })),
+            assets: AssetAttempts::Factory(Box::new(move || Box::new(make()))),
             ..self
         }
     }
@@ -151,10 +112,8 @@ impl ScriptedToolset {
     /// Executor seam, forwarding each attempt's execution path and
     /// [`ExecutionTarget`] to `hook`.
     ///
-    /// Unlike [`Self::with_assets`], this never bypasses staging, publication,
-    /// idempotency, abandonment, or Quarantine. It preserves
-    /// [`Self::attempted`] and [`Self::cancelling_at_attempt`], and may be
-    /// reused across multiple runs on the same `ScriptedToolset`.
+    /// Preserves [`Self::attempted`] and [`Self::cancelling_at_attempt`], and
+    /// may be reused across multiple runs on the same `ScriptedToolset`.
     pub fn with_asset_hook(
         self,
         hook: impl Fn(&Path, &mut ExecutionTarget<'_>) -> Result<(), AssetBackendError>
@@ -177,8 +136,8 @@ impl ScriptedToolset {
 
     /// A fresh Run Toolset over this script, as a provider returns for one
     /// run, built through the production [`RunToolset::new`] over the fake
-    /// Archive seams and `self.archive_rules`. A scripted fake backend, or a
-    /// scripted adapter, is created afresh for each Toolset.
+    /// Archive seams and `self.archive_rules`. A configured backend factory is
+    /// created afresh for each Toolset.
     pub fn toolset(self: &Arc<Self>) -> RunToolset {
         self.toolset_over(self.fake_seams(), self.archive_rules)
     }
@@ -202,17 +161,15 @@ impl ScriptedToolset {
         seams: ArchiveSeams,
         archive_rules: ArchiveRules,
     ) -> RunToolset {
-        let backend: Option<Box<dyn AssetAttemptPort>> = match &self.assets {
-            AssetAttempts::FakeBackend(factory) => {
-                Some(Box::new(AssetAttemptAdapter::new(factory.clone())))
-            }
-            AssetAttempts::Adapter(make) => Some(make()),
-            AssetAttempts::Succeeding | AssetAttempts::Scripted(_) => None,
+        let factory: Box<dyn AssetBackendFactory> = match &self.assets {
+            AssetAttempts::Succeeding => Box::new(NoopBackendFactory),
+            AssetAttempts::FakeBackend(factory) => Box::new(factory.clone()),
+            AssetAttempts::Factory(make) => make(),
         };
         RunToolset::new(
-            Box::new(ScriptedAssetAttempt {
+            Box::new(ObservingBackendFactory {
                 script: Arc::clone(self),
-                backend,
+                inner: factory,
             }),
             seams,
             archive_rules,
@@ -221,14 +178,56 @@ impl ScriptedToolset {
 
     /// The execution path of every Asset attempt so far, in order.
     pub fn attempted(&self) -> Vec<PathBuf> {
-        let attempts = self.attempts.lock().unwrap();
-        attempts.iter().map(|(path, _)| path.clone()).collect()
+        self.attempts.lock().unwrap().clone()
+    }
+}
+
+/// Minimal no-op [`AssetExecutionBackend`] backing [`AssetAttempts::Succeeding`].
+struct NoopBackend;
+
+impl AssetExecutionBackend for NoopBackend {
+    fn optimize_texture(
+        &mut self,
+        _path: &Path,
+        _variant: TextureVariant,
+        _operations: AssetOperations,
+        _target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        Ok(())
     }
 
-    /// The Mod Root handed to every Asset attempt so far, in order.
-    pub fn attempted_roots(&self) -> Vec<PathBuf> {
-        let attempts = self.attempts.lock().unwrap();
-        attempts.iter().map(|(_, root)| root.clone()).collect()
+    fn optimize_mesh(
+        &mut self,
+        _path: &Path,
+        _variant: MeshVariant,
+        _operations: AssetOperations,
+        _mod_root: &Path,
+        _target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        Ok(())
+    }
+
+    fn optimize_animation(
+        &mut self,
+        _path: &Path,
+        _target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        Ok(())
+    }
+}
+
+/// Factory creating [`NoopBackend`] for [`AssetAttempts::Succeeding`].
+struct NoopBackendFactory;
+
+impl AssetBackendFactory for NoopBackendFactory {
+    fn create(
+        &mut self,
+        _stop: &CancellationToken,
+    ) -> Result<BackendCreation, BackendCreationError> {
+        Ok(BackendCreation::Created {
+            backend: Box::new(NoopBackend),
+            diagnostics: Vec::new(),
+        })
     }
 }
 
@@ -275,51 +274,114 @@ impl AssetExecutionBackend for HookAssetBackend {
 struct HookAssetBackendFactory(Arc<AssetHook>);
 
 impl AssetBackendFactory for HookAssetBackendFactory {
-    type Backend = HookAssetBackend;
-
     fn create(
         &mut self,
         _stop: &CancellationToken,
-    ) -> Result<BackendCreation<HookAssetBackend>, BackendCreationError> {
+    ) -> Result<BackendCreation, BackendCreationError> {
         Ok(BackendCreation::Created {
-            backend: HookAssetBackend(Arc::clone(&self.0)),
+            backend: Box::new(HookAssetBackend(Arc::clone(&self.0))),
             diagnostics: Vec::new(),
         })
     }
 }
 
-/// The scripted Asset attempt port.
-struct ScriptedAssetAttempt {
+/// Wraps a configured [`AssetBackendFactory`] to install [`ObservingBackend`]
+/// around each created backend while leaving initialization untouched.
+struct ObservingBackendFactory {
     script: Arc<ScriptedToolset>,
-    /// The production adapter over a fake backend or a scenario's own
-    /// backend factory, when [`ScriptedToolset::assets`] scripts one.
-    backend: Option<Box<dyn AssetAttemptPort>>,
+    inner: Box<dyn AssetBackendFactory>,
 }
 
-impl AssetAttemptPort for ScriptedAssetAttempt {
-    fn attempt(
+impl AssetBackendFactory for ObservingBackendFactory {
+    fn create(
         &mut self,
-        asset: &RoutedAsset,
-        mod_root: &Path,
-        artifacts: &mut TemporaryArtifactRegistry,
         stop: &CancellationToken,
-        retain: &mut dyn FnMut(RunDiagnostic),
-    ) -> Result<AssetExecutionResult, AssetInitializationCancelled> {
+    ) -> Result<BackendCreation, BackendCreationError> {
+        match self.inner.create(stop)? {
+            BackendCreation::Created {
+                backend,
+                diagnostics,
+            } => Ok(BackendCreation::Created {
+                backend: Box::new(ObservingBackend {
+                    script: Arc::clone(&self.script),
+                    stop: stop.clone(),
+                    inner: backend,
+                    recorded_current: false,
+                }),
+                diagnostics,
+            }),
+            BackendCreation::Cancelled => Ok(BackendCreation::Cancelled),
+        }
+    }
+}
+
+/// Wraps a created [`AssetExecutionBackend`] so [`ScriptedToolset::attempted`]
+/// and [`ScriptedToolset::cancelling_at_attempt`] observe every Asset attempt
+/// (including early executor rejections that reach only `attempt_finished`)
+/// without bypassing core's Asset Executor.
+struct ObservingBackend {
+    script: Arc<ScriptedToolset>,
+    stop: CancellationToken,
+    inner: Box<dyn AssetExecutionBackend>,
+    recorded_current: bool,
+}
+
+impl ObservingBackend {
+    fn record_attempt(&mut self, path: &Path) {
         let started = {
             let mut attempts = self.script.attempts.lock().unwrap();
-            attempts.push((asset.execution_path().to_path_buf(), mod_root.to_path_buf()));
+            attempts.push(path.to_path_buf());
             attempts.len()
         };
         if self.script.cancel_at_attempt == Some(started) {
-            stop.cancel();
+            self.stop.cancel();
         }
-        if let Some(backend) = &mut self.backend {
-            return backend.attempt(asset, mod_root, artifacts, stop, retain);
+    }
+}
+
+impl AssetExecutionBackend for ObservingBackend {
+    fn optimize_texture(
+        &mut self,
+        path: &Path,
+        variant: TextureVariant,
+        operations: AssetOperations,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        self.recorded_current = true;
+        self.record_attempt(path);
+        self.inner
+            .optimize_texture(path, variant, operations, target)
+    }
+
+    fn optimize_mesh(
+        &mut self,
+        path: &Path,
+        variant: MeshVariant,
+        operations: AssetOperations,
+        mod_root: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        self.recorded_current = true;
+        self.record_attempt(path);
+        self.inner
+            .optimize_mesh(path, variant, operations, mod_root, target)
+    }
+
+    fn optimize_animation(
+        &mut self,
+        path: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        self.recorded_current = true;
+        self.record_attempt(path);
+        self.inner.optimize_animation(path, target)
+    }
+
+    fn attempt_finished(&mut self, asset: &RoutedAsset, result: &AssetExecutionResult) {
+        if !std::mem::replace(&mut self.recorded_current, false) {
+            self.record_attempt(asset.execution_path());
         }
-        match &self.script.assets {
-            AssetAttempts::Scripted(script) => script(asset, mod_root, artifacts),
-            _ => Ok(AssetExecutionResult::success(CompletedMutation::None)),
-        }
+        self.inner.attempt_finished(asset, result);
     }
 }
 

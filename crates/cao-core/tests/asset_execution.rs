@@ -32,9 +32,7 @@ use cao_core::run::{
     OptimizationRunResult, RunDiagnostic, RunDiagnosticCode, RunExecutor, RunFailureCode,
     RunObservationSink, RunOutcome, RunPhase, RunServices, create_run_id, is_staging_name,
 };
-use cao_core::test_support::{
-    FakeBackend, FakeBackendFactory, Observed, RecordingSink, ScriptedToolset,
-};
+use cao_core::test_support::{FakeBackendFactory, Observed, RecordingSink, ScriptedToolset};
 use cao_winfs::{Access, Open, Share};
 use common::{canonical, converting_configuration, scratch_dir, toolset_configuration};
 
@@ -362,15 +360,13 @@ impl SharedBackend {
 }
 
 impl AssetBackendFactory for SharedBackend {
-    type Backend = SharedBackend;
-
     /// Hands the Run Toolset the scenario's own backend, with no diagnostics.
     fn create(
         &mut self,
         _stop: &CancellationToken,
-    ) -> Result<BackendCreation<SharedBackend>, BackendCreationError> {
+    ) -> Result<BackendCreation, BackendCreationError> {
         Ok(BackendCreation::Created {
-            backend: self.clone(),
+            backend: Box::new(self.clone()),
             diagnostics: Vec::new(),
         })
     }
@@ -2469,12 +2465,10 @@ fn published_diagnostics(sink: &RecordingSink) -> Vec<RunDiagnostic> {
 struct CancellingBackendFactory(FakeBackendFactory);
 
 impl AssetBackendFactory for CancellingBackendFactory {
-    type Backend = FakeBackend;
-
     fn create(
         &mut self,
         _stop: &CancellationToken,
-    ) -> Result<BackendCreation<FakeBackend>, BackendCreationError> {
+    ) -> Result<BackendCreation, BackendCreationError> {
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         self.0.create(&cancelled)

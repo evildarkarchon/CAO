@@ -104,7 +104,7 @@ impl FakeBackend {
 /// The backend factory of the fake backend, scripted per scenario.
 ///
 /// Every handle is shared, so a scenario can keep a clone after handing the
-/// factory to an [`AssetAttemptAdapter`](crate::run::AssetAttemptAdapter).
+/// factory to [`RunToolset`](crate::run::RunToolset).
 #[derive(Clone, Default)]
 pub struct FakeBackendFactory {
     /// The call log every created backend appends to.
@@ -122,15 +122,13 @@ pub struct FakeBackendFactory {
 }
 
 impl AssetBackendFactory for FakeBackendFactory {
-    type Backend = FakeBackend;
-
     /// Creates a [`FakeBackend`] over the shared logs, unless `failure` is
     /// scripted. A cancelled `stop` is observed as the production factory's
     /// Headpart Mesh scan observes it: as cancelled initialization.
     fn create(
         &mut self,
         stop: &CancellationToken,
-    ) -> Result<BackendCreation<FakeBackend>, BackendCreationError> {
+    ) -> Result<BackendCreation, BackendCreationError> {
         self.creations.fetch_add(1, Ordering::SeqCst);
         if stop.is_cancelled() {
             return Ok(BackendCreation::Cancelled);
@@ -140,10 +138,10 @@ impl AssetBackendFactory for FakeBackendFactory {
                 .with_diagnostics(self.diagnostics.clone()));
         }
         Ok(BackendCreation::Created {
-            backend: FakeBackend {
+            backend: Box::new(FakeBackend {
                 finished: Arc::clone(&self.finished),
                 ..FakeBackend::new(Arc::clone(&self.calls))
-            },
+            }),
             diagnostics: self.diagnostics.clone(),
         })
     }
