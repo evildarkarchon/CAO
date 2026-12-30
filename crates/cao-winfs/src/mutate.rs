@@ -37,19 +37,16 @@ pub enum RenameMode {
 /// that has open handles. The rename never copies, so a destination on
 /// another volume fails. The handle needs [`crate::Access::DELETE`].
 ///
-/// # Errors
-///
-/// A destination longer than `MAX_PATH` is given in its
-/// [`extended_length_path`] form, so the rename reaches it whatever the
-/// host's `LongPathsEnabled` setting.
+/// A destination longer than `MAX_PATH` is converted internally to its
+/// extended-length (`\\?\`) form, so the rename reaches it whatever the host's
+/// `LongPathsEnabled` setting.
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::InvalidInput`] for a relative destination (C++
-/// found `RootDirectory`-relative names rejected, so names are always
-/// absolute), one with an interior NUL, or one too long for the rename buffer,
-/// and otherwise the Win32 error: [`RenameMode::NoReplace`] onto an occupied
-/// name fails with `ERROR_ALREADY_EXISTS`.
+/// Returns [`io::ErrorKind::InvalidInput`] for a relative destination, one
+/// with an interior NUL, or one too long for the rename buffer, and otherwise
+/// the Win32 error: [`RenameMode::NoReplace`] onto an occupied name fails with
+/// `ERROR_ALREADY_EXISTS`.
 pub fn rename_by_handle(file: &File, destination: &Path, mode: RenameMode) -> io::Result<()> {
     if !destination.is_absolute() {
         return Err(io::Error::new(
@@ -133,23 +130,21 @@ pub fn delete_by_handle(file: &File) -> io::Result<()> {
 /// Staging replaces `ownership.manifest` this way. `WRITE_THROUGH` mainly
 /// matters for copy-and-delete moves across volumes, where it keeps the
 /// manifest from being reported moved before its bytes are on disk. Both
-/// paths go to Win32 in their [`extended_length_path`] form, so a deep Mod
-/// Root works whatever the host's `LongPathsEnabled` setting.
+/// paths are converted internally to their extended-length (`\\?\`) form, so a
+/// deep Mod Root works whatever the host's `LongPathsEnabled` setting.
 ///
 /// A move refused with Access denied or a sharing violation is retried with
-/// backoff for about a second before that error is returned (deviation 25).
-/// A real-time scanner briefly opens a file a run has just written, and
-/// replacing a destination someone holds without delete sharing is refused;
-/// C++ moved once, so the scan failed the run. The wait blocks the calling
-/// thread, and a lasting refusal, such as a read-only manifest, costs it
-/// that second before it fails.
+/// backoff for about a second before that error is returned: a real-time
+/// scanner can briefly hold a file a run has just written without delete
+/// sharing. The wait blocks the calling thread, and a lasting refusal, such as
+/// a read-only manifest, costs it that second before it fails.
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::InvalidInput`] for a path with an interior NUL,
-/// the [`extended_length_path`] error for a path that cannot be resolved,
-/// and otherwise the `MoveFileExW` error, of the last attempt when retried.
-/// The source is left in place on failure.
+/// Returns [`io::ErrorKind::InvalidInput`] for a path with an interior NUL, an
+/// I/O error when a long or relative path cannot be resolved to
+/// extended-length form, and otherwise the `MoveFileExW` error, of the last
+/// attempt when retried. The source is left in place on failure.
 pub fn move_file_write_through(from: &Path, to: &Path) -> io::Result<()> {
     let from = win32_path(from)?;
     let to = win32_path(to)?;

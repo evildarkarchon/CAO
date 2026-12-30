@@ -196,22 +196,18 @@ impl AssetExecutionBackend for OptimizerBackend {
                 AssetBackendError::Operation(format!("Failed to optimize Texture: {error}"))
             })?;
         // Conversion always produces a new DDS, even from unchanged pixels.
-        if (modified || convert)
-            && let Some(staged) = target.stage()?
-        {
-            // The staged path already exists, empty; it is overwritten in place.
+        if modified || convert {
             let bytes = texture
                 .save_dds()
                 .map_err(|error| AssetBackendError::Save(error.to_string()))?;
-            std::fs::write(staged, bytes)
-                .map_err(|error| AssetBackendError::Save(error.to_string()))?;
+            target.write_staged(&bytes)?;
         }
         Ok(())
     }
 
     /// Loads the Mesh with nifly, runs its requested optimization and/or Mesh
-    /// Reference Maintenance operations, and saves any changes into the staged
-    /// path in Apply.
+    /// Reference Maintenance operations, and writes any changes through
+    /// [`ExecutionTarget::write_staged`] in Apply.
     ///
     /// A Mesh that could not be read is unreadable; one nifly refuses, or
     /// throws on, is undecodable, which Apply quarantines (see
@@ -279,10 +275,12 @@ impl AssetExecutionBackend for OptimizerBackend {
             }
         }
 
-        if would_change && let Some(staged) = target.stage()? {
-            self.meshes
-                .save(&mut nif, staged)
+        if would_change && mode == ExecutionMode::Apply {
+            let bytes = self
+                .meshes
+                .save_bytes(&mut nif, path)
                 .map_err(|error| AssetBackendError::Save(error.to_string()))?;
+            target.write_staged(&bytes)?;
         }
         Ok(())
     }

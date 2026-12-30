@@ -10,7 +10,9 @@ use cao_winfs::{Access, Open, Share};
 use crate::execution::{
     AssetBackendError, AssetExecutionBackend, AssetExecutionResult, ExecutionTarget, LoadFailure,
 };
-use crate::routing::{AssetOperation, AssetOperations, MeshVariant, RoutedAsset, TextureVariant};
+use crate::routing::{
+    AssetOperation, AssetOperations, ExecutionMode, MeshVariant, RoutedAsset, TextureVariant,
+};
 use crate::run::{
     AssetBackendFactory, BackendCreation, BackendCreationError, CancellationToken, RunDiagnostic,
 };
@@ -85,9 +87,33 @@ impl FakeBackend {
         name.contains("changes")
     }
 
-    /// Stages and writes `<prefix> <name>` in Apply, unless the Asset's name
-    /// contains `unsaveable`.
-    fn save(
+    /// Formats `<prefix> <name>` for Apply persistence, or fails when the
+    /// Asset's name contains `unsaveable`.
+    fn save_payload(path: &Path, prefix: &str) -> Result<String, AssetBackendError> {
+        let name = Self::name_of(path);
+        if name.contains("unsaveable") {
+            return Err(AssetBackendError::Save(format!("cannot save {name}")));
+        }
+        Ok(format!("{prefix} {name}"))
+    }
+
+    /// Writes `<prefix> <name>` through [`ExecutionTarget::write_staged`] in
+    /// Apply, unless the Asset's name contains `unsaveable`.
+    fn save_staged(
+        path: &Path,
+        prefix: &str,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        if target.mode() == ExecutionMode::DryRun {
+            return Ok(());
+        }
+        let payload = Self::save_payload(path, prefix)?;
+        target.write_staged(payload.as_bytes())
+    }
+
+    /// Stages and writes `<prefix> <name>` through [`ExecutionTarget::stage`]
+    /// for Animations, unless the Asset's name contains `unsaveable`.
+    fn save_via_stage(
         path: &Path,
         prefix: &str,
         target: &mut ExecutionTarget<'_>,
@@ -95,11 +121,8 @@ impl FakeBackend {
         let Some(staged) = target.stage()? else {
             return Ok(());
         };
-        let name = Self::name_of(path);
-        if name.contains("unsaveable") {
-            return Err(AssetBackendError::Save(format!("cannot save {name}")));
-        }
-        std::fs::write(staged, format!("{prefix} {name}")).unwrap();
+        let payload = Self::save_payload(path, prefix)?;
+        std::fs::write(staged, payload).unwrap();
         Ok(())
     }
 }
@@ -161,7 +184,7 @@ impl AssetExecutionBackend for FakeBackend {
         self.record("optimize_texture", path);
         Self::check_load(path)?;
         if Self::evaluate(path) {
-            Self::save(path, "optimized", target)?;
+            Self::save_staged(path, "optimized", target)?;
         }
         Ok(())
     }
@@ -177,7 +200,7 @@ impl AssetExecutionBackend for FakeBackend {
         self.record("optimize_mesh", path);
         Self::check_load(path)?;
         if operations.contains(AssetOperation::Optimization) && Self::evaluate(path) {
-            Self::save(path, "optimized", target)?;
+            Self::save_staged(path, "optimized", target)?;
         }
         Ok(())
     }
@@ -189,7 +212,7 @@ impl AssetExecutionBackend for FakeBackend {
     ) -> Result<(), AssetBackendError> {
         self.record("optimize_animation", path);
         if Self::evaluate(path) {
-            Self::save(path, "converted", target)?;
+            Self::save_via_stage(path, "converted", target)?;
         }
         Ok(())
     }

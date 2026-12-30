@@ -477,6 +477,46 @@ fn an_archive_written_into_an_open_output_round_trips() {
 }
 
 #[test]
+fn write_archive_into_accepts_a_dyn_write_and_names_out_path_in_errors() {
+    let root = mod_root("round_trip_into_dyn_write");
+    let rules = ArchiveRules::get(Game::Sse);
+    let archives = plan(&root, &rules);
+    let out = root.with_file_name("Logical.bsa");
+
+    let mut buffer = Vec::new();
+    let writer: &mut dyn std::io::Write = &mut buffer;
+    cao_archive::write_archive_into(false, &archives[0], &root, writer, &out, &|| false).unwrap();
+    std::fs::write(&out, &buffer).unwrap();
+    assert_eq!(
+        assert_round_trips(&out, &root).len(),
+        archives[0].files().len()
+    );
+
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated disk full"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut failing = FailingWriter;
+    let failing_writer: &mut dyn std::io::Write = &mut failing;
+    let error =
+        cao_archive::write_archive_into(false, &archives[0], &root, failing_writer, &out, &|| {
+            false
+        })
+        .unwrap_err();
+    assert!(
+        matches!(&error, ArchiveError::Tes4 { path, .. } if *path == out),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn unknown_magic_is_not_an_archive() {
     let dir = common::scratch_dir("round_trip_unknown_magic");
     let path = common::write(&dir, "Fake.bsa", b"not an archive at all");

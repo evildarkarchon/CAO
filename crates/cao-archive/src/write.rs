@@ -88,7 +88,7 @@ pub fn write_archive(
 /// to it fails as [`ArchiveError::Tes4`] or [`ArchiveError::Fo4`].
 /// [`ArchiveError::Cancelled`] when `cancelled` answered yes; `out` is then
 /// untouched.
-pub fn write_archive_into<W: Write>(
+pub fn write_archive_into<W: Write + ?Sized>(
     compress: bool,
     data: &ArchiveData,
     root: &Path,
@@ -117,7 +117,11 @@ enum PreparedArchive {
 
 impl PreparedArchive {
     /// Writes the Archive to `out`; `out_path` names it in errors.
-    fn write<W: Write>(&self, out: &mut W, out_path: &Path) -> Result<(), ArchiveError> {
+    fn write<W: Write + ?Sized>(
+        &self,
+        mut out: &mut W,
+        out_path: &Path,
+    ) -> Result<(), ArchiveError> {
         match self {
             Self::Tes4(archive, options, cap) => {
                 if let Some(cap) = *cap {
@@ -129,7 +133,7 @@ impl PreparedArchive {
             // `ba2` error is reported as it is.
             Self::Fo4(archive, options) => {
                 archive
-                    .write(out, options)
+                    .write(&mut out, options)
                     .map_err(|source| ArchiveError::Fo4 {
                         path: out_path.to_path_buf(),
                         source,
@@ -341,23 +345,25 @@ fn tes4_archive(files: Vec<(String, tes4::File<'static>)>) -> tes4::Archive<'sta
 /// bits would collide with the entry flags). Both become
 /// [`ArchiveError::ArchiveTooLarge`]. `ba2` writes every file entry before any
 /// file data, so the overflow is found before any data is written.
-fn tes4_write<W: Write>(
+fn tes4_write<W: Write + ?Sized>(
     archive: &tes4::Archive<'_>,
     options: &tes4::ArchiveOptions,
-    out: &mut W,
+    mut out: &mut W,
     out_path: &Path,
 ) -> Result<(), ArchiveError> {
-    archive.write(out, options).map_err(|source| match source {
-        tes4::Error::IntegralOverflow | tes4::Error::IntegralTruncation => {
-            ArchiveError::ArchiveTooLarge {
-                path: out_path.to_path_buf(),
+    archive
+        .write(&mut out, options)
+        .map_err(|source| match source {
+            tes4::Error::IntegralOverflow | tes4::Error::IntegralTruncation => {
+                ArchiveError::ArchiveTooLarge {
+                    path: out_path.to_path_buf(),
+                }
             }
-        }
-        source => ArchiveError::Tes4 {
-            path: out_path.to_path_buf(),
-            source,
-        },
-    })
+            source => ArchiveError::Tes4 {
+                path: out_path.to_path_buf(),
+                source,
+            },
+        })
 }
 
 /// Refuses a BSA that would take more than `cap` bytes, before any byte reaches

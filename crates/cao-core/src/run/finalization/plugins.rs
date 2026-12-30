@@ -1,17 +1,16 @@
 //! Loading Plugins and Dummy Plugins for new and existing Archives.
 //!
-//! Ported from `src/Run/ArchiveFinalizationLoadingPlugins.cpp`. A Loading
-//! Plugin is a plugin at one of the profile-recognized names that makes the
-//! game load an Archive; a Dummy Plugin is the profile's canonical 49-byte
-//! plugin CAO publishes when no other plugin does. Every Dummy Plugin is
-//! staged and published with no-replace, so a late occupant always wins.
+//! A Loading Plugin is a plugin at one of the profile-recognized names that
+//! makes the game load an Archive; a Dummy Plugin is the profile's canonical
+//! 49-byte plugin CAO publishes when no other plugin does. Every Dummy Plugin
+//! is staged and published with no-replace, so a late occupant always wins.
 //! CAO never removes a plugin.
 
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use cao_archive_rules::list_archives;
-use cao_winfs::{Access, Open, Share, compare_ordinal_ignore_case};
+use cao_winfs::compare_ordinal_ignore_case;
 
 use super::planning::{FinalizationOutput, FinalizationPlan, loading_plugin_names};
 use super::{
@@ -192,16 +191,9 @@ fn publish_dummy_plugin(
     let receipt = artifacts
         .stage_archive_file_for_publication(mod_root)
         .map_err(|error| error.to_string())?;
-    let staged = receipt.path().map_err(|error| error.to_string())?;
-    // Staging created the file empty; open it as it is, exclusively and never
-    // through a link that replaced it, as every other staged write does.
-    let stage_failed = |_| "Could not stage the loading plugin.".to_owned();
-    let mut file = Open::new(Access::WRITE, Share::NONE)
-        .open(staged)
-        .map_err(stage_failed)?;
-    file.write_all(bytes).map_err(stage_failed)?;
-    // Close the handle before the staged file is renamed.
-    drop(file);
+    receipt
+        .write_all(bytes)
+        .map_err(|error| error.to_string())?;
 
     let published = receipt.publish(destination, PublicationPolicy::NoReplace);
     // The receipt, not a later directory listing, identifies the exact

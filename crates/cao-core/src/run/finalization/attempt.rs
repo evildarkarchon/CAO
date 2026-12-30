@@ -1,10 +1,8 @@
-//! One planned output's atomic attempt.
-//!
-//! Ported from `src/Run/ArchiveFinalizationAttempt.cpp`: capacity recheck,
-//! Archive write and no-replace publication, its Loading Plugin, then packed
-//! source cleanup. Cancellation is observed only inside the write, before
-//! anything is published (audit BE-8): a cancelled write abandons its staged
-//! Archive and the output counts as never attempted.
+//! One planned output's atomic attempt: capacity recheck, Archive write and
+//! no-replace publication, its Loading Plugin, then packed source cleanup.
+//! Cancellation is observed only inside the write, before anything is
+//! published (audit BE-8): a cancelled write abandons its staged Archive and
+//! the output counts as never attempted.
 
 use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -235,26 +233,32 @@ fn try_attempt(
     let receipt = artifacts
         .stage_archive_file_for_publication(&output.mod_root)
         .map_err(|error| error.to_string())?;
-    let staged = receipt
-        .path()
-        .map_err(|error| error.to_string())?
-        .to_path_buf();
-    match seams.writer.write(
-        &output.archive,
-        plan.compress,
-        &output.mod_root,
-        &staged,
-        cancelled,
-    ) {
-        Ok(()) => {}
-        Err(Error::Cancelled) => {
-            // Nothing was published: the staged Archive goes now, and Safety
-            // Cleanup removes whatever an abandonment that fails leaves.
+    match receipt.write_buffered(|out| {
+        seams.writer.write(
+            &output.archive,
+            plan.compress,
+            &output.mod_root,
+            &output.archive_path,
+            out,
+            cancelled,
+        )
+    }) {
+        Ok(Ok(())) => {}
+        Ok(Err(Error::Cancelled)) => {
+            // Nothing was published, and `write_buffered` already closed the
+            // staged handle without flushing: remove the staged Archive now,
+            // leaving anything a failed abandonment leaves for Safety Cleanup.
+            let staged = receipt.path().ok().map(Path::to_path_buf);
             if let Err(error) = receipt.abandon() {
-                log::warn!("{} is left for Safety Cleanup: {error}", staged.display());
+                if let Some(staged) = staged {
+                    log::warn!("{} is left for Safety Cleanup: {error}", staged.display());
+                } else {
+                    log::warn!("Staged Archive is left for Safety Cleanup: {error}");
+                }
             }
             return Err(AttemptStop::Cancelled);
         }
+        Ok(Err(error)) => return Err(AttemptStop::Failed(error.to_string())),
         Err(error) => return Err(AttemptStop::Failed(error.to_string())),
     }
 

@@ -18,7 +18,7 @@ use cao_core::execution::{AssetExecutionFailure, MutationState};
 use cao_core::run::{MutationKind, OptimizationRunResult, RunOutcome};
 use cao_optimizers::run_service;
 use cao_profiles::{OptimizationMode, Options};
-use common::{app_dir, profile_options, scratch_dir, serial, snapshot_tree, start_and_wait, write};
+use common::{app_dir, profile_options, serial, snapshot_tree, start_and_wait, write};
 use directxtex::{CP_FLAGS_NONE, DXGI_FORMAT_R8G8B8A8_UNORM, ScratchImage, TGA_FLAGS_NONE};
 use nifly_sys::{LoadOptions, Nif};
 
@@ -52,11 +52,9 @@ fn tga_bytes() -> Vec<u8> {
 /// Writes a Mesh at `root/relative` whose first non-empty texture path is
 /// `reference`, so it references that Texture and only DDS Textures besides.
 fn write_mesh_referencing(root: &Path, relative: &str, reference: &[u8]) {
-    let dir = scratch_dir("mesh-reference-source");
-    let source = dir.join("source.nif");
-    std::fs::write(&source, fixture(SSE_MESH)).unwrap();
     let mut nif = Nif::new();
-    nif.load(&source, LoadOptions::default()).unwrap();
+    nif.load_bytes(&fixture(SSE_MESH), LoadOptions::default())
+        .unwrap();
     let mut textures = nif.texture_paths().unwrap();
     let index = (0..textures.len())
         .find(|&index| !textures.get(index).unwrap().is_empty())
@@ -65,7 +63,7 @@ fn write_mesh_referencing(root: &Path, relative: &str, reference: &[u8]) {
 
     let path = root.join(relative);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    nif.save(&path).unwrap();
+    std::fs::write(&path, nif.save_bytes().unwrap()).unwrap();
 }
 
 /// Every texture path the Mesh at `root/relative` references, decoded lossily.

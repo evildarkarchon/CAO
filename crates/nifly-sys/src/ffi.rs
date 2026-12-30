@@ -24,9 +24,6 @@ pub(crate) const EXCEPTION: i32 = -1;
 pub(crate) const BAD_ARGUMENT: i32 = -2;
 /// The handle holds no Mesh: it is new, or a load or an exception emptied it.
 pub(crate) const NOT_LOADED: i32 = -3;
-/// `cao_nif_save` only: the output opened, but a write, the flush or the
-/// close failed, so the file holds a truncated Mesh.
-pub(crate) const SAVE_WRITE_FAILED: i32 = 2;
 
 /// `cao_nif_opt_flags` bit for `OptResult::versionMismatch`.
 pub(crate) const OPT_VERSION_MISMATCH: u32 = 1;
@@ -52,7 +49,12 @@ unsafe extern "C" {
         length: usize,
         is_terrain: bool,
     ) -> i32;
-    pub(crate) fn cao_nif_save(handle: *mut CaoNif, path: *const u16, length: usize) -> i32;
+    pub(crate) fn cao_nif_save_to_memory(
+        handle: *mut CaoNif,
+        ptr: *mut *const u8,
+        length: *mut usize,
+    ) -> i32;
+    pub(crate) fn cao_nif_release_saved_bytes(handle: *mut CaoNif);
     pub(crate) fn cao_nif_is_valid(handle: *const CaoNif) -> bool;
     pub(crate) fn cao_nif_is_sse_compatible(handle: *mut CaoNif, out: *mut bool) -> i32;
     pub(crate) fn cao_nif_version(
@@ -110,9 +112,4 @@ unsafe extern "C" {
     /// Test support: writes the length of the NIF header that starts the
     /// `length` bytes to `out`. 0 on success, 1 when no whole header parses.
     pub(crate) fn cao_nif_header_length(bytes: *const u8, length: usize, out: *mut usize) -> i32;
-
-    /// Test support: saves into a sink that accepts `capacity` bytes and then
-    /// refuses every write, as a full volume does. Returns what `cao_nif_save`
-    /// would for the same stream state.
-    pub(crate) fn cao_nif_save_to_limited_stream(handle: *mut CaoNif, capacity: usize) -> i32;
 }

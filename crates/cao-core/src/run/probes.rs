@@ -5,6 +5,7 @@
 //! consume them, Archive Finalization adds the writer, and `cao-optimizers`
 //! implements them all.
 
+use std::io::Write;
 use std::path::Path;
 
 use cao_archive_rules::ArchiveData;
@@ -38,9 +39,10 @@ pub trait ArchiveReader: Send + Sync {
     /// nothing open afterwards.
     fn list_entries(&self, archive: &Path) -> Result<Vec<ArchiveEntry>, Error>;
 
-    /// Writes one entry's decompressed bytes to `destination`, which the caller
-    /// has already registered for Temporary Ownership.
-    fn extract_entry(&self, archive: &Path, entry: &str, destination: &Path) -> Result<(), Error>;
+    /// Writes one entry's decompressed bytes into `out`, which the caller
+    /// opened exclusively under Temporary Ownership, buffers, flushes on
+    /// success, and closes before returning.
+    fn extract_entry(&self, archive: &Path, entry: &str, out: &mut dyn Write) -> Result<(), Error>;
 
     /// Drops every Archive this reader still holds open, so each can be
     /// renamed or deleted. The default holds nothing, so does nothing.
@@ -69,10 +71,13 @@ pub trait VolumeProbe: Send + Sync {
 /// `cao-archive-rules` and run directly in `cao-core`; this seam performs only
 /// the container I/O for one already-planned [`ArchiveData`].
 pub trait ArchiveWriter: Send + Sync {
-    /// Writes `archive`, whose files live beneath `root`, into the existing
-    /// empty file `destination`, which the caller has registered for
-    /// Temporary Ownership. Every handle and mapping of the destination and
-    /// the sources is released before this returns.
+    /// Writes `archive`, whose files live beneath `root`, into `out`, which
+    /// the caller opened exclusively under Temporary Ownership, buffers,
+    /// flushes on success, and closes before returning. Every source handle
+    /// and mapping is released before this returns.
+    ///
+    /// `archive_path` is the planned logical output Archive path for error
+    /// reporting only; implementations must not open or write to it directly.
     ///
     /// `cancelled` may be asked from several threads at once, as often as the
     /// writer likes; once it answers yes the writer should stop reading
@@ -80,14 +85,15 @@ pub trait ArchiveWriter: Send + Sync {
     ///
     /// # Errors
     /// A source cannot be read or compressed, or the Archive cannot be
-    /// written. [`Error::Cancelled`] when `cancelled` stopped the write;
-    /// `destination` may then hold anything, and is abandoned unpublished.
+    /// written. [`Error::Cancelled`] when `cancelled` stopped the write; any
+    /// staged bytes are abandoned unpublished.
     fn write(
         &self,
         archive: &ArchiveData,
         compress: bool,
         root: &Path,
-        destination: &Path,
+        archive_path: &Path,
+        out: &mut dyn Write,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), Error>;
 }

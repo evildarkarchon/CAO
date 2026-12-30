@@ -34,7 +34,7 @@ use cao_core::run::{
 };
 use cao_core::test_support::{FakeBackendFactory, Observed, RecordingSink, ScriptedToolset};
 use cao_winfs::{Access, Open, Share};
-use common::{canonical, converting_configuration, scratch_dir, toolset_configuration};
+use common::{canonical, converting_configuration, junction, scratch_dir, toolset_configuration};
 
 /// A fresh canonical Mod Root.
 fn mod_root(name: &str) -> PathBuf {
@@ -2758,4 +2758,481 @@ fn a_factory_error_still_hands_back_its_diagnostics() {
     );
     assert_eq!(result.diagnostics(), std::slice::from_ref(&unreadable));
     assert_eq!(published_diagnostics(&sink), [unreadable]);
+}
+
+type TargetStep =
+    Box<dyn FnMut(&Path, &mut ExecutionTarget<'_>) -> Result<(), AssetBackendError> + Send>;
+
+/// Minimal closure-backed backend for driving [`ExecutionTarget::write_staged`]
+/// through [`RunExecutor`].
+#[derive(Clone)]
+struct StagedWriteBackend(Arc<Mutex<TargetStep>>);
+
+impl StagedWriteBackend {
+    fn new(
+        step: impl FnMut(&Path, &mut ExecutionTarget<'_>) -> Result<(), AssetBackendError>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(Box::new(step))))
+    }
+}
+
+impl AssetBackendFactory for StagedWriteBackend {
+    fn create(
+        &mut self,
+        _stop: &CancellationToken,
+    ) -> Result<BackendCreation, BackendCreationError> {
+        Ok(BackendCreation::Created {
+            backend: Box::new(self.clone()),
+            diagnostics: Vec::new(),
+        })
+    }
+}
+
+impl AssetExecutionBackend for StagedWriteBackend {
+    fn optimize_texture(
+        &mut self,
+        path: &Path,
+        _variant: TextureVariant,
+        _operations: AssetOperations,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        (self.0.lock().unwrap())(path, target)
+    }
+
+    fn optimize_mesh(
+        &mut self,
+        path: &Path,
+        _variant: MeshVariant,
+        _operations: AssetOperations,
+        _mod_root: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        (self.0.lock().unwrap())(path, target)
+    }
+
+    fn optimize_animation(
+        &mut self,
+        path: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        (self.0.lock().unwrap())(path, target)
+    }
+}
+
+fn run_staged_write(
+    root: &Path,
+    mode: ExecutionMode,
+    requested: &[RequestedWork],
+    backend: StagedWriteBackend,
+) -> OptimizationRunResult {
+    let toolset = ScriptedToolset::default().with_backend_factory(move || backend.clone());
+    RunExecutor.execute(
+        &common::request(mode, root, requested),
+        RunServices {
+            observations: None,
+            configuration: Some(&*converting_configuration(Arc::new(toolset))),
+        },
+        &CancellationToken::new(),
+        create_run_id(),
+    )
+}
+
+#[test]
+fn write_staged_commits_in_apply_and_is_a_no_op_in_dry_run() {
+    for mode in [ExecutionMode::Apply, ExecutionMode::DryRun] {
+        let root = mod_root(&format!("write-staged-{mode:?}"));
+        let source = root.join("native.dds");
+        write(&source, "original");
+
+        let result = run_staged_write(
+            &root,
+            mode,
+            &[RequestedWork::NativeTextureOptimization],
+            StagedWriteBackend::new(|_, target| target.write_staged(b"optimized payload")),
+        );
+
+        assert_eq!(result.outcome(), RunOutcome::Succeeded, "{mode:?}");
+        assert!(result.cleanup_failures().is_empty(), "{mode:?}");
+        let attempt = single_attempt(&result);
+        assert!(attempt.succeeded(), "{mode:?}: {attempt:?}");
+        if mode == ExecutionMode::Apply {
+            assert_eq!(attempt.mutation_state(), MutationState::Committed);
+            assert_eq!(read(&source), "optimized payload");
+        } else {
+            assert_eq!(attempt.mutation_state(), MutationState::None);
+            assert_eq!(read(&source), "original");
+            assert!(!root.join(".cao-staging").exists());
+        }
+    }
+}
+
+#[test]
+fn write_staged_runs_animation_deferred_ineligibility_probe_in_dry_run() {
+    let root = mod_root("write-staged-dry-run-animation-ineligible");
+    let source = root.join("Walk.hkx");
+    write(&source, "original");
+    let _alias = hard_link_elsewhere(&source, &root);
+
+    let result = run_staged_write(
+        &root,
+        ExecutionMode::DryRun,
+        &[RequestedWork::AnimationOptimization],
+        StagedWriteBackend::new(|_, target| target.write_staged(b"converted")),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
+    let attempt = single_attempt(&result);
+    assert_eq!(attempt.failure(), Some(AssetExecutionFailure::Ineligible));
+    assert_eq!(attempt.mutation_state(), MutationState::None);
+    assert!(!root.join(".cao-staging").exists());
+    assert_eq!(read(&source), "original");
+}
+
+#[test]
+fn write_staged_empty_bytes_is_rejected_as_save_failed() {
+    let root = mod_root("write-staged-empty");
+    let source = root.join("native.dds");
+    write(&source, "original");
+
+    let result = run_staged_write(
+        &root,
+        ExecutionMode::Apply,
+        &[RequestedWork::NativeTextureOptimization],
+        StagedWriteBackend::new(|_, target| target.write_staged(&[])),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
+    assert!(result.cleanup_failures().is_empty());
+    let attempt = single_attempt(&result);
+    assert_eq!(attempt.failure(), Some(AssetExecutionFailure::SaveFailed));
+    assert_eq!(attempt.mutation_state(), MutationState::None);
+    assert!(attempt.safe_to_continue());
+    assert_eq!(read(&source), "original");
+    assert_eq!(names(&root), [".cao-staging", "native.dds"]);
+}
+
+#[test]
+fn write_staged_rejects_repeat_writes_even_after_empty_write() {
+    for (label, first) in [
+        ("non-empty", b"first".as_slice()),
+        ("empty", b"".as_slice()),
+    ] {
+        let root = mod_root(&format!("write-staged-repeat-{label}"));
+        let source = root.join("native.dds");
+        write(&source, "original");
+        let first = first.to_vec();
+
+        let result = run_staged_write(
+            &root,
+            ExecutionMode::Apply,
+            &[RequestedWork::NativeTextureOptimization],
+            StagedWriteBackend::new(move |_, target| {
+                target.write_staged(&first)?;
+                target.write_staged(b"second")
+            }),
+        );
+
+        assert_eq!(
+            result.outcome(),
+            RunOutcome::CompletedWithFailures,
+            "{label}"
+        );
+        assert!(result.cleanup_failures().is_empty(), "{label}");
+        let attempt = single_attempt(&result);
+        assert_eq!(
+            attempt.failure(),
+            Some(AssetExecutionFailure::SaveFailed),
+            "{label}"
+        );
+        assert!(
+            attempt.service_detail().contains("already written"),
+            "{label}: unexpected Save detail `{}`",
+            attempt.service_detail()
+        );
+        assert_eq!(attempt.mutation_state(), MutationState::None, "{label}");
+        assert!(attempt.safe_to_continue(), "{label}");
+        assert_eq!(read(&source), "original", "{label}");
+        assert_eq!(names(&root), [".cao-staging", "native.dds"], "{label}");
+    }
+}
+
+#[test]
+fn write_staged_propagates_staging_aborted_as_staging_failed() {
+    let root = mod_root("write-staged-staging-aborted");
+    let source = root.join("native.dds");
+    let moved = root.join("moved-native.dds");
+    write(&source, "original");
+    let observed_aborted = Arc::new(Mutex::new(false));
+
+    let result = run_staged_write(
+        &root,
+        ExecutionMode::Apply,
+        &[RequestedWork::NativeTextureOptimization],
+        StagedWriteBackend::new({
+            let (source, moved, observed_aborted) =
+                (source.clone(), moved.clone(), Arc::clone(&observed_aborted));
+            move |_, target| {
+                // Replace the captured destination so write_staged's internal
+                // stage() aborts.
+                std::fs::rename(&source, &moved).unwrap();
+                std::fs::write(&source, "newcomer").unwrap();
+                let err = target.write_staged(b"optimized").unwrap_err();
+                *observed_aborted.lock().unwrap() =
+                    matches!(err, AssetBackendError::StagingAborted);
+                Err(err)
+            }
+        }),
+    );
+
+    assert!(*observed_aborted.lock().unwrap());
+    assert!(result.cleanup_failures().is_empty());
+    let attempt = single_attempt(&result);
+    assert_eq!(
+        attempt.failure(),
+        Some(AssetExecutionFailure::StagingFailed)
+    );
+    assert_eq!(attempt.operation(), "stage_texture");
+    assert_eq!(attempt.mutation_state(), MutationState::None);
+    assert!(
+        attempt
+            .service_detail()
+            .contains("changed after input capture"),
+        "unexpected staging detail `{}`",
+        attempt.service_detail()
+    );
+    assert_eq!(read(&source), "newcomer");
+    assert_eq!(read(&moved), "original");
+}
+
+#[test]
+fn write_staged_rejects_locked_or_non_ordinary_staged_sibling_as_save_failed() {
+    #[derive(Clone, Copy)]
+    enum Tamper {
+        Locked,
+        HardLinked,
+        Junction,
+    }
+    for (label, tamper) in [
+        ("locked", Tamper::Locked),
+        ("hard-linked", Tamper::HardLinked),
+        ("junction", Tamper::Junction),
+    ] {
+        let root = mod_root(&format!("write-staged-{label}"));
+        let source = root.join("native.dds");
+        let junction_target = root.join("junction-target");
+        write(&source, "original");
+        if matches!(tamper, Tamper::Junction) {
+            std::fs::create_dir(&junction_target).unwrap();
+        }
+        let staged_path = Arc::new(Mutex::new(None::<PathBuf>));
+
+        let result = run_staged_write(
+            &root,
+            ExecutionMode::Apply,
+            &[RequestedWork::NativeTextureOptimization],
+            StagedWriteBackend::new({
+                let (root, junction_target, staged_path) = (
+                    root.clone(),
+                    junction_target.clone(),
+                    Arc::clone(&staged_path),
+                );
+                move |_, target| {
+                    let staged = target
+                        .stage()?
+                        .expect("Apply stages a sibling")
+                        .to_path_buf();
+                    *staged_path.lock().unwrap() = Some(staged.clone());
+                    match tamper {
+                        Tamper::Locked => {
+                            let holder =
+                                Open::new(Access::READ, Share::NONE).open(&staged).unwrap();
+                            let err = target.write_staged(b"optimized").unwrap_err();
+                            assert!(matches!(err, AssetBackendError::Save(_)), "{err:?}");
+                            drop(holder);
+                            Err(err)
+                        }
+                        Tamper::HardLinked => {
+                            let alias = root.join("staged-alias");
+                            std::fs::hard_link(&staged, &alias).unwrap();
+                            let err = target.write_staged(b"optimized").unwrap_err();
+                            assert!(matches!(err, AssetBackendError::Save(_)), "{err:?}");
+                            assert_eq!(std::fs::read(&staged).unwrap(), b"");
+                            std::fs::remove_file(&alias).unwrap();
+                            Err(err)
+                        }
+                        Tamper::Junction => {
+                            std::fs::remove_file(&staged).unwrap();
+                            junction(&staged, &junction_target);
+                            let err = target.write_staged(b"optimized").unwrap_err();
+                            assert!(matches!(err, AssetBackendError::Save(_)), "{err:?}");
+                            assert!(
+                                std::fs::read_dir(&junction_target)
+                                    .unwrap()
+                                    .next()
+                                    .is_none(),
+                                "junction target must stay empty"
+                            );
+                            Err(err)
+                        }
+                    }
+                }
+            }),
+        );
+
+        assert_eq!(
+            result.outcome(),
+            RunOutcome::CompletedWithFailures,
+            "{label}"
+        );
+        let attempt = single_attempt(&result);
+        assert_eq!(
+            attempt.failure(),
+            Some(AssetExecutionFailure::SaveFailed),
+            "{label}"
+        );
+        assert_eq!(attempt.operation(), "save_texture", "{label}");
+        let staged = staged_path.lock().unwrap().clone().unwrap();
+        let detail = attempt.service_detail();
+        match tamper {
+            Tamper::Locked => {
+                assert!(
+                    detail.contains("Open staged file")
+                        && detail.contains(&staged.display().to_string())
+                        && detail.contains("os error 32"),
+                    "{label}: expected sharing-violation detail naming staged file, got `{detail}`"
+                );
+            }
+            Tamper::HardLinked => {
+                assert_eq!(
+                    detail, "Staged write requires an ordinary empty staged file.",
+                    "{label}"
+                );
+            }
+            Tamper::Junction => {
+                assert!(
+                    detail.contains("Open staged file")
+                        && detail.contains(&staged.display().to_string())
+                        && detail.contains("os error 5"),
+                    "{label}: expected access-denied detail naming staged file, got `{detail}`"
+                );
+            }
+        }
+        assert_eq!(attempt.mutation_state(), MutationState::None, "{label}");
+        assert!(attempt.safe_to_continue(), "{label}");
+        assert_eq!(read(&source), "original", "{label}");
+
+        if matches!(tamper, Tamper::Junction) {
+            assert_eq!(result.cleanup_failures().len(), 1, "{label}");
+            std::fs::remove_dir(&staged).unwrap();
+        } else {
+            assert!(result.cleanup_failures().is_empty(), "{label}");
+            assert_eq!(names(&root), [".cao-staging", "native.dds"], "{label}");
+        }
+    }
+}
+
+#[test]
+fn write_staged_swallowed_save_error_fails_without_publishing() {
+    #[derive(Clone, Copy)]
+    enum SwallowedFailure {
+        PrepopulatedStagedFile,
+        RepeatWrite,
+    }
+
+    let cases = [
+        (
+            "texture-non-empty",
+            "native.dds",
+            RequestedWork::NativeTextureOptimization,
+            "save_texture",
+            SwallowedFailure::PrepopulatedStagedFile,
+            "ordinary empty staged file",
+        ),
+        (
+            "texture-repeat",
+            "native.dds",
+            RequestedWork::NativeTextureOptimization,
+            "save_texture",
+            SwallowedFailure::RepeatWrite,
+            "already written",
+        ),
+        (
+            "mesh-non-empty",
+            "mesh.nif",
+            RequestedWork::StandardMeshOptimization,
+            "save_mesh",
+            SwallowedFailure::PrepopulatedStagedFile,
+            "ordinary empty staged file",
+        ),
+        (
+            "animation-repeat",
+            "Walk.hkx",
+            RequestedWork::AnimationOptimization,
+            "save_animation",
+            SwallowedFailure::RepeatWrite,
+            "already written",
+        ),
+    ];
+
+    for (label, file_name, work, expected_operation, failure, expected_detail) in cases {
+        let root = mod_root(&format!("write-staged-swallowed-{label}"));
+        let source = root.join(file_name);
+        write(&source, "original");
+
+        let result = run_staged_write(
+            &root,
+            ExecutionMode::Apply,
+            &[work],
+            StagedWriteBackend::new(move |_, target| {
+                let err = match failure {
+                    SwallowedFailure::PrepopulatedStagedFile => {
+                        let staged = target
+                            .stage()?
+                            .expect("Apply stages a sibling")
+                            .to_path_buf();
+                        // Simulate pre-existing / partial bytes on disk so
+                        // `usable_output` would falsely accept the file if the
+                        // executor tried to publish it.
+                        std::fs::write(&staged, b"partial invalid bytes").unwrap();
+                        target.write_staged(b"optimized").unwrap_err()
+                    }
+                    SwallowedFailure::RepeatWrite => {
+                        target.write_staged(b"first payload")?;
+                        target.write_staged(b"second payload").unwrap_err()
+                    }
+                };
+                assert!(
+                    matches!(err, AssetBackendError::Save(_)),
+                    "{label}: {err:?}"
+                );
+                // Mistakenly swallow Err(Save) and return Ok(()).
+                Ok(())
+            }),
+        );
+
+        assert_eq!(
+            result.outcome(),
+            RunOutcome::CompletedWithFailures,
+            "{label}"
+        );
+        assert!(result.cleanup_failures().is_empty(), "{label}");
+        let attempt = single_attempt(&result);
+        assert_eq!(
+            attempt.failure(),
+            Some(AssetExecutionFailure::SaveFailed),
+            "{label}"
+        );
+        assert_eq!(attempt.operation(), expected_operation, "{label}");
+        assert!(
+            attempt.service_detail().contains(expected_detail),
+            "{label}: unexpected detail `{}`",
+            attempt.service_detail()
+        );
+        assert_eq!(attempt.mutation_state(), MutationState::None, "{label}");
+        assert!(attempt.safe_to_continue(), "{label}");
+        assert_eq!(read(&source), "original", "{label}");
+        assert_eq!(names(&root), [".cao-staging", file_name], "{label}");
+    }
 }

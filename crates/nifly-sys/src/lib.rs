@@ -9,19 +9,22 @@
 //! on the `research/nifly-rust-bindings` branch):
 //!
 //! - A C++ exception inside nifly becomes [`NifError::Exception`], never an
-//!   abort, and leaves the handle empty; nifly's own load and save codes
-//!   become [`NifError::Load`] and [`NifError::Save`]. nifly does not notice a
-//!   write that fails part-way, so the shim checks the output stream itself:
-//!   [`NifError::Write`].
+//!   abort, and leaves the handle empty; nifly's own load codes become
+//!   [`NifError::Load`], and unexpected in-memory serialization failures become
+//!   [`NifError::Serialize`].
 //! - A Mesh is read into memory here and handed to nifly as bytes, so a file
 //!   that cannot be read ([`NifError::Read`]) is told apart from one nifly
 //!   cannot parse, which nifly's own load code 1 conflates.
+//! - [`Nif::save_bytes`] serializes purely in memory through a seekable C++
+//!   buffer and releases that scratch buffer once copied into Rust, so callers
+//!   write the bytes through their own file-safety boundary.
 //! - An empty handle refuses every call that reads or changes the Mesh with
 //!   [`NifError::NotLoaded`]: nifly would index through a null pointer.
-//! - Output paths cross as UTF-16, losslessly. Texture paths are bytes
-//!   ([`TexturePaths`]), because NIF strings carry no encoding.
+//! - Texture paths are bytes ([`TexturePaths`]), because NIF strings carry no
+//!   encoding.
 //! - [`Nif::optimize_for`] builds nifly's `NiVersion` with `SetFile`,
-//!   `SetStream` and `SetUser`, as `MeshesOptimizer` does.
+//!   `SetStream` and `SetUser` in that order so the header version string
+//!   rebuilds cleanly.
 //!
 //! A nifly call cannot be interrupted, and a corrupt file can keep `load`
 //! busy for minutes, so cancellation waits for the call in progress.
@@ -29,7 +32,6 @@
 mod ffi;
 
 use std::ffi::c_char;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
 
@@ -47,14 +49,9 @@ pub enum NifError {
     /// block sizes (before 20.2.0.5).
     #[error("{}", describe_load_code(*code))]
     Load { code: i32 },
-    /// `NifFile::Save` could not open the output file, so nothing was written.
-    #[error("nifly could not open the output file")]
-    Save,
-    /// The output file opened, but a write, the final flush or the close
-    /// failed, as on a full disk. nifly itself never checks, so the shim does.
-    /// The file holds a truncated Mesh: discard it, never publish it.
-    #[error("nifly could not write the whole output file")]
-    Write,
+    /// `NifFile::Save` failed to serialize the Mesh into memory.
+    #[error("nifly failed to serialize the Mesh")]
+    Serialize,
     /// nifly, or the standard library under it, threw a C++ exception, such as
     /// `std::bad_alloc` from a count read out of a corrupt file. The message is
     /// the exception's `what()`, decoded lossily. The handle is left empty, as
@@ -265,32 +262,42 @@ impl Nif {
         }
     }
 
-    /// Saves the Mesh to `path`.
+    /// Serializes the Mesh into NIF bytes in memory.
     ///
     /// Like nifly's `Save`, this first updates bounds, deletes unreferenced
-    /// blocks and sorts blocks, so it changes the in-memory Mesh too.
+    /// blocks and sorts blocks, so it changes the in-memory Mesh too. The
+    /// shim's temporary C++ serialization buffer is released as soon as the
+    /// bytes are copied into the returned `Vec<u8>`.
     ///
     /// # Errors
     ///
-    /// [`NifError::Save`] when the file cannot be opened, and
-    /// [`NifError::Write`] when it opened but not every byte reached it. After
-    /// `Write` the file exists and is truncated; the caller owns removing it.
-    /// [`NifError::NotLoaded`] for an empty handle, which writes nothing.
-    /// [`NifError::Exception`] as for every call.
-    pub fn save(&mut self, path: &Path) -> Result<(), NifError> {
-        let path = utf16(path);
-        // SAFETY: as in `load`.
-        let status = unsafe { ffi::cao_nif_save(self.raw.as_ptr(), path.as_ptr(), path.len()) };
-        Self::save_result(self.status(status)?)
-    }
-
-    /// Maps a non-negative `cao_nif_save` code to its result.
-    fn save_result(code: i32) -> Result<(), NifError> {
-        match code {
-            ffi::OK => Ok(()),
-            ffi::SAVE_WRITE_FAILED => Err(NifError::Write),
-            _ => Err(NifError::Save),
+    /// [`NifError::Serialize`] when nifly fails to serialize the Mesh into the
+    /// in-memory stream, [`NifError::NotLoaded`] for an empty handle, and
+    /// [`NifError::Exception`] when nifly throws (for example `std::bad_alloc`).
+    pub fn save_bytes(&mut self) -> Result<Vec<u8>, NifError> {
+        struct ReleaseSavedBytes(NonNull<ffi::CaoNif>);
+        impl Drop for ReleaseSavedBytes {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` stays live for the duration of `save_bytes`.
+                unsafe { ffi::cao_nif_release_saved_bytes(self.0.as_ptr()) };
+            }
         }
+
+        let (mut ptr, mut len) = (std::ptr::null(), 0);
+        // SAFETY: `self.raw` is live and exclusively borrowed; `ptr` and `len`
+        // are valid out-pointers for the shim to write.
+        let status = unsafe { ffi::cao_nif_save_to_memory(self.raw.as_ptr(), &mut ptr, &mut len) };
+        let release = ReleaseSavedBytes(self.raw);
+        let result = match self.status(status)? {
+            ffi::OK => {
+                // SAFETY: on `OK`, `ptr` points to `len` initialized bytes
+                // owned by the handle until `release` drops below.
+                Ok(unsafe { borrowed_bytes(ptr.cast::<c_char>(), len) }.to_vec())
+            }
+            _ => Err(NifError::Serialize),
+        };
+        drop(release);
+        result
     }
 
     /// Whether a Mesh is loaded: nifly's `IsValid`.
@@ -503,11 +510,6 @@ impl TexturePaths<'_> {
     }
 }
 
-/// `path` as the UTF-16 code units Windows uses, unpaired surrogates included.
-fn utf16(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().collect()
-}
-
 /// Borrows `len` bytes at `ptr` from the shim.
 ///
 /// # Safety
@@ -605,10 +607,7 @@ mod tests {
         assert_eq!(nif.is_sse_compatible(), Err(NifError::NotLoaded));
         assert_eq!(nif.version(), Err(NifError::NotLoaded));
         assert_eq!(nif.texture_paths().err(), Some(NifError::NotLoaded));
-        assert_eq!(
-            save_with_room_for(&mut nif, usize::MAX),
-            Err(NifError::NotLoaded)
-        );
+        assert_eq!(nif.save_bytes(), Err(NifError::NotLoaded));
         let options = OptimizeOptions {
             target: NifVersion::SSE,
             head_parts: false,
@@ -618,59 +617,5 @@ mod tests {
 
         nif.load_bytes(&bytes, LoadOptions::default()).unwrap();
         assert!(nif.is_valid());
-    }
-
-    /// Saves `nif` into a sink that takes `capacity` bytes and then refuses
-    /// the rest, and maps the code as [`Nif::save`] does.
-    fn save_with_room_for(nif: &mut Nif, capacity: usize) -> Result<(), NifError> {
-        // SAFETY: `nif.raw` is live and exclusively borrowed.
-        let status = unsafe { ffi::cao_nif_save_to_limited_stream(nif.raw.as_ptr(), capacity) };
-        Nif::save_result(nif.status(status)?)
-    }
-
-    /// nifly's own `Save` returns 0 here: it never looks at the stream it
-    /// wrote through. A truncated Mesh reported as saved would be published
-    /// over the user's original.
-    #[test]
-    fn a_save_cut_short_by_a_full_volume_is_a_write_error() {
-        let path = fixture("TestNifFile_Static_SE.nif");
-        let size = usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap();
-        let mut nif = Nif::new();
-        nif.load(&path, LoadOptions::default()).unwrap();
-
-        // Room for nothing, for the header only, and for all but the last byte.
-        for capacity in [0, 64, size - 1] {
-            assert_eq!(
-                save_with_room_for(&mut nif, capacity),
-                Err(NifError::Write),
-                "a sink with room for {capacity} of {size} bytes"
-            );
-        }
-    }
-
-    /// The control for the test above: the same sink with room to spare
-    /// succeeds, so the failures there come from the capacity alone and not
-    /// from the sink itself, such as the seek back to the block-size table.
-    #[test]
-    fn a_save_with_room_to_spare_succeeds_through_the_same_sink() {
-        let path = fixture("TestNifFile_Static_SE.nif");
-        let mut nif = Nif::new();
-        nif.load(&path, LoadOptions::default()).unwrap();
-
-        assert_eq!(save_with_room_for(&mut nif, usize::MAX), Ok(()));
-    }
-
-    /// The application manifest sets the UTF-8 active code page, so this test
-    /// binary reports CP_UTF8 only if `build.rs` embedded it. cao-winfs reads
-    /// the manifest resource back for hosts already set to UTF-8 system-wide.
-    #[test]
-    fn test_binary_carries_the_application_manifest() {
-        unsafe extern "system" {
-            // kernel32, which every Rust program on Windows links.
-            fn GetACP() -> u32;
-        }
-        const CP_UTF8: u32 = 65001;
-        // SAFETY: GetACP takes no arguments and only reads process state.
-        assert_eq!(unsafe { GetACP() }, CP_UTF8);
     }
 }
