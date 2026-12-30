@@ -94,3 +94,23 @@ pub(super) fn junction(link: &Path, target: &Path) {
         String::from_utf8_lossy(&created.stderr)
     );
 }
+
+/// How many directory handles `pin_directory` has opened on this thread.
+pub(super) fn directory_pins() -> usize {
+    super::DIRECTORY_PINS.with(std::cell::Cell::get)
+}
+
+/// Whether renaming `directory` is refused, restoring it if it was not.
+pub(super) fn renaming_denied(directory: &Path) -> bool {
+    let shifted = directory.with_file_name(format!(
+        "{}-shifted",
+        directory.file_name().unwrap().to_string_lossy()
+    ));
+    match std::fs::rename(directory, &shifted) {
+        Ok(()) => {
+            std::fs::rename(&shifted, directory).unwrap();
+            false
+        }
+        Err(_) => true,
+    }
+}

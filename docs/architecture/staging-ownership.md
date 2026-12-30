@@ -114,10 +114,11 @@ precedes any manifest change, is safe to continue; any other staging failure sto
 
 The receipt's single publication attempt flushes staged bytes before a native same-volume rename
 with no copy fallback; `NoReplace` also rejects a leaf occupied after preflight. For Asset
-receipts, publication confirms the destination matches the intended path (allowing Windows ASCII
-case aliases), reuses the live root or parent pin already held in the registry (verifying its
-`FileIdentity` matches the staged parent without reopening the ancestor chain), and rechecks the
-full destination leaf snapshot before renaming. For Archive receipts whose destinations are chosen
+receipts, publication confirms the destination matches the intended path (`same_artifact_path`),
+requires the destination's parent to match the staged canonical parent exactly while reusing the
+live root or parent pin already held in the registry (verifying its `FileIdentity` matches the
+staged parent without reopening the ancestor chain), and rechecks the full destination leaf
+snapshot before renaming. For Archive receipts whose destinations are chosen
 at publication, publication revalidates confinement, ambiguous Windows names, and ordinary
 non-linked parents while pinning strict subdirectories beneath the cached root pin. `publish`
 consumes the receipt even on failure and always returns a `PublicationResult` with the state

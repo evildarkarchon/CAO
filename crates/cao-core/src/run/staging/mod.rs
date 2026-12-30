@@ -321,6 +321,29 @@ impl Inner {
         Ok(root)
     }
 
+    /// Returns the live directory pin currently held for `parent` beneath
+    /// canonical `root`: the cached root pin when `parent == root`, otherwise
+    /// the area's held parent pin for `parent`.
+    fn held_parent_pin(&self, root: &Path, parent: &Path) -> Option<&File> {
+        if parent == root {
+            self.prepared_roots
+                .get(root)
+                .map(|prepared| &prepared.root_pin)
+        } else {
+            self.areas
+                .get(root)
+                .and_then(|area| area.parent_pins.get(parent))
+        }
+    }
+
+    /// Returns the cached `FileIdentity` of `root` if this registry already
+    /// holds a live pin on it.
+    fn cached_root_identity(&self, root: &Path) -> Option<FileIdentity> {
+        self.prepared_roots
+            .get(root)
+            .map(|prepared| prepared.identity)
+    }
+
     /// Prepares a canonical Mod Root before any work, during Apply Preparing,
     /// and keeps it pinned against rename until the registry is dropped.
     ///
@@ -1236,11 +1259,11 @@ thread_local! {
     /// Worker, so a thread-local count is that registry's own.
     static MANIFEST_PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many `read_dir(mod_root)` recovery scans this thread has run.
-    pub(super) static RECOVERY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RECOVERY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many Win32 `canonical(mod_root)` calls `resolve_root` made on cache misses.
     static ROOT_CANONICALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many directory handles `pin_directory` opened on this thread.
-    pub(super) static DIRECTORY_PINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECTORY_PINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Creates `path` exclusively, never truncating, and flushes `bytes` before
@@ -1410,7 +1433,7 @@ fn pin_parent_directories(
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::ScratchRoot;
+    use super::test_support::{ScratchRoot, directory_pins, renaming_denied};
     use super::*;
     use crate::run::create_run_id;
 
@@ -1427,26 +1450,6 @@ mod tests {
     /// How many Win32 Mod Root canonicalizations `resolve_root` ran so far.
     fn root_canonicalizations() -> usize {
         ROOT_CANONICALIZATIONS.with(std::cell::Cell::get)
-    }
-
-    /// How many directory handles `pin_directory` has opened on this thread.
-    fn directory_pins() -> usize {
-        DIRECTORY_PINS.with(std::cell::Cell::get)
-    }
-
-    /// Whether renaming `directory` is refused, restoring it if it was not.
-    fn renaming_denied(directory: &Path) -> bool {
-        let shifted = directory.with_file_name(format!(
-            "{}-shifted",
-            directory.file_name().unwrap().to_string_lossy()
-        ));
-        match std::fs::rename(directory, &shifted) {
-            Ok(()) => {
-                std::fs::rename(&shifted, directory).unwrap();
-                false
-            }
-            Err(_) => true,
-        }
     }
 
     /// The point of the batch calls: what an Archive's entries cost in

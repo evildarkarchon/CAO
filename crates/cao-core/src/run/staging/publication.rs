@@ -104,6 +104,20 @@ impl PublicationTarget {
     }
 }
 
+/// Whether a receipt publishes a captured Asset destination or an Archive
+/// output whose destination is chosen at publication.
+#[derive(Debug)]
+enum PublicationKind {
+    /// Asset output bound to the destination captured before staging.
+    Asset {
+        intended: PathBuf,
+        parent: FileIdentity,
+        leaf: Option<DestinationSnapshot>,
+    },
+    /// Archive output whose destination is chosen at publication.
+    Archive,
+}
+
 /// One-use authority to publish a durable staged file while its registry lives.
 ///
 /// A producer that will not publish calls [`Self::abandon`], which removes the
@@ -116,10 +130,7 @@ pub(crate) struct PublicationReceipt {
     owner: Weak<Mutex<Inner>>,
     root: PathBuf,
     temporary: PathBuf,
-    /// Asset output is bound to the destination captured before staging.
-    intended: Option<PathBuf>,
-    staged_parent: Option<FileIdentity>,
-    staged_leaf: Option<Option<DestinationSnapshot>>,
+    kind: PublicationKind,
 }
 
 impl PublicationReceipt {
@@ -133,9 +144,11 @@ impl PublicationReceipt {
             owner,
             root: target.root,
             temporary,
-            intended: Some(target.destination),
-            staged_parent: Some(target.parent),
-            staged_leaf: Some(target.leaf),
+            kind: PublicationKind::Asset {
+                intended: target.destination,
+                parent: target.parent,
+                leaf: target.leaf,
+            },
         }
     }
 
@@ -150,9 +163,7 @@ impl PublicationReceipt {
             owner,
             root,
             temporary,
-            intended: None,
-            staged_parent: None,
-            staged_leaf: None,
+            kind: PublicationKind::Archive,
         }
     }
 
@@ -369,7 +380,7 @@ fn publish(
             "The publication receipt is no longer owned.".to_owned(),
         ));
     }
-    if let Some(intended) = &receipt.intended
+    if let PublicationKind::Asset { intended, .. } = &receipt.kind
         && !same_artifact_path(destination, intended)
     {
         return Err(StagingError::Invalid(
@@ -403,10 +414,11 @@ fn publish(
 /// the destination natively. `state` becomes `PublishedStillOwned` at the
 /// rename, the last step, so an error always means nothing was published.
 ///
-/// Asset receipts reuse the live root or parent pin already held in `inner`
-/// (verifying its `FileIdentity` matches `staged_parent` without reopening the
-/// ancestor chain). Archive receipts validate destination confinement and pin
-/// strict subdirectories beneath the cached root pin.
+/// Asset receipts require `destination`'s parent to match the staged canonical
+/// parent exactly and reuse the live root or parent pin already held in
+/// `inner` (verifying its `FileIdentity` matches the staged parent without
+/// reopening the ancestor chain). Archive receipts validate destination
+/// confinement and pin strict subdirectories beneath the cached root pin.
 fn rename_into_place(
     inner: &Inner,
     receipt: &PublicationReceipt,
@@ -414,30 +426,29 @@ fn rename_into_place(
     policy: PublicationPolicy,
     state: &mut PublicationState,
 ) -> Result<(), StagingError> {
-    let (_temporary_pins, parent_identity) = match (&receipt.intended, &receipt.staged_parent) {
-        (Some(intended), Some(staged_parent)) => {
-            // `publish` checked `same_artifact_path(destination, intended)`
-            // case-insensitively, so look up the held pin under `intended`'s
-            // canonical parent key rather than `destination.parent()`.
-            let pinned_parent = intended.parent().unwrap_or(intended);
-            let pin = if pinned_parent == receipt.root {
-                inner
-                    .prepared_roots
-                    .get(&receipt.root)
-                    .map(|prepared| &prepared.root_pin)
-            } else {
-                inner
-                    .areas
-                    .get(&receipt.root)
-                    .and_then(|area| area.parent_pins.get(pinned_parent))
+    let (_temporary_pins, parent_identity) = match &receipt.kind {
+        PublicationKind::Asset {
+            intended,
+            parent: staged_parent,
+            ..
+        } => {
+            let Some(parent) = destination.parent() else {
+                return Err(StagingError::Invalid(
+                    "Publication requires an absolute ordinary destination.".to_owned(),
+                ));
             };
-            let Some(pin) = pin else {
+            if intended.parent() != Some(parent) {
+                return Err(StagingError::Invalid(
+                    "Publication destination parent changed or is linked.".to_owned(),
+                ));
+            }
+            let Some(pin) = inner.held_parent_pin(&receipt.root, parent) else {
                 return Err(StagingError::Invalid(
                     "Publication destination parent is no longer pinned.".to_owned(),
                 ));
             };
             let parent_identity =
-                FileIdentity::of(pin).map_err(StagingError::io("Identify", pinned_parent))?;
+                FileIdentity::of(pin).map_err(StagingError::io("Identify", parent))?;
             if parent_identity != *staged_parent {
                 return Err(StagingError::Invalid(
                     "Publication destination parent changed after staging.".to_owned(),
@@ -445,7 +456,7 @@ fn rename_into_place(
             }
             (None, parent_identity)
         }
-        _ => {
+        PublicationKind::Archive => {
             let pinned = pin_destination_under_root(inner, &receipt.root, destination)?;
             let parent_identity = pinned.parent;
             (Some(pinned), parent_identity)
@@ -454,7 +465,7 @@ fn rename_into_place(
     let staged = flush_staged_file(&receipt.temporary, &parent_identity)?;
     // The saved bytes came from the leaf captured before loading, not a
     // replacement or an in-place edit made while the backend ran.
-    if let Some(leaf) = &receipt.staged_leaf
+    if let PublicationKind::Asset { leaf, .. } = &receipt.kind
         && destination_snapshot(destination)? != *leaf
     {
         return Err(StagingError::Invalid(
@@ -558,8 +569,8 @@ pub(super) struct PinnedSubdirectories {
 /// Validates `destination` beneath canonical `root` and pins every strict
 /// ordinary subdirectory down to its parent.
 ///
-/// When `root` is already cached in `inner.prepared_roots`, its live
-/// `root_pin` and `identity` are reused with zero root canonicalization or
+/// When `root` is already prepared and pinned in `inner`, its live root pin
+/// and cached `FileIdentity` are reused with zero root canonicalization or
 /// root reopening; otherwise `root` is pinned temporarily for the lifetime of
 /// the returned guard.
 pub(super) fn pin_destination_under_root(
@@ -571,8 +582,8 @@ pub(super) fn pin_destination_under_root(
     let relative_parent = relative.parent().unwrap_or(Path::new(""));
     let parent = destination.parent().unwrap_or(destination);
 
-    let (root_guard, root_identity) = match inner.prepared_roots.get(root) {
-        Some(prepared) => (None, prepared.identity),
+    let (root_guard, root_identity) = match inner.cached_root_identity(root) {
+        Some(identity) => (None, identity),
         None => {
             let root_pin = pin_directory(root)?;
             let identity =
@@ -833,27 +844,16 @@ fn flush_staged_file(temporary: &Path, parent: &FileIdentity) -> Result<File, St
 mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
-    use super::super::test_support::{ScratchRoot, junction};
-    use super::super::{DIRECTORY_PINS, TemporaryArtifactRegistry, pin_directory};
+    use super::super::test_support::{ScratchRoot, directory_pins, junction, renaming_denied};
+    use super::super::{TemporaryArtifactRegistry, pin_directory};
     use super::*;
     use crate::run::{CancellationToken, create_run_id};
 
-    fn directory_pins() -> usize {
-        DIRECTORY_PINS.with(std::cell::Cell::get)
-    }
-
-    fn renaming_denied(directory: &Path) -> bool {
-        let shifted = directory.with_file_name(format!(
-            "{}-shifted",
-            directory.file_name().unwrap().to_string_lossy()
-        ));
-        match std::fs::rename(directory, &shifted) {
-            Ok(()) => {
-                std::fs::rename(&shifted, directory).unwrap();
-                false
-            }
-            Err(_) => true,
-        }
+    fn tamper_staged_parent(receipt: &mut PublicationReceipt, identity: FileIdentity) {
+        let PublicationKind::Asset { parent, .. } = &mut receipt.kind else {
+            panic!("expected an Asset receipt");
+        };
+        *parent = identity;
     }
 
     /// Asserts that `open_for_write`, `write_all`, and `write_buffered` all
@@ -1215,7 +1215,7 @@ mod tests {
         let mut tampered_root = registry.capture_and_stage_file(&root, &root_asset).unwrap();
         let tampered_root_staged = tampered_root.path().unwrap().to_path_buf();
         tampered_root.write_all(b"tampered").unwrap();
-        tampered_root.staged_parent = Some(other_identity);
+        tamper_staged_parent(&mut tampered_root, other_identity);
         let pins_before = directory_pins();
         let result = tampered_root.publish(&root_asset, PublicationPolicy::Replace);
         assert_eq!(result.state, PublicationState::NotPublished);
@@ -1230,19 +1230,45 @@ mod tests {
         assert!(!tampered_root_staged.exists());
         assert_eq!(std::fs::read(&root_asset).unwrap(), b"new root");
 
-        // Nested Asset reuses held `area.parent_pins` via `intended.parent()`,
-        // even when `destination` differs in ASCII case, then releases the pins.
+        // Nested Asset rejects a differing-case parent rather than reusing the
+        // held canonical parent pin while renaming through an unvalidated path,
+        // and abandons its staged file and parent pins.
         let nested_asset = nested.join("asset.dds");
         std::fs::write(&nested_asset, b"old nested").unwrap();
+        let receipt = registry
+            .capture_and_stage_file(&root, &nested_asset)
+            .unwrap();
+        let case_alias_staged = receipt.path().unwrap().to_path_buf();
+        receipt.write_all(b"rejected case alias").unwrap();
+        assert!(renaming_denied(&nested));
+        assert!(renaming_denied(&textures));
+        let differing_case_parent = root.join("TEXTURES").join("NESTED").join("asset.dds");
+        let pins_before = directory_pins();
+        let result = receipt.publish(&differing_case_parent, PublicationPolicy::Replace);
+        assert_eq!(result.state, PublicationState::NotPublished);
+        assert!(
+            result
+                .error_detail
+                .contains("Publication destination parent changed or is linked"),
+            "{}",
+            result.error_detail
+        );
+        assert_eq!(directory_pins() - pins_before, 0);
+        assert!(!case_alias_staged.exists());
+        assert_eq!(std::fs::read(&nested_asset).unwrap(), b"old nested");
+        assert!(!renaming_denied(&nested));
+        assert!(!renaming_denied(&textures));
+
+        // Nested Asset at its exact canonical parent reuses the held parent pin
+        // with zero directory opens, then releases the pins.
         let receipt = registry
             .capture_and_stage_file(&root, &nested_asset)
             .unwrap();
         receipt.write_all(b"new nested").unwrap();
         assert!(renaming_denied(&nested));
         assert!(renaming_denied(&textures));
-        let case_alias = root.join("TEXTURES").join("NESTED").join("ASSET.DDS");
         let pins_before = directory_pins();
-        let result = receipt.publish(&case_alias, PublicationPolicy::Replace);
+        let result = receipt.publish(&nested_asset, PublicationPolicy::Replace);
         assert_eq!(
             result.state,
             PublicationState::PublishedAndReleased,
@@ -1260,7 +1286,7 @@ mod tests {
             .unwrap();
         let tampered_nested_staged = tampered_nested.path().unwrap().to_path_buf();
         tampered_nested.write_all(b"tampered nested").unwrap();
-        tampered_nested.staged_parent = Some(other_identity);
+        tamper_staged_parent(&mut tampered_nested, other_identity);
         let pins_before = directory_pins();
         let result = tampered_nested.publish(&nested_asset, PublicationPolicy::Replace);
         assert_eq!(result.state, PublicationState::NotPublished);

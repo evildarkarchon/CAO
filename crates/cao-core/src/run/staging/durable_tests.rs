@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use cao_winfs::{Access, Open, OwnerLock, Share, canonical};
 
-use super::test_support::{ScratchRoot, junction, snapshot_tree};
+use super::test_support::{ScratchRoot, junction, renaming_denied, snapshot_tree};
 use crate::execution::MutationState;
 use crate::run::{
     CancellationToken, PublicationPolicy, PublicationReceipt, PublicationState, RunFailure,
@@ -47,21 +47,6 @@ fn manifest(root: &Path) -> String {
 /// The receipt's staged path, while its registry lives.
 fn staged(receipt: &PublicationReceipt) -> PathBuf {
     receipt.path().unwrap().to_path_buf()
-}
-
-/// Whether renaming `directory` is refused, restoring it if it was not.
-fn renaming_denied(directory: &Path) -> bool {
-    let shifted = directory.with_file_name(format!(
-        "{}-shifted",
-        directory.file_name().unwrap().to_string_lossy()
-    ));
-    match std::fs::rename(directory, &shifted) {
-        Ok(()) => {
-            std::fs::rename(&shifted, directory).unwrap();
-            false
-        }
-        Err(_) => true,
-    }
 }
 
 /// Recovers `root` with a fresh registry, which is then dropped, returning
