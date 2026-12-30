@@ -14,10 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cao_core::CompletedMutation;
-use cao_core::execution::{
-    AssetBackendError, AssetExecutionFailure, AssetExecutionResult, LoadFailure, MutationState,
-};
+use cao_core::execution::{AssetBackendError, AssetExecutionFailure, LoadFailure, MutationState};
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{
     ArchiveExtractionFailure, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
@@ -47,10 +44,12 @@ fn execute(
 fn an_apply_run_through_a_toolset_traverses_every_phase_and_succeeds() {
     let root = scratch_dir("toolset-apply-success");
     write_tree(&root, &["textures/a.dds", "textures/b.dds"]);
-    let toolset =
-        Arc::new(ScriptedToolset::default().with_assets(|_, _, _| {
-            Ok(AssetExecutionResult::success(CompletedMutation::Committed))
-        }));
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook(|_, target| {
+        if let Some(staged) = target.stage()? {
+            std::fs::write(staged, b"committed").unwrap();
+        }
+        Ok(())
+    }));
     let configuration = ToolsetConfiguration::sse(Arc::clone(&toolset));
     let sink = RecordingSink::default();
 
@@ -68,6 +67,17 @@ fn an_apply_run_through_a_toolset_traverses_every_phase_and_succeeds() {
     assert_eq!(result.outcome(), RunOutcome::Succeeded);
     assert_eq!(sink.phase_order(), RunPhase::SEQUENCE);
     assert_eq!(result.asset_attempts().len(), 2);
+    assert!(result.asset_attempts().iter().all(|attempt| {
+        attempt.result.succeeded() && attempt.result.mutation_state() == MutationState::Committed
+    }));
+    assert_eq!(
+        std::fs::read(root.join("textures/a.dds")).unwrap(),
+        b"committed"
+    );
+    assert_eq!(
+        std::fs::read(root.join("textures/b.dds")).unwrap(),
+        b"committed"
+    );
     assert_eq!(toolset.attempted().len(), 2);
     assert_eq!(
         result
@@ -387,7 +397,7 @@ fn an_asset_attempt_port_panic_is_an_unsafe_operation_failure() {
     let root = scratch_dir("toolset-asset-panic");
     write_tree(&root, &["textures/a.dds", "textures/b.dds"]);
     let toolset =
-        Arc::new(ScriptedToolset::default().with_assets(|_, _, _| panic!("the backend panicked")));
+        Arc::new(ScriptedToolset::default().with_asset_hook(|_, _| panic!("the backend panicked")));
 
     let result = execute(
         &request(

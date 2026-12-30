@@ -52,7 +52,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use cao_archive_rules::{ArchiveRules, ArchiveType, Game};
-use cao_core::execution::{AssetExecutionResult, MutationState};
+use cao_core::OperationFailure;
+use cao_core::execution::MutationState;
 use cao_core::routing::RequestedWork;
 use cao_core::run::{
     ArchiveFinalizationChoices, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
@@ -64,7 +65,6 @@ use cao_core::test_support::{
     ArchiveRunRequest, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
     RecordingSink, ScriptedToolset,
 };
-use cao_core::{CompletedMutation, OperationFailure};
 use common::{archives_in, canonical, junction, scratch_dir};
 
 /// More bytes than any scenario needs.
@@ -1507,8 +1507,8 @@ fn an_occupied_plugin_name_for_an_existing_archive_fails_safely() {
     assert!(run.cleaned_up());
 }
 
-/// Origin: packingPreservesStagingFiles. Temporary bytes, ours or another
-/// run's, are never packed or deleted as packed sources.
+/// Temporary bytes, ours or another run's, are never packed or deleted as
+/// packed sources.
 #[test]
 fn staging_files_are_never_packed() {
     let root = scratch("staging-not-packed").join("mod");
@@ -1516,35 +1516,51 @@ fn staging_files_are_never_packed() {
     write_file(&nested, b"unverified temporary bytes");
     write_file(&root.join("textures/complete.dds"), b"committed bytes");
     real_plugin(&root);
-    // Ours: the run's own Asset attempt stages a temporary file through the
-    // run's registry, which only Safety Cleanup removes, after the phase.
-    let staged: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    // Ours: the run's own Asset attempt stages a sibling through
+    // `ExecutionTarget::stage()` and holds it open with `FILE_SHARE_READ` while
+    // writing identical bytes, so `AssetExecutor`'s idempotency check reads it
+    // and completes cleanly while `abandon` cannot delete it; Safety Cleanup
+    // removes it once the handle is released after Archive Finalization.
+    let staged: Arc<Mutex<Option<(PathBuf, File)>>> = Arc::default();
     let staging = Arc::clone(&staged);
-    let assets = ScriptedToolset::default().with_assets(move |_, mod_root, artifacts| {
+    let assets = ScriptedToolset::default().with_asset_hook(move |path, target| {
         let mut staged = staging.lock().unwrap();
         if staged.is_none() {
-            let receipt = artifacts
-                .stage_archive_file_for_publication(mod_root)
-                .unwrap();
-            let path = receipt.path().unwrap().to_path_buf();
-            std::fs::write(&path, b"temporary bytes").unwrap();
-            *staged = Some(path);
+            let staged_path = target
+                .stage()?
+                .expect("Apply stages a writable sibling for the Texture");
+            std::fs::copy(path, staged_path).unwrap();
+            let handle = OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE_READ)
+                .open(staged_path)
+                .expect("holds the staged file open without delete sharing");
+            *staged = Some((staged_path.to_path_buf(), handle));
         }
-        Ok(AssetExecutionResult::success(CompletedMutation::None))
+        Ok(())
     });
     // Once the output's attempt, source deletion included, is recorded, both
-    // temporaries must still be there.
+    // temporaries must still be there; releasing our handle here lets Safety
+    // Cleanup remove the run-owned temporary cleanly.
     let survived = Arc::new(AtomicBool::new(false));
-    let (flag, temporary, foreign) = (Arc::clone(&survived), Arc::clone(&staged), nested.clone());
+    let recorded_path: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    let (flag, temporary, recorded, foreign) = (
+        Arc::clone(&survived),
+        Arc::clone(&staged),
+        Arc::clone(&recorded_path),
+        nested.clone(),
+    );
     let sink = RecordingSink::with_hook(move |observed| {
         if let Observed::Phase(record) = observed
             && record.phase() == RunPhase::ArchiveFinalization
             && record
                 .progress()
                 .is_some_and(|progress| progress.completed() == 1)
+            && let Some((ours, handle)) = temporary.lock().unwrap().take()
         {
-            let ours = temporary.lock().unwrap().clone().expect("ours was staged");
             flag.store(ours.exists() && foreign.exists(), Ordering::SeqCst);
+            *recorded.lock().unwrap() = Some(ours);
+            drop(handle);
         }
     });
     let finalizer = Finalizer {
@@ -1558,6 +1574,7 @@ fn staging_files_are_never_packed() {
     };
     let run = finalizer.run_observed(std::slice::from_ref(&root), Some(&sink));
 
+    assert_eq!(run.result.outcome(), RunOutcome::Succeeded);
     let result = run.finalization();
     assert_eq!(result.attempts.len(), 1);
     assert!(
@@ -1566,6 +1583,15 @@ fn staging_files_are_never_packed() {
         result.attempts[0].outcome
     );
     assert!(survived.load(Ordering::SeqCst));
+    let ours = recorded_path
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the phase hook observed our staged file");
+    assert!(
+        !ours.exists(),
+        "Safety Cleanup removes the run's staged file"
+    );
     assert!(nested.exists());
     assert!(!root.join("textures/complete.dds").exists());
     assert_eq!(
