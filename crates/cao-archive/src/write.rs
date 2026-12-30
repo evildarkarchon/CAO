@@ -20,7 +20,7 @@ use crate::error::ArchiveError;
 ///
 /// - Files are compressed when `compress` is set, except in an Incompressible
 ///   Archive, and always in an FO4 DX10 Textures BA2. In a BSA, a file is only
-///   compressed where that stores it in fewer bytes; see [`smaller_stored`].
+///   compressed where that stores it in fewer bytes.
 /// - Each file is keyed by its path relative to `root`, with backslashes; `ba2`
 ///   stores names lowercase.
 /// - TES5 and SSE write BSA v104 and v105 with directory and file strings, plus
@@ -52,8 +52,7 @@ use crate::error::ArchiveError;
 /// - [`ArchiveError::ArchiveTooLarge`] when a BSA would not fit its 32-bit
 ///   sizes and offsets. BA2s have 64-bit offsets and no such limit.
 /// - [`ArchiveError::ArchiveOverSizeCap`] when a BSA would pass its game's size
-///   cap, which planning never lets happen; see [`check_size_cap`]. Nothing is
-///   written.
+///   cap, which planning never lets happen. Nothing is written.
 pub fn write_archive(
     compress: bool,
     data: &ArchiveData,
@@ -88,7 +87,7 @@ pub fn write_archive(
 /// to it fails as [`ArchiveError::Tes4`] or [`ArchiveError::Fo4`].
 /// [`ArchiveError::Cancelled`] when `cancelled` answered yes; `out` is then
 /// untouched.
-pub fn write_archive_into<W: Write>(
+pub fn write_archive_into<W: Write + ?Sized>(
     compress: bool,
     data: &ArchiveData,
     root: &Path,
@@ -117,7 +116,11 @@ enum PreparedArchive {
 
 impl PreparedArchive {
     /// Writes the Archive to `out`; `out_path` names it in errors.
-    fn write<W: Write>(&self, out: &mut W, out_path: &Path) -> Result<(), ArchiveError> {
+    fn write<W: Write + ?Sized>(
+        &self,
+        mut out: &mut W,
+        out_path: &Path,
+    ) -> Result<(), ArchiveError> {
         match self {
             Self::Tes4(archive, options, cap) => {
                 if let Some(cap) = *cap {
@@ -129,7 +132,7 @@ impl PreparedArchive {
             // `ba2` error is reported as it is.
             Self::Fo4(archive, options) => {
                 archive
-                    .write(out, options)
+                    .write(&mut out, options)
                     .map_err(|source| ArchiveError::Fo4 {
                         path: out_path.to_path_buf(),
                         source,
@@ -341,23 +344,25 @@ fn tes4_archive(files: Vec<(String, tes4::File<'static>)>) -> tes4::Archive<'sta
 /// bits would collide with the entry flags). Both become
 /// [`ArchiveError::ArchiveTooLarge`]. `ba2` writes every file entry before any
 /// file data, so the overflow is found before any data is written.
-fn tes4_write<W: Write>(
+fn tes4_write<W: Write + ?Sized>(
     archive: &tes4::Archive<'_>,
     options: &tes4::ArchiveOptions,
-    out: &mut W,
+    mut out: &mut W,
     out_path: &Path,
 ) -> Result<(), ArchiveError> {
-    archive.write(out, options).map_err(|source| match source {
-        tes4::Error::IntegralOverflow | tes4::Error::IntegralTruncation => {
-            ArchiveError::ArchiveTooLarge {
-                path: out_path.to_path_buf(),
+    archive
+        .write(&mut out, options)
+        .map_err(|source| match source {
+            tes4::Error::IntegralOverflow | tes4::Error::IntegralTruncation => {
+                ArchiveError::ArchiveTooLarge {
+                    path: out_path.to_path_buf(),
+                }
             }
-        }
-        source => ArchiveError::Tes4 {
-            path: out_path.to_path_buf(),
-            source,
-        },
-    })
+            source => ArchiveError::Tes4 {
+                path: out_path.to_path_buf(),
+                source,
+            },
+        })
 }
 
 /// Refuses a BSA that would take more than `cap` bytes, before any byte reaches

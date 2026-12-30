@@ -26,19 +26,21 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use cao_core::Error;
 use cao_core::execution::MutationState;
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{
-    ArchiveExtractionFailure, ArchiveExtractionResult, CancellationToken, CapacityShortage,
-    OptimizationRunResult, RunPhase, SourceCleanup,
+    ArchiveEntry, ArchiveExtractionFailure, ArchiveExtractionResult, ArchiveReader, ArchiveSeams,
+    CancellationToken, CapacityShortage, OptimizationRunResult, RunPhase, SourceCleanup,
 };
 use cao_core::test_support::{
-    ArchiveRunRequest, FakeArchiveReader, FakeVolumeProbe, RecordingSink, ScriptedToolset, entry,
-    write_archive,
+    ArchiveRunRequest, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, RecordingSink,
+    ScriptedToolset, entry, write_archive,
 };
 use common::{canonical, scratch_dir};
 
@@ -506,4 +508,109 @@ fn an_archive_is_staged_by_one_ownership_snapshot_and_released_by_one() {
     }
     // The source keeps its name: its cleanup follows a completed merge only.
     assert!(archive.exists());
+}
+
+/// Extraction streams each entry into `&mut dyn Write` owned and buffered by
+/// `cao-core`: small writes flush before publication, and both a returned
+/// reader error and a reader panic after partial buffered writes close the
+/// exclusive staged handle so Safety Cleanup removes all staged files cleanly.
+#[test]
+fn extraction_streams_through_buffered_write_and_releases_handle_on_ok_err_and_panic() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Flush,
+        ErrorAfterPartialWrite,
+        PanicAfterPartialWrite,
+    }
+
+    struct StreamingReader(Mode);
+
+    impl ArchiveReader for StreamingReader {
+        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, Error> {
+            Ok(vec![ArchiveEntry {
+                name: "textures/streamed.dds".to_owned(),
+                decompressed_size: 16,
+            }])
+        }
+
+        fn extract_entry(&self, _: &Path, _: &str, out: &mut dyn Write) -> Result<(), Error> {
+            out.write_all(b"buffered ").unwrap();
+            match self.0 {
+                Mode::Flush => {
+                    out.write_all(b"payload").unwrap();
+                    Ok(())
+                }
+                Mode::ErrorAfterPartialWrite => {
+                    Err(Error::Archive("stream failed mid-entry".to_owned()))
+                }
+                Mode::PanicAfterPartialWrite => panic!("stream panicked mid-entry"),
+            }
+        }
+    }
+
+    for (label, mode) in [
+        ("ok", Mode::Flush),
+        ("err", Mode::ErrorAfterPartialWrite),
+        ("panic", Mode::PanicAfterPartialWrite),
+    ] {
+        let root = canonical(&scratch_dir(&format!("extractor-stream-{label}")));
+        let archive = root.join("source.bsa");
+        std::fs::write(&archive, b"fake archive bytes").unwrap();
+
+        let run = extraction_run(&root);
+        let configuration = run.seams_configuration(Box::new(move || ArchiveSeams {
+            reader: Arc::new(StreamingReader(mode)),
+            volume_probe: Arc::new(FakeVolumeProbe::default()),
+            writer: Arc::new(FakeArchiveWriter::default()),
+        }));
+        let result = run.execute(&configuration, None, &CancellationToken::new());
+
+        let attempt = only_attempt(&result);
+        assert!(
+            result.cleanup_failures().is_empty(),
+            "{label}: {:?}",
+            result.cleanup_failures()
+        );
+        match mode {
+            Mode::Flush => {
+                assert!(attempt.succeeded(), "{:?}", attempt.outcome);
+                assert_eq!(
+                    std::fs::read(root.join("textures/streamed.dds")).unwrap(),
+                    b"buffered payload"
+                );
+            }
+            Mode::ErrorAfterPartialWrite => {
+                assert_eq!(
+                    attempt.outcome.failure_category(),
+                    Some(ArchiveExtractionFailure::ExtractionFailed)
+                );
+                assert!(
+                    attempt
+                        .outcome
+                        .failure()
+                        .unwrap()
+                        .detail()
+                        .contains("stream failed mid-entry")
+                );
+                assert!(!root.join("textures").exists());
+                assert!(archive.exists());
+            }
+            Mode::PanicAfterPartialWrite => {
+                assert_eq!(
+                    attempt.outcome.failure_category(),
+                    Some(ArchiveExtractionFailure::ExtractionFailed)
+                );
+                assert!(
+                    attempt
+                        .outcome
+                        .failure()
+                        .unwrap()
+                        .detail()
+                        .contains("stream panicked mid-entry")
+                );
+                assert!(!root.join("textures").exists());
+                assert!(archive.exists());
+            }
+        }
+    }
 }

@@ -7,7 +7,7 @@
 //! discovery's preflight, the Capacity Check, extraction with source cleanup,
 //! and Archive Finalization.
 
-use std::io::{BufWriter, Write as _};
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -15,7 +15,6 @@ use cao_archive::ReadArchive;
 use cao_archive_rules::ArchiveData;
 use cao_core::Error;
 use cao_core::run::{ArchiveEntry, ArchiveReader, ArchiveWriter, VolumeProbe};
-use cao_winfs::{Access, Open, Share};
 
 /// The archive reader over `cao-archive`, for TES3, TES4 and FO4 Archives.
 ///
@@ -64,9 +63,9 @@ impl ArchiveReader for ArchiveFileReader {
             .collect())
     }
 
-    /// Writes one entry's decompressed bytes over the staged file at
-    /// `destination`, keeping the Archive mapped for the next entry.
-    fn extract_entry(&self, archive: &Path, entry: &str, destination: &Path) -> Result<(), Error> {
+    /// Writes one entry's decompressed bytes into `out`, keeping the Archive
+    /// mapped for the next entry.
+    fn extract_entry(&self, archive: &Path, entry: &str, out: &mut dyn Write) -> Result<(), Error> {
         let mut held = self.held();
         if held.as_ref().is_none_or(|read| read.path() != archive) {
             // Unmap the previous Archive before mapping the next, so at most
@@ -75,16 +74,8 @@ impl ArchiveReader for ArchiveFileReader {
             *held = Some(open(archive)?);
         }
         let read = held.as_ref().expect("the Archive was just opened");
-        // Staging already created the file, so open it as it is: exclusively,
-        // and never through a link that replaced it, as every other staged
-        // write does. A fresh staged file is empty, so nothing is truncated.
-        let staged = Open::new(Access::WRITE, Share::NONE).open(destination)?;
-        let mut out = BufWriter::new(staged);
-        read.extract(entry, &mut out)
-            .map_err(|error| Error::Archive(error.to_string()))?;
-        out.into_inner()
-            .map_err(|error| Error::Io(error.into_error()))?;
-        Ok(())
+        read.extract(entry, out)
+            .map_err(|error| Error::Archive(error.to_string()))
     }
 
     /// Unmaps the Archive extraction held, so it can be deleted or renamed.
@@ -122,29 +113,22 @@ impl VolumeProbe for VolumeProbes {
 pub struct ArchiveFileWriter;
 
 impl ArchiveWriter for ArchiveFileWriter {
-    /// Writes `archive`'s planned files into the staged file at `destination`.
+    /// Writes `archive`'s planned files into `out`, reporting `archive_path`
+    /// in any error.
     fn write(
         &self,
         archive: &ArchiveData,
         compress: bool,
         root: &Path,
-        destination: &Path,
+        archive_path: &Path,
+        out: &mut dyn Write,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), Error> {
-        // Staging already created the file, so open it as it is: exclusively,
-        // and never through a link that replaced it, as every other staged
-        // write does.
-        let staged = Open::new(Access::WRITE, Share::NONE).open(destination)?;
-        let mut out = BufWriter::new(staged);
-        cao_archive::write_archive_into(compress, archive, root, &mut out, destination, cancelled)
+        cao_archive::write_archive_into(compress, archive, root, out, archive_path, cancelled)
             .map_err(|error| match error {
                 cao_archive::ArchiveError::Cancelled { .. } => Error::Cancelled,
                 error => Error::Archive(error.to_string()),
-            })?;
-        out.flush()?;
-        // Close the staged file before it is published.
-        drop(out);
-        Ok(())
+            })
     }
 }
 

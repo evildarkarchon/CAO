@@ -1,6 +1,7 @@
 //! Archive fakes: fake Archive files, their reader and writer, and the
 //! volume probe.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,18 +32,26 @@ pub fn entry<'a>(name: &'a str, payload: &'a [u8]) -> FakeEntry<'a> {
     }
 }
 
+/// Writes a fake Archive's bytes into `out`. Names are stored raw, so a
+/// manifest can hold any unsafe or aliased name.
+fn write_fake_archive(out: &mut dyn Write, entries: &[FakeEntry<'_>]) -> std::io::Result<()> {
+    out.write_all(FAKE_ARCHIVE_MAGIC)?;
+    out.write_all(&(entries.len() as u32).to_le_bytes())?;
+    for entry in entries {
+        out.write_all(&(entry.name.len() as u32).to_le_bytes())?;
+        out.write_all(entry.name.as_bytes())?;
+        out.write_all(&entry.declared_size.to_le_bytes())?;
+        out.write_all(&(entry.payload.len() as u32).to_le_bytes())?;
+        out.write_all(entry.payload)?;
+    }
+    Ok(())
+}
+
 /// Writes a fake Archive [`FakeArchiveReader`] can read. Names are stored
 /// raw, so a manifest can hold any unsafe or aliased name.
 pub fn write_archive(path: &Path, entries: &[FakeEntry<'_>]) {
-    let mut bytes = FAKE_ARCHIVE_MAGIC.to_vec();
-    bytes.extend((entries.len() as u32).to_le_bytes());
-    for entry in entries {
-        bytes.extend((entry.name.len() as u32).to_le_bytes());
-        bytes.extend(entry.name.as_bytes());
-        bytes.extend(entry.declared_size.to_le_bytes());
-        bytes.extend((entry.payload.len() as u32).to_le_bytes());
-        bytes.extend(entry.payload);
-    }
+    let mut bytes = Vec::new();
+    write_fake_archive(&mut bytes, entries).unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();
 }
@@ -102,7 +111,7 @@ impl ArchiveReader for FakeArchiveReader {
             .ok_or_else(|| Error::Archive("Unrecognized Archive format.".to_owned()))
     }
 
-    fn extract_entry(&self, archive: &Path, entry: &str, destination: &Path) -> Result<(), Error> {
+    fn extract_entry(&self, archive: &Path, entry: &str, out: &mut dyn Write) -> Result<(), Error> {
         if let Some(hook) = &self.on_extract {
             hook(archive, entry);
         }
@@ -112,7 +121,8 @@ impl ArchiveReader for FakeArchiveReader {
             .into_iter()
             .find(|(listed, _)| listed.name == entry)
             .ok_or_else(|| Error::Archive(format!("The Archive has no entry {entry}.")))?;
-        std::fs::write(destination, payload).map_err(|error| Error::Archive(error.to_string()))
+        out.write_all(&payload)
+            .map_err(|error| Error::Archive(error.to_string()))
     }
 
     fn release(&self) {
@@ -190,6 +200,7 @@ impl VolumeProbe for FakeVolumeProbe {
 /// One Archive the fake writer wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeWrite {
+    pub archive_path: PathBuf,
     pub kind: ArchiveType,
     pub compress: bool,
     /// The stored names: each source's `/`-separated path in its Mod Root.
@@ -254,7 +265,8 @@ impl ArchiveWriter for FakeArchiveWriter {
         archive: &ArchiveData,
         compress: bool,
         root: &Path,
-        destination: &Path,
+        archive_path: &Path,
+        out: &mut dyn Write,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), Error> {
         let mut stored = Vec::new();
@@ -282,8 +294,9 @@ impl ArchiveWriter for FakeArchiveWriter {
             .iter()
             .map(|(name, payload)| entry(name, payload))
             .collect();
-        write_archive(destination, &entries);
+        write_fake_archive(out, &entries).map_err(|error| Error::Archive(error.to_string()))?;
         self.writes.lock().unwrap().push(FakeWrite {
+            archive_path: archive_path.to_path_buf(),
             kind: archive.archive_type(),
             compress,
             names: stored.into_iter().map(|(name, _)| name).collect(),

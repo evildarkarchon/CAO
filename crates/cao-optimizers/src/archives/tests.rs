@@ -1,19 +1,22 @@
 //! White-box seam tests for [`ArchiveFileReader`], [`ArchiveFileWriter`], and
 //! [`VolumeProbes`] driven through `cao-core`'s [`ArchiveRunRequest`] seam.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use cao_archive::{ArchiveFormat, Fo4Container, ReadArchive, write_archive};
 use cao_archive_rules::{ArchiveData, ArchiveRules, ArchiveType, Game};
+use cao_core::Error;
 use cao_core::execution::MutationState;
 use cao_core::routing::RequestedWork;
 use cao_core::run::{
     ArchiveExtractionFailure, ArchiveExtractionResult, ArchiveFinalizationChoices,
-    ArchiveFinalizationMutationKind, ArchiveFinalizationResult, ArchiveReader, ArchiveSeams,
-    CancellationToken, OptimizationRunResult, RunOutcome, RunPhase, RunPhaseStatus, SourceCleanup,
-    SourceFilePin, VolumeProbe,
+    ArchiveFinalizationFailure, ArchiveFinalizationMutationKind, ArchiveFinalizationResult,
+    ArchiveReader, ArchiveSeams, ArchiveWriter, CancellationToken, OptimizationRunResult,
+    RunOutcome, RunPhase, RunPhaseStatus, SourceCleanup, SourceFilePin, VolumeProbe,
 };
 use cao_core::test_support::{ArchiveRunRequest, RecordingSink, SeamsBuilder};
 use cao_winfs::{Access, Open, Share};
@@ -481,13 +484,11 @@ fn a_released_source_can_be_deleted_and_renamed_straight_after_extraction() {
         let listed = reader.list_entries(&source).unwrap();
         assert_eq!(listed.len(), 1);
         let mut pin = SourceFilePin::new(&source, &root).unwrap();
-        let out = root.join(format!("{cleanup:?}.dds"));
-        // The reader writes over a file staging already created.
-        std::fs::write(&out, b"").unwrap();
+        let mut out = Vec::new();
         reader
-            .extract_entry(&source, &listed[0].name, &out)
+            .extract_entry(&source, &listed[0].name, &mut out)
             .unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), b"archived bytes".repeat(100));
+        assert_eq!(out, b"archived bytes".repeat(100));
         if cleanup == SourceCleanup::Remove {
             assert!(
                 pin.remove_if_unchanged().is_err(),
@@ -817,4 +818,123 @@ fn quarantined_files_are_never_packed() {
         assert!(root.join("meshes/broken.nif.caobad").exists());
         assert!(root.join("textures/broken.dds.caobad.1").exists());
     }
+}
+
+/// `ArchiveFileWriter` forwards the logical planned `archive_path` to
+/// `cao-archive`, so write errors name the planned output Archive rather than
+/// an internal `.cao-staging` file.
+#[test]
+fn archive_file_writer_errors_name_the_logical_planned_archive_path() {
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated disk full"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for (game, archive_name) in [(Game::Sse, "mod.bsa"), (Game::Fo4, "mod - Main.ba2")] {
+        let root = finalization_mod_root(&format!("writer-error-path-{game:?}"), "mod");
+        let source = root.join("meshes/asset.nif");
+        write(&root, "meshes/asset.nif", b"mesh payload");
+        let mut data = ArchiveData::new(&ArchiveRules::get(game), ArchiveType::Standard);
+        assert!(data.add_file(source, 12));
+        let planned = root.join(archive_name);
+
+        let error = ArchiveFileWriter
+            .write(&data, false, &root, &planned, &mut FailingWriter, &|| false)
+            .unwrap_err();
+        let Error::Archive(detail) = error else {
+            panic!("expected Error::Archive, got {error:?}");
+        };
+        assert!(
+            detail.contains(&planned.display().to_string()),
+            "{game:?}: expected logical path `{}` in `{detail}`",
+            planned.display()
+        );
+        assert!(
+            !detail.contains(".cao-staging"),
+            "{game:?}: staging path leaked into `{detail}`"
+        );
+    }
+}
+
+/// End-to-end through `RunExecutor`: when `ArchiveFileWriter` fails during
+/// Archive Finalization (here exceeding a BSA size cap after a source grows
+/// between planning and writing), the recorded `WriteFailed` detail names the
+/// planned output Archive path rather than `.cao-staging`, and Safety Cleanup
+/// removes the staged file cleanly.
+#[test]
+fn a_finalization_write_failure_names_the_logical_planned_archive_path_not_staging() {
+    let root = finalization_mod_root("writer-error-logical-run", "mod");
+    let source = root.join("meshes/asset.nif");
+    write(&root, "meshes/asset.nif", &[b'a'; 100]);
+
+    struct GrowSourceBeforeWrite {
+        source: PathBuf,
+        calls: AtomicUsize,
+    }
+
+    impl VolumeProbe for GrowSourceBeforeWrite {
+        fn available_bytes(&self, _: &Path) -> Option<u64> {
+            // Call 1 is planning's capacity check; call 2 is the attempt's
+            // recheck, just before pinning and writing.
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::fs::write(&self.source, vec![b'b'; 1024]).unwrap();
+            }
+            None
+        }
+
+        fn volume_identity(&self, root: &Path) -> Option<String> {
+            VolumeProbes.volume_identity(root)
+        }
+    }
+
+    let rules = ArchiveRules::for_test(Game::Sse, 1024, Some(400));
+    let archive_run = ArchiveRunRequest::new(&root)
+        .with_archive_extension(rules.extension)
+        .with_archive_finalization(ArchiveFinalizationChoices {
+            compress: false,
+            ..ArchiveFinalizationChoices::default()
+        });
+    let configuration = archive_run
+        .seams_configuration(production_seams_with_probe(Arc::new(
+            GrowSourceBeforeWrite {
+                source: source.clone(),
+                calls: AtomicUsize::new(0),
+            },
+        )))
+        .with_archive_rules(rules);
+
+    let result = archive_run.execute(&configuration, None, &CancellationToken::new());
+
+    assert!(
+        result.cleanup_failures().is_empty(),
+        "{:?}",
+        result.cleanup_failures()
+    );
+    let finalization = result.archive_finalization().unwrap();
+    assert_eq!(finalization.attempts.len(), 1);
+    let attempt = &finalization.attempts[0];
+    assert_eq!(
+        attempt.outcome.failure_category(),
+        Some(ArchiveFinalizationFailure::WriteFailed)
+    );
+    let detail = attempt.outcome.failure().unwrap().detail();
+    let expected_path = root.join("mod.bsa");
+    assert!(
+        detail.contains(&expected_path.display().to_string()),
+        "expected planned path `{}` in `{detail}`",
+        expected_path.display()
+    );
+    assert!(
+        !detail.contains(".cao-staging"),
+        "staging path leaked into `{detail}`"
+    );
+    assert!(!expected_path.exists());
+    assert!(source.exists());
 }

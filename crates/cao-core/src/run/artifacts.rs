@@ -13,7 +13,7 @@
 //! never registered, so Safety Cleanup never deletes them.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -198,6 +198,47 @@ impl PublicationReceipt {
             .map_err(StagingError::io("Write staged file", &self.temporary))?;
         drop(file);
         Ok(())
+    }
+
+    /// Streams bytes into the staged file through an exclusive, buffered
+    /// handle, flushing only when `write` returns `Ok(())` and always closing
+    /// the handle before returning or unwinding.
+    pub(crate) fn write_buffered<E>(
+        &self,
+        write: impl FnOnce(&mut dyn Write) -> Result<(), E>,
+    ) -> Result<Result<(), E>, StagingError> {
+        /// Discards buffered bytes without flushing on `Err` or unwind while
+        /// closing the underlying exclusive `File` handle immediately.
+        struct DiscardOnDrop(Option<BufWriter<File>>);
+
+        impl Drop for DiscardOnDrop {
+            fn drop(&mut self) {
+                if let Some(out) = self.0.take() {
+                    let (file, _) = out.into_parts();
+                    drop(file);
+                }
+            }
+        }
+
+        let file = self.open_for_write()?;
+        let mut guard = DiscardOnDrop(Some(BufWriter::new(file)));
+        match write(guard.0.as_mut().expect("buffered writer is present")) {
+            Ok(()) => {
+                let out = guard.0.take().expect("buffered writer is present");
+                let file = out.into_inner().map_err(|error| {
+                    let (io_error, out) = error.into_parts();
+                    let (file, _) = out.into_parts();
+                    drop(file);
+                    StagingError::io("Flush staged file", &self.temporary)(io_error)
+                })?;
+                drop(file);
+                Ok(Ok(()))
+            }
+            Err(error) => {
+                drop(guard);
+                Ok(Err(error))
+            }
+        }
     }
 
     /// Publishes the staged file at `destination` with `policy`, consuming
@@ -993,6 +1034,210 @@ mod tests {
         assert!(!staged.exists());
 
         assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn write_buffered_flushes_on_ok_and_closes_handle_for_publish() {
+        let root = canonical_mod_root("write-buffered-happy");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+
+        let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let outcome = receipt
+            .write_buffered(|out| {
+                out.write_all(b"buffered ").unwrap();
+                out.write_all(b"payload").unwrap();
+                Ok::<(), &str>(())
+            })
+            .unwrap();
+        assert_eq!(outcome, Ok(()));
+
+        let destination = root.join("published.bsa");
+        let published = receipt.publish(&destination, PublicationPolicy::NoReplace);
+        assert_eq!(published.state, PublicationState::PublishedAndReleased);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"buffered payload");
+
+        assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn write_buffered_skips_flush_on_err_and_closes_handle_for_abandon() {
+        let root = canonical_mod_root("write-buffered-err");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+
+        let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let staged = receipt.path().unwrap().to_path_buf();
+        let outcome = receipt
+            .write_buffered(|out| {
+                // Smaller than BufWriter's 8 KiB buffer so it stays buffered.
+                out.write_all(b"should not flush").unwrap();
+                Err::<(), _>("writer failed")
+            })
+            .unwrap();
+        assert_eq!(outcome, Err("writer failed"));
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            b"",
+            "buffered bytes must not flush on Err"
+        );
+
+        receipt.abandon().unwrap();
+        assert!(!staged.exists());
+        assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn write_buffered_skips_flush_and_closes_handle_on_panic_unwind() {
+        let root = canonical_mod_root("write-buffered-panic");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+
+        // First receipt: unwind then immediate abandon().
+        let abandon_receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let abandon_staged = abandon_receipt.path().unwrap().to_path_buf();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = abandon_receipt.write_buffered::<()>(|out| {
+                out.write_all(b"panic before flush").unwrap();
+                panic!("writer panicked");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            std::fs::read(&abandon_staged).unwrap(),
+            b"",
+            "buffered bytes must not flush on panic unwind"
+        );
+        abandon_receipt.abandon().unwrap();
+        assert!(!abandon_staged.exists());
+
+        // Second receipt: unwind then immediate Safety Cleanup (without abandon).
+        let cleanup_receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let cleanup_staged = cleanup_receipt.path().unwrap().to_path_buf();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cleanup_receipt.write_buffered::<()>(|out| {
+                out.write_all(b"panic before cleanup").unwrap();
+                panic!("writer panicked");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(std::fs::read(&cleanup_staged).unwrap(), b"");
+        drop(cleanup_receipt);
+
+        assert!(registry.cleanup().is_empty());
+        assert!(!cleanup_staged.exists());
+    }
+
+    #[test]
+    fn write_buffered_rejects_unsafe_staged_files_before_invoking_closure() {
+        let root = canonical_mod_root("write-buffered-unsafe");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+
+        // Non-empty staged file.
+        let non_empty = registry.stage_archive_file_for_publication(&root).unwrap();
+        let non_empty_path = non_empty.path().unwrap().to_path_buf();
+        std::fs::write(&non_empty_path, b"existing").unwrap();
+        let mut called = false;
+        assert!(matches!(
+            non_empty.write_buffered::<()>(|_| {
+                called = true;
+                Ok(())
+            }),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(!called);
+        assert_eq!(std::fs::read(&non_empty_path).unwrap(), b"existing");
+
+        // Hard-linked staged file.
+        let hard_linked = registry.stage_archive_file_for_publication(&root).unwrap();
+        let hard_linked_path = hard_linked.path().unwrap().to_path_buf();
+        let alias = root.join("buffered-hard-link-alias");
+        std::fs::hard_link(&hard_linked_path, &alias).unwrap();
+        assert!(matches!(
+            hard_linked.write_buffered::<()>(|_| {
+                called = true;
+                Ok(())
+            }),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(!called);
+        std::fs::remove_file(&alias).unwrap();
+
+        // Directory junction replacing the staged file.
+        let junction_target = root.join("buffered-junction-target");
+        std::fs::create_dir(&junction_target).unwrap();
+        let junctioned = registry.stage_archive_file_for_publication(&root).unwrap();
+        let junctioned_path = junctioned.path().unwrap().to_path_buf();
+        std::fs::remove_file(&junctioned_path).unwrap();
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junctioned_path)
+            .arg(&junction_target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(matches!(
+            junctioned.write_buffered::<()>(|_| {
+                called = true;
+                Ok(())
+            }),
+            Err(StagingError::Io { .. } | StagingError::Invalid(_))
+        ));
+        assert!(!called);
+        assert!(
+            std::fs::read_dir(&junction_target)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        std::fs::remove_dir(&junctioned_path).unwrap();
+
+        // Exclusively locked staged file.
+        let locked = registry.stage_archive_file_for_publication(&root).unwrap();
+        let locked_path = locked.path().unwrap().to_path_buf();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        let locked_error = locked
+            .write_buffered::<()>(|_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&locked_error, StagingError::Io { source, .. } if cao_winfs::is_sharing_violation(source)),
+            "{locked_error:?}"
+        );
+        assert!(!called);
+        drop(holder);
+
+        // Closed registry.
+        assert!(registry.cleanup().is_empty());
+        assert!(matches!(
+            locked.write_buffered::<()>(|_| {
+                called = true;
+                Ok(())
+            }),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(!called);
+
+        // Dropped registry.
+        let dropped_root = canonical_mod_root("write-buffered-dropped");
+        let mut dropped_registry = TemporaryArtifactRegistry::new(create_run_id());
+        let dropped_receipt = dropped_registry
+            .stage_archive_file_for_publication(&dropped_root)
+            .unwrap();
+        drop(dropped_registry);
+        assert!(matches!(
+            dropped_receipt.write_buffered::<()>(|_| {
+                called = true;
+                Ok(())
+            }),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(!called);
     }
 
     #[test]

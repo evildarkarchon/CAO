@@ -1,9 +1,7 @@
 //! Archive discovery's preflight and Archive extraction.
 //!
-//! Ported from `src/Run/ArchiveFirstAssetDiscovery.cpp`,
-//! `src/Run/ArchiveExtraction.cpp` and `src/Run/ArchiveCapacity.h`. Archives
-//! are read only through the [`ArchiveReader`] seam, and capacity and volume
-//! identity only through the Capacity Check over the
+//! Archives are read only through the [`ArchiveReader`] seam, and capacity
+//! and volume identity only through the Capacity Check over the
 //! [`VolumeProbe`](crate::run::VolumeProbe), so none of this needs `ba2`.
 //!
 //! The preflight runs before any extraction and is all-or-nothing: every
@@ -136,7 +134,7 @@ impl ArchiveExtractionResult {
 /// between pinning the source and cleaning it up.
 ///
 /// The source Archive is never removed here: backing it up or deleting it
-/// belongs to [`extract_archive`] (C++ `BSAOptimizer::extract`).
+/// belongs to [`extract_archive`].
 ///
 /// The manifest and free space are rechecked first, since either can
 /// change after preflight; a shortage stops the attempt before any
@@ -161,8 +159,7 @@ fn extract_staged(
     let mut progress = ExtractionProgress::default();
     // A panicking reader is classified like any other failure, by how far
     // the attempt got: `progress` survives the unwind, so a panic while
-    // staging stays safe and one after a commit stays partial (C++
-    // `catch (...)`).
+    // staging stays safe and one after a commit stays partial.
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         try_extract(reader, capacity, plan, artifacts, &mut progress)
     }))
@@ -298,12 +295,9 @@ fn try_extract(
         .map_err(|error| error.to_string())?;
     let mut staged: HashMap<String, PublicationReceipt> = HashMap::with_capacity(entries.len());
     for ((entry, canonical), receipt) in entries.iter().zip(names).zip(receipts) {
-        let path = receipt
-            .path()
+        receipt
+            .write_buffered(|out| reader.extract_entry(&source, &entry.name, out))
             .map_err(|error| error.to_string())?
-            .to_path_buf();
-        reader
-            .extract_entry(&source, &entry.name, &path)
             .map_err(|error| error.to_string())?;
         staged.insert(canonical, receipt);
     }
@@ -344,8 +338,8 @@ pub enum SourceCleanup {
 }
 
 /// Extracts one planned Archive, then backs up or removes its source with
-/// `cleanup`, as C++ `BSAOptimizer::extract` did. Archive extraction's only
-/// entry point: the Run Toolset calls it for each plan the preflight made.
+/// `cleanup`. Archive extraction's only entry point: the Run Toolset calls
+/// it for each plan the preflight made.
 ///
 /// It reads through `seams.reader` and rechecks free space through
 /// `capacity`, the run's Capacity Check. [`CapacityCheck`] is the only
