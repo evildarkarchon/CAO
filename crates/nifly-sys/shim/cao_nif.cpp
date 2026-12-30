@@ -14,40 +14,40 @@
 // - An empty handle (new, cleared, or after a failed load or an exception) has
 //   a null header block pointer, which nifly's readers and Save dereference.
 //   Every entry point that reads or changes the Mesh refuses it with -3.
-// - Meshes are loaded from bytes the caller read; output paths are UTF-16
-//   code units, passed straight to `std::filesystem::path`. Texture paths are
-//   raw bytes in nifly's unspecified code page.
+// - Meshes are loaded from bytes the caller read and serialized into an
+//   in-memory buffer owned by the handle until the caller copies and releases
+//   it. Texture paths are raw bytes in nifly's unspecified code page.
 // - Nothing is null-checked: `handle` must be a live pointer from
 //   `cao_nif_new`, every out-pointer must be writable, and every buffer must
 //   hold `length` elements. Only an index or a stale snapshot is validated (-2).
 
 #include "NifFile.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
-#include <filesystem>
-#include <fstream>
 #include <functional>
+#include <istream>
+#include <limits>
 #include <new>
 #include <ostream>
-#include <istream>
+#include <stdexcept>
 #include <streambuf>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace nifly;
-
-static_assert(sizeof(wchar_t) == sizeof(uint16_t), "paths assume Windows' UTF-16 wchar_t");
 
 struct CaoNif {
     NifFile nif;
     OptResult lastOptimization;
     // The references `GetShapes()` x `GetTexturePathRefs()` yields, in nifly's
-    // order, so a shared texture set appears once per shape as it does for C++.
+    // order, so a shared texture set appears once per shape.
     std::vector<std::reference_wrapper<std::string>> textures;
     bool texturesValid = false;
+    std::vector<uint8_t> savedBytes;
     std::string lastError;
 };
 
@@ -55,8 +55,6 @@ namespace {
 constexpr int32_t kException = -1;
 constexpr int32_t kBadArgument = -2;
 constexpr int32_t kNotLoaded = -3;
-// cao_nif_save's own code: the output opened, but not every byte reached it.
-constexpr int32_t kSaveWriteFailed = 2;
 
 void rememberError(CaoNif& handle, const char* message) noexcept {
     try {
@@ -75,7 +73,13 @@ void invalidateTextures(CaoNif& handle) noexcept {
     handle.texturesValid = false;
 }
 
-// Empties the handle: no Mesh, no snapshot, no optimization result.
+// Releases the temporary serialization buffer and its heap capacity.
+void releaseSavedBytes(CaoNif& handle) noexcept {
+    std::vector<uint8_t>().swap(handle.savedBytes);
+}
+
+// Empties the handle: no Mesh, no snapshot, no optimization result, no saved
+// bytes.
 //
 // After an exception this is what makes the handle safe again. NifFile::Load
 // calls Clear(), reads the header (setting the block count), then fills the
@@ -84,6 +88,7 @@ void invalidateTextures(CaoNif& handle) noexcept {
 // reader would index through. Clear() resets both.
 void clearHandle(CaoNif& handle) noexcept {
     invalidateTextures(handle);
+    releaseSavedBytes(handle);
     try {
         handle.nif.Clear();
         handle.lastOptimization = OptResult();
@@ -148,66 +153,86 @@ int32_t loadFromStream(CaoNif& handle, std::istream& stream, bool isTerrain) {
     return static_cast<int32_t>(handle.nif.Load(stream, options));
 }
 
-// wchar_t is UTF-16 on Windows, so this is a lossless copy with no code-page
-// conversion; unpaired surrogates survive.
-std::filesystem::path toPath(const uint16_t* units, std::size_t length) {
-    return std::filesystem::path(std::wstring(reinterpret_cast<const wchar_t*>(units), length));
-}
-
-// NifFile::Save into `out`, then the check nifly leaves out: nifly writes
-// through the stream without ever looking at its state, so after a failed
-// write (a full disk, a device error) every later write is a no-op and Save
-// still returns 0. A caller would then publish the truncated Mesh. Flushing
-// first matters: a buffered stream reports the failure only once it flushes.
-int32_t saveToStream(CaoNif& handle, std::ostream& out) {
-    // 1 when `out` was already bad, which for a file means it never opened.
-    const int32_t code = static_cast<int32_t>(handle.nif.Save(out));
-    if (code != 0) return code;
-    out.flush();
-    return out.fail() ? kSaveWriteFailed : int32_t{0};
-}
-
-// Test support for cao_nif_save_to_limited_stream: a sink that takes `capacity`
-// bytes and then refuses every write, as a volume that fills up does. It
-// answers nifly's tellp/seekp (Save goes back to patch the block-size table),
-// so a seek never fails the stream on its own and only the capacity can.
-class LimitedSink final : public std::streambuf {
+// A write-only, seekable stream buffer over a byte vector.
+//
+// `NifFile::Save` records `tellp()` before writing placeholder block sizes,
+// writes every block and trailing padding, then calls `seekp(blockSizePos)` to
+// overwrite the block sizes in place. Writes within the existing length
+// overwrite in place without truncating the tail.
+class MemorySink final : public std::streambuf {
 public:
-    explicit LimitedSink(std::size_t capacity) : remaining_(capacity) {}
+    explicit MemorySink(std::vector<uint8_t>& buffer) : buffer_(buffer) {}
 
 protected:
-    std::streamsize xsputn(const char*, std::streamsize count) override {
-        const std::streamsize accepted =
-            remaining_ < static_cast<std::size_t>(count) ? static_cast<std::streamsize>(remaining_) : count;
-        remaining_ -= static_cast<std::size_t>(accepted);
-        position_ += accepted;
-        end_ = std::max(end_, position_);
-        return accepted;
+    std::streamsize xsputn(const char* data, std::streamsize count) override {
+        if (count <= 0) return 0;
+        const std::size_t n = static_cast<std::size_t>(count);
+        if (n > buffer_.max_size() - position_) {
+            throw std::length_error("nifly serialized Mesh exceeds maximum buffer size");
+        }
+        const std::size_t end = position_ + n;
+        if (end > buffer_.size()) {
+            buffer_.resize(end);
+        }
+        std::memcpy(buffer_.data() + position_, data, n);
+        position_ = end;
+        return count;
     }
 
     int_type overflow(int_type character) override {
-        if (traits_type::eq_int_type(character, traits_type::eof())) return traits_type::not_eof(character);
+        if (traits_type::eq_int_type(character, traits_type::eof())) {
+            return traits_type::not_eof(character);
+        }
         const char byte = traits_type::to_char_type(character);
         return xsputn(&byte, 1) == 1 ? character : traits_type::eof();
     }
 
-    pos_type seekoff(off_type offset, std::ios_base::seekdir direction, std::ios_base::openmode) override {
-        const off_type base =
-            direction == std::ios_base::beg ? 0 : direction == std::ios_base::cur ? position_ : end_;
-        position_ = base + offset;
-        return pos_type(position_);
+    pos_type seekoff(off_type offset, std::ios_base::seekdir direction, std::ios_base::openmode which) override {
+        if (!(which & std::ios_base::out)) return pos_type(off_type(-1));
+        off_type base = 0;
+        switch (direction) {
+            case std::ios_base::beg:
+                base = 0;
+                break;
+            case std::ios_base::cur:
+                base = static_cast<off_type>(position_);
+                break;
+            case std::ios_base::end:
+                base = static_cast<off_type>(buffer_.size());
+                break;
+            default:
+                return pos_type(off_type(-1));
+        }
+        if ((offset > 0 && base > std::numeric_limits<off_type>::max() - offset) ||
+            (offset < 0 && base < std::numeric_limits<off_type>::min() - offset)) {
+            return pos_type(off_type(-1));
+        }
+        return seekpos(pos_type(base + offset), which);
     }
 
-    pos_type seekpos(pos_type position, std::ios_base::openmode) override {
-        position_ = off_type(position);
-        return position;
+    pos_type seekpos(pos_type position, std::ios_base::openmode which) override {
+        if (!(which & std::ios_base::out)) return pos_type(off_type(-1));
+        const off_type target = off_type(position);
+        if (target < 0 || static_cast<std::size_t>(target) > buffer_.size()) {
+            return pos_type(off_type(-1));
+        }
+        position_ = static_cast<std::size_t>(target);
+        return pos_type(target);
     }
 
 private:
-    std::size_t remaining_;
-    off_type position_ = 0;
-    off_type end_ = 0;
+    std::vector<uint8_t>& buffer_;
+    std::size_t position_ = 0;
 };
+
+// NifFile::Save into `out`, checking stream state because nifly ignores write
+// and seek failures once the stream starts out good.
+int32_t saveToStream(CaoNif& handle, std::ostream& out) {
+    const int32_t code = static_cast<int32_t>(handle.nif.Save(out));
+    if (code != 0) return code;
+    out.flush();
+    return out.fail() ? int32_t{1} : int32_t{0};
+}
 
 const std::vector<std::string>* optimizationNames(const OptResult& result, int32_t field) noexcept {
     switch (field) {
@@ -252,26 +277,35 @@ int32_t cao_nif_load_from_memory(CaoNif* handle, const uint8_t* bytes, std::size
     });
 }
 
-// NifFile::Save: 0, 1 if the file cannot be opened, or 2 if it opened but a
-// write, the final flush or the close failed, in which case the file holds a
-// truncated Mesh the caller must not use. -3 for an empty handle.
-int32_t cao_nif_save(CaoNif* handle, const uint16_t* path, std::size_t length) noexcept {
+// Serializes the loaded Mesh into `handle->savedBytes` and borrows the bytes
+// via `*ptr` / `*length`. Call `cao_nif_release_saved_bytes` after copying the
+// slice into Rust so reused handles do not retain duplicate Mesh buffers.
+// Returns 0 on success, >0 if nifly or the output stream failed, -1 on C++
+// exception, or -3 for an empty handle.
+int32_t cao_nif_save_to_memory(CaoNif* handle, const uint8_t** ptr, std::size_t* length) noexcept {
+    *ptr = nullptr;
+    *length = 0;
     if (!handle->nif.IsValid()) return kNotLoaded;
     return guard(*handle, [&] {
         // Save's own Optimize() deletes unreferenced blocks.
         invalidateTextures(*handle);
-        // The open nifly's path overload makes, done here so the stream is
-        // ours to check: that overload discards it unexamined. The stream
-        // overload it forwards to is what runs either way, so the bytes
-        // written are the same.
-        std::ofstream file(toPath(path, length), std::ios::out | std::ios::binary);
-        const int32_t code = saveToStream(*handle, file);
+        releaseSavedBytes(*handle);
+        std::vector<uint8_t> bytes;
+        MemorySink sink(bytes);
+        std::ostream out(&sink);
+        // Propagate MemorySink allocation/length exceptions into guard().
+        out.exceptions(std::ios::badbit);
+        const int32_t code = saveToStream(*handle, out);
         if (code != 0) return code;
-        // close() can be the first call to see an error the OS deferred.
-        file.close();
-        return file.fail() ? kSaveWriteFailed : int32_t{0};
+        handle->savedBytes = std::move(bytes);
+        *ptr = handle->savedBytes.data();
+        *length = handle->savedBytes.size();
+        return int32_t{0};
     });
 }
+
+// Frees the handle's temporary serialization buffer after the caller copies it.
+void cao_nif_release_saved_bytes(CaoNif* handle) noexcept { releaseSavedBytes(*handle); }
 
 // NifFile::IsValid: whether a load succeeded. An inline flag read; cannot throw.
 bool cao_nif_is_valid(const CaoNif* handle) noexcept { return handle->nif.IsValid(); }
@@ -308,8 +342,8 @@ int32_t cao_nif_optimize_for(CaoNif* handle, uint32_t file, uint32_t user, uint3
         invalidateTextures(*handle);
         handle->lastOptimization = OptResult();
         OptOptions options;
-        // The calls MeshesOptimizer::optimize makes, in its order: SetFile also
-        // rebuilds the header version string that Save writes.
+        // SetFile also rebuilds the header version string that Save writes, so
+        // set it before SetStream and SetUser.
         options.targetVersion.SetFile(static_cast<NiFileVersion>(file));
         options.targetVersion.SetStream(stream);
         options.targetVersion.SetUser(user);
@@ -370,8 +404,8 @@ bool cao_nif_texture_get(const CaoNif* handle, std::size_t index, const char** p
 }
 
 // Assigns through the live reference, so a shared texture set sees the write
-// at every index that refers to it, as C++ CAO's in-place rewrite does. -3 when
-// the handle was emptied since the snapshot, as an exception here empties it.
+// at every index that refers to it. -3 when the handle was emptied since the
+// snapshot, as an exception here empties it.
 int32_t cao_nif_texture_set(CaoNif* handle, std::size_t index, const char* ptr, std::size_t length) noexcept {
     if (!handle->nif.IsValid()) return kNotLoaded;
     if (!handle->texturesValid || index >= handle->textures.size()) return kBadArgument;
@@ -421,20 +455,6 @@ int32_t cao_nif_header_length(const uint8_t* bytes, std::size_t length, std::siz
         // not why.
         return kException;
     }
-}
-
-// Test support only; the mesh backend never calls it. Saves through the same
-// saveToStream as cao_nif_save, into a sink that accepts `capacity` bytes and
-// then refuses the rest, so a test can reach the write-failure code without
-// filling a real volume. -3 for an empty handle, as cao_nif_save.
-int32_t cao_nif_save_to_limited_stream(CaoNif* handle, std::size_t capacity) noexcept {
-    if (!handle->nif.IsValid()) return kNotLoaded;
-    return guard(*handle, [&] {
-        invalidateTextures(*handle);
-        LimitedSink sink(capacity);
-        std::ostream out(&sink);
-        return saveToStream(*handle, out);
-    });
 }
 
 }  // extern "C"

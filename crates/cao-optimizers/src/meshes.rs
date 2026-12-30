@@ -113,21 +113,14 @@ impl MeshOptimizer {
         Ok(nif)
     }
 
-    /// Saves `nif` to `path`.
-    ///
-    /// nifly's `std::ofstream` passes the path to Win32 as it is given, so a
-    /// path longer than `MAX_PATH` is handed over in its extended-length form,
-    /// which opens whatever the host's `LongPathsEnabled` setting (WS-1).
+    /// Serializes `nif` into NIF bytes, logging `path` for trace and error
+    /// context.
     ///
     /// # Errors
-    /// The [`NifError`] nifly's save reported; it is logged here.
-    pub fn save(&self, nif: &mut Nif, path: &Path) -> Result<(), NifError> {
+    /// The [`NifError`] nifly's serialization reported; it is logged here.
+    pub fn save_bytes(&self, nif: &mut Nif, path: &Path) -> Result<Vec<u8>, NifError> {
         log::trace!("Saving mesh: {}", path.display());
-        // Only an empty path or one holding NUL cannot be converted, and the
-        // shim's open refuses those as well, reporting NifError::Save, so the
-        // path as given is the right thing to pass on.
-        let target = cao_winfs::extended_length_path(path).unwrap_or_else(|_| path.to_path_buf());
-        nif.save(&target)
+        nif.save_bytes()
             .inspect_err(|_| log::error!("Cannot save mesh: {}", path.display()))
     }
 
@@ -385,5 +378,30 @@ mod tests {
             assert_eq!(changes(name, ExecutionMode::DryRun), converts, "{name}");
             assert_eq!(changes(name, ExecutionMode::Apply), converts, "{name}");
         }
+    }
+
+    #[test]
+    fn save_bytes_serializes_a_loaded_mesh_and_rejects_an_empty_handle() {
+        let dir = scratch_dir("mesh-save-bytes");
+        write(&dir, "sse.nif", &fixture("TestNifFile_Static_SE.nif"));
+        let path = dir.join("sse.nif");
+        let optimizer = MeshOptimizer::new(
+            MeshChoices {
+                level: MeshLevel::NECESSARY,
+                headparts: false,
+                resave: false,
+            },
+            NifVersion::SSE,
+        );
+
+        let mut nif = optimizer.load(&path, MeshVariant::Standard).unwrap();
+        let saved = optimizer.save_bytes(&mut nif, &path).unwrap();
+        assert_eq!(saved, fixture("TestNifFile_Static_SE_expected.nif"));
+
+        let mut empty = nifly_sys::Nif::new();
+        assert_eq!(
+            optimizer.save_bytes(&mut empty, &path),
+            Err(nifly_sys::NifError::NotLoaded)
+        );
     }
 }

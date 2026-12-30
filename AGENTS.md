@@ -8,7 +8,7 @@ CAO targets Windows only. The Rust workspace carries no POSIX code paths; valida
 - Validate changes with `cargo build`, `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check`.
 - If a build is blocked, diagnose and report the blocker rather than silently switching to another workflow.
 - CI (`.github/workflows/ci.yml`) runs those four commands on every pull request with `LongPathsEnabled` off, and fails if any test is ignored: make a host-dependent test runnable on CI rather than skipped.
-- A path handed to a raw Win32 call goes through `cao_winfs::extended_length_path` first, as std does internally, so deep Mod Roots work whatever the host's `LongPathsEnabled` setting.
+- Raw Win32 path calls stay inside `cao-winfs`, where deep paths are converted through its crate-private `extended_length_path` helper (as std does internally), so deep Mod Roots work whatever the host's `LongPathsEnabled` setting.
 - `cargo xtask dev` puts `profiles/` beside `target/debug/cao-gui.exe`, which `cargo run -p cao-gui` needs to start; `cargo xtask dist` lays out an install folder.
 
 ## C++ parity

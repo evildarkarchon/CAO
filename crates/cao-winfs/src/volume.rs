@@ -1,4 +1,4 @@
-//! Volume identity and free space (#463), ported from C++'s `NativeVolume.h`.
+//! Volume identity and free space (#463).
 //!
 //! Archive capacity grouping and the same-volume staging check both need the
 //! volume that contains a path. CAO is `longPathAware`, so a mounted folder can
@@ -23,11 +23,11 @@ const NATIVE_PATH_LIMIT: usize = 32_768;
 /// Returns the mount point of the volume containing `path`, such as `C:\` or a
 /// mounted folder, with its trailing separator.
 ///
-/// A `path` longer than `MAX_PATH` is queried in its
-/// [`crate::extended_length_path`] form, so the query works whatever the
-/// host's `LongPathsEnabled` setting. Win32 answers that form with a
-/// `\\?\` mount point, which is returned without the prefix the conversion
-/// added: the same `C:\` a short path on that volume gives.
+/// A `path` longer than `MAX_PATH` is converted internally to its
+/// extended-length (`\\?\`) form, so the query works whatever the host's
+/// `LongPathsEnabled` setting. Win32 answers that form with a `\\?\` mount
+/// point, which is returned without the prefix the conversion added: the same
+/// `C:\` a short path on that volume gives.
 ///
 /// # Errors
 ///
@@ -90,8 +90,8 @@ pub fn volume_guid_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Returns the bytes available to this process on the volume containing the
-/// directory `path`, honouring quotas: `std::filesystem::space(path).available`.
-/// A deep `path` is queried in its [`crate::extended_length_path`] form.
+/// directory `path`, honouring quotas. A deep `path` is converted internally
+/// to its extended-length (`\\?\`) form.
 ///
 /// # Errors
 ///
@@ -117,8 +117,7 @@ pub fn available_space(path: &Path) -> io::Result<u64> {
 }
 
 /// Runs a `GetVolumePathNameW`-shaped `query` with buffers that grow until the
-/// mount point fits, as C++'s `volumeMountPoint` does. `path` is
-/// NUL-terminated; the result is not.
+/// mount point fits. `path` is NUL-terminated; the result is not.
 fn mount_point_with(
     path: &[u16],
     mut query: impl FnMut(&mut [u16]) -> io::Result<()>,

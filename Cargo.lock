@@ -2941,7 +2941,6 @@ name = "nifly-sys"
 version = "0.1.0"
 dependencies = [
  "cc",
- "embed-resource",
  "thiserror 2.0.21",
 ]
 

@@ -22,8 +22,8 @@ use cao_core::run::{OptimizationRunResult, RunOutcome};
 use cao_optimizers::run_service;
 use cao_profiles::Options;
 use common::{
-    STAGING_CONTROL_FILES, app_dir, edit_profile, profile_options, scratch_dir, serial,
-    snapshot_tree, staging_leftovers, start_and_wait, write,
+    STAGING_CONTROL_FILES, app_dir, edit_profile, profile_options, serial, snapshot_tree,
+    staging_leftovers, start_and_wait, write,
 };
 use nifly_sys::{LoadOptions, Nif};
 
@@ -49,15 +49,11 @@ fn stream_version(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-/// `bytes` loaded and saved by nifly with no optimization, as a resave does.
+/// `bytes` loaded and serialized by nifly with no optimization, as a resave does.
 fn resaved(bytes: &[u8], is_terrain: bool) -> Vec<u8> {
-    let dir = scratch_dir("mesh-resave-reference");
-    let (input, output) = (dir.join("input.nif"), dir.join("output.nif"));
-    std::fs::write(&input, bytes).unwrap();
     let mut nif = Nif::new();
-    nif.load(&input, LoadOptions { is_terrain }).unwrap();
-    nif.save(&output).unwrap();
-    std::fs::read(output).unwrap()
+    nif.load_bytes(bytes, LoadOptions { is_terrain }).unwrap();
+    nif.save_bytes().unwrap()
 }
 
 /// Apply options over `mod_root` under `profile` with only Mesh work at
@@ -178,10 +174,10 @@ fn the_medium_level_resaves_without_converting() {
     assert_eq!(staging_leftovers(&mod_root), STAGING_CONTROL_FILES);
 }
 
-/// A Mesh deeper than `MAX_PATH` is loaded, saved by nifly, published and
-/// resaved like a shallow one: the shim's `std::ofstream` gets the
-/// extended-length form of a long path, so the save does not depend on the
-/// host's `LongPathsEnabled` (WS-1). CI runs this with the setting off.
+/// A Mesh deeper than `MAX_PATH` is loaded, serialized in memory by nifly,
+/// written through `cao-core`'s staged write path, and published like a shallow
+/// one, so the save does not depend on the host's `LongPathsEnabled`. CI runs
+/// this with the setting off.
 #[test]
 fn a_mesh_deeper_than_max_path_is_resaved() {
     let _serial = serial();
