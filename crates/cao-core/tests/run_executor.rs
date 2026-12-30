@@ -1,40 +1,12 @@
-//! Run Executor scenarios: phase traversal, Preparing failures, Safety Cleanup
+//! Run Executor scenarios: phase traversal, Preparing failures, Safety Cleanup,
 //! and terminal classification at the synchronous seam beneath the service.
 //!
-//! Each scenario names the C++ test whose intent it ports, mostly from
-//! `tests/RunExecutorTests.cpp`. Work runs through a [`ScriptedToolset`], the
-//! Rust stand-in for C++ `ControlledAssetWork`: the executor runs every work
-//! phase itself, a scenario scripts only the Asset attempt port, and core's
-//! own Archive extraction and Archive Finalization run over the fake Archive
-//! reader, packer and probes. Phase-timed triggers
-//! observe phase records through a [`RecordingSink`], and cancellation goes
-//! through the run's token. A junction stands in wherever C++ needed a
-//! symlink, which takes a privilege a junction does not.
-//!
-//! Ported elsewhere:
-//! - The Several Mods exclusion and resolution scenarios: `several_mods.rs`.
-//! - `cancelledRecoveryPreservesUnattemptedArtifacts`:
-//!   `durable_staging.rs`, `a_cancelled_preparation_preserves_the_durable_sibling`.
-//! - `linkedStagingIsPreserved` and `unverifiableStagingIsPreserved`:
-//!   `staging_recovery.rs` (`unverifiable_ownership_names_the_path_and_deletes_nothing`,
-//!   with its junction and hard-link rows, and `a_malformed_manifest_is_never_trusted`),
-//!   `durable_staging.rs` (`an_unknown_staging_like_name_fails_closed`, the
-//!   look-alike row) and `staged_publication.rs`
-//!   (`apply_preparing_fails_closed_on_unverifiable_staging`).
-//! - `dryRunLeavesStagingUntouched`: `staged_publication.rs`,
-//!   `a_dry_run_never_recovers_leftover_staging`.
-//! - `productionWorkRetainsArchiveCollisions`,
-//!   `throwingPreflightFailureObserverRetainsEvidence`, the fatal Archive
-//!   preflight row of `productionWorkApplicability`,
-//!   `mixedExtractionAttemptsAdvanceProgress`,
-//!   `committedExtractionSurvivesDiscoveryInterruption`, and the Archive half
-//!   of `discoveryDiagnosticsSurviveInterruption`: `archive_discovery.rs`,
-//!   each naming its origin.
-//!
-//! Not ported, with reasons:
-//! - `terminalResultOwnsItsDataAfterTheRunEnds`: the result is an owned
-//!   value, so outliving the executor, request and services is guaranteed by
-//!   the borrow checker rather than by a test.
+//! Work runs through a [`ScriptedToolset`]: the executor runs every work phase
+//! itself, Asset scenarios cross the real Asset execution seam via
+//! [`ScriptedToolset::with_asset_hook`], and Archive extraction and Archive
+//! Finalization run over the fake Archive reader, writer, and volume probe.
+//! Phase-timed triggers observe phase records through a [`RecordingSink`], and
+//! cancellation goes through the run's token.
 
 mod common;
 
@@ -43,24 +15,25 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cao_core::CompletedMutation;
 use cao_core::Error;
-use cao_core::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
+use cao_core::execution::{
+    AssetBackendError, AssetExecutionFailure, ExecutionTarget, LoadFailure, MutationState,
+};
 use cao_core::routing::{
     AssetOperation, ExecutionMode, PolicyValidationError, ProfileCapabilities, RequestedWork,
 };
 use cao_core::run::{
     ArchiveFinalizationChoices, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
     ArchivePrecedence, ArchiveReader, CancellationToken, MeshChoices, MeshLevel, ModSelection,
-    MutationKind, OptimizationRunResult, PhaseSkipReason, PublicationPolicy, PublicationState,
-    ResizeRatio, RunConfigurationProvider, RunDiagnosticCode, RunFailureCode, RunOutcome, RunPhase,
-    RunPhaseRecord, RunPhaseStatus, RunProgress, RunRequest, SelectedProfile, SourceCleanup,
-    TemporaryArtifactRegistry, TextureChoices, TextureResizeChoice, WorkChoices,
+    MutationKind, OptimizationRunResult, PhaseSkipReason, ResizeRatio, RunConfigurationProvider,
+    RunDiagnosticCode, RunFailureCode, RunOutcome, RunPhase, RunPhaseRecord, RunPhaseStatus,
+    RunProgress, RunRequest, SelectedProfile, SourceCleanup, TextureChoices, TextureResizeChoice,
+    WorkChoices,
 };
 use cao_core::test_support::{
-    CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
-    RecordingSink, ScriptedToolset, ToolsetConfiguration, entry, execute_run, sse_capabilities,
-    sse_profile, write_archive,
+    CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory,
+    FakeVolumeProbe, LockedStagedFile, Observed, RecordingSink, ScriptedToolset,
+    ToolsetConfiguration, entry, execute_run, sse_capabilities, sse_profile, write_archive,
 };
 use common::{
     canonical, no_work_request, request, scratch_dir, test_configuration,
@@ -98,64 +71,62 @@ fn assert_safety_cleanup_executed(result: &OptimizationRunResult, context: &str)
     );
 }
 
-/// The temporary a scripted port staged under the run's Temporary Ownership,
-/// shared between a scenario and its scripts so the scenario can prove
-/// Safety Cleanup removed it.
+/// Records staged sibling paths allocated by [`ExecutionTarget::stage`], so a
+/// scenario can prove publication, abandonment, or Safety Cleanup removed them.
 #[derive(Clone, Default)]
-struct StagedTemporary(Arc<Mutex<Option<PathBuf>>>);
+struct ObservedStaged(Arc<Mutex<Vec<PathBuf>>>);
 
-impl StagedTemporary {
-    /// Stages `temporary.dds` beside `root` through the lent `artifacts`, the
-    /// first time any script asks; later calls stage nothing more.
-    fn stage(&self, root: &Path, artifacts: &mut TemporaryArtifactRegistry) {
-        let mut staged = self.0.lock().unwrap();
-        if staged.is_some() {
-            return;
+impl ObservedStaged {
+    /// Requests a writable staged sibling through `target`, records its path,
+    /// and returns that path.
+    fn stage(&self, target: &mut ExecutionTarget<'_>) -> Result<PathBuf, AssetBackendError> {
+        let staged = target
+            .stage()?
+            .expect("Apply stages a writable sibling")
+            .to_path_buf();
+        let mut recorded = self.0.lock().unwrap();
+        if !recorded.contains(&staged) {
+            recorded.push(staged.clone());
         }
-        let receipt = artifacts
-            .capture_and_stage_file(root, &root.join("temporary.dds"))
-            .expect("the scenario's temporary is staged");
-        let path = receipt.path().unwrap().to_path_buf();
-        std::fs::write(&path, "temporary").unwrap();
-        *staged = Some(path);
+        Ok(staged)
     }
 
-    /// The staged temporary, if a script staged one.
-    fn path(&self) -> Option<PathBuf> {
-        self.0.lock().unwrap().clone()
-    }
-
-    /// Asserts a script staged the temporary and Safety Cleanup removed it.
+    /// Asserts that at least one attempt staged a sibling and every recorded
+    /// sibling was removed by the end of the run.
     fn assert_removed(&self) {
-        let staged = self.path().expect("a port staged a temporary");
-        assert!(!staged.exists(), "{} survived the run", staged.display());
+        let recorded = self.0.lock().unwrap();
+        assert!(!recorded.is_empty(), "no attempt staged a sibling");
+        for path in recorded.iter() {
+            assert!(!path.exists(), "{} survived the run", path.display());
+        }
     }
 }
 
-/// Stages a durable temporary sibling and holds an open handle without delete
-/// sharing so Safety Cleanup records a real `TemporaryArtifactCleanupFailed`.
+/// Shared slot holding one [`LockedStagedFile`] across a scenario hook and
+/// its assertions so `abandon` and Safety Cleanup leave the staged file
+/// registered and record a real `TemporaryArtifactCleanupFailed`.
 #[derive(Clone, Default)]
-struct LockedTemporary(Arc<Mutex<Option<(PathBuf, std::fs::File)>>>);
+struct LockedStaged(Arc<Mutex<Option<LockedStagedFile>>>);
 
-impl LockedTemporary {
-    /// Stages `temporary.dds` beside `root` and keeps it open without delete
-    /// sharing until this guard is dropped.
-    fn stage_locked(&self, root: &Path, artifacts: &mut TemporaryArtifactRegistry) {
-        let mut locked = self.0.lock().unwrap();
-        if locked.is_some() {
-            return;
-        }
-        let receipt = artifacts
-            .capture_and_stage_file(root, &root.join("temporary.dds"))
-            .expect("the scenario's temporary is staged");
-        let path = receipt.path().unwrap().to_path_buf();
-        std::fs::write(&path, "temporary").unwrap();
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&path)
-            .expect("holds the staged temporary open without delete sharing");
-        *locked = Some((path, handle));
+impl LockedStaged {
+    /// Stages and locks a sibling holding the source's exact bytes.
+    fn stage_locked_identical(
+        &self,
+        source: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        *self.0.lock().unwrap() = Some(LockedStagedFile::stage_identical(source, target)?);
+        Ok(())
+    }
+
+    /// Stages and locks a dirty sibling exclusively for failing or panicking
+    /// attempts.
+    fn stage_locked_dirty(
+        &self,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        *self.0.lock().unwrap() = Some(LockedStagedFile::stage_dirty(target)?);
+        Ok(())
     }
 
     /// The staged temporary path that could not be removed during Safety Cleanup.
@@ -164,19 +135,15 @@ impl LockedTemporary {
             .lock()
             .unwrap()
             .as_ref()
-            .expect("a port staged a locked temporary")
-            .0
-            .clone()
+            .expect("an attempt staged a locked sibling")
+            .path()
+            .to_path_buf()
     }
 }
 
 /// What core's real Archive work staged beneath a Mod Root's reserved
 /// `.cao-staging` directory, captured from a fake's hook while the work still
 /// held it, so a scenario can prove Safety Cleanup removed it.
-///
-/// Real extraction and Archive Finalization stage their own files under the
-/// run's Temporary Ownership, so a scenario can no longer stage a marker
-/// through them as it can through a scripted Asset attempt.
 #[derive(Clone, Default)]
 struct StagedArchiveWork(Arc<Mutex<Vec<PathBuf>>>);
 
@@ -565,12 +532,12 @@ fn cancellation_during_preparing_publishes_no_preparation() {
 #[test]
 fn cleanup_failures_complete_with_failures() {
     let root = mod_root("cleanup-failure-cwf", &["textures/a.dds"]);
-    let locked = LockedTemporary::default();
-    let toolset = Arc::new(ScriptedToolset::default().with_assets({
+    let locked = LockedStaged::default();
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
         let locked = locked.clone();
-        move |_, mod_root, artifacts| {
-            locked.stage_locked(mod_root, artifacts);
-            Ok(AssetExecutionResult::success(CompletedMutation::None))
+        move |path, target| {
+            locked.stage_locked_identical(path, target)?;
+            Ok(())
         }
     }));
 
@@ -603,13 +570,13 @@ fn cleanup_failures_complete_with_failures() {
 fn cancellation_wins_over_cleanup_failures() {
     let root = mod_root("cleanup-failure-cancelled", &["textures/a.dds"]);
     let token = CancellationToken::new();
-    let locked = LockedTemporary::default();
-    let toolset = Arc::new(ScriptedToolset::default().with_assets({
+    let locked = LockedStaged::default();
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
         let (locked, token) = (locked.clone(), token.clone());
-        move |_, mod_root, artifacts| {
-            locked.stage_locked(mod_root, artifacts);
+        move |path, target| {
+            locked.stage_locked_identical(path, target)?;
             token.cancel();
-            Ok(AssetExecutionResult::success(CompletedMutation::None))
+            Ok(())
         }
     }));
 
@@ -635,8 +602,9 @@ fn cancellation_wins_over_cleanup_failures() {
     assert_safety_cleanup_executed(&result, "cancelled with cleanup failure");
 }
 
-/// Origin: RunExecutorTests::cancellationAfterAtomicAssetAttempt (cancellation
-/// between Assets keeps what was committed).
+/// Cancellation requested during an Asset attempt lets the in-flight commit
+/// finish, skips remaining Assets and Archive Finalization, retains the
+/// Committed Mutation, and runs Safety Cleanup.
 #[test]
 fn cancelling_between_assets_keeps_committed_mutations_and_cleans_up() {
     let root = scratch_dir("executor-cancel-between-assets");
@@ -645,13 +613,15 @@ fn cancelling_between_assets_keeps_committed_mutations_and_cleans_up() {
         &["textures/a.dds", "textures/b.dds", "textures/c.dds"],
     );
     let token = CancellationToken::new();
-    // Every attempt commits; the first cancels the run before it returns,
-    // as a user clicking Cancel mid-attempt would.
-    let toolset = Arc::new(ScriptedToolset::default().with_assets({
+    // Every attempt commits through real staging; the first cancels the run
+    // before it returns, as a user clicking Cancel mid-attempt would.
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
         let token = token.clone();
-        move |_, _, _| {
+        move |_, target| {
+            let staged = target.stage()?.expect("Apply stages a writable sibling");
+            std::fs::write(staged, b"committed").unwrap();
             token.cancel();
-            Ok(AssetExecutionResult::success(CompletedMutation::Committed))
+            Ok(())
         }
     }));
     let request = request(
@@ -738,10 +708,8 @@ fn ignoring(mods: &[&str], toolset: &Arc<ScriptedToolset>) -> ToolsetConfigurati
     )
 }
 
-/// Origin: RunExecutorTests::processingAndEvidenceShareModRoot (all four
-/// rows). The Mod Root handed to each attempt is the canonical prepared one,
-/// and the attempt records that same root, for one Mod Root or Several Mods,
-/// selected by an absolute or a relative path.
+/// Each Asset attempt records the canonical prepared Mod Root in Run Evidence,
+/// for one Mod Root or Several Mods selected by an absolute or relative path.
 #[test]
 fn processing_and_evidence_share_the_canonical_mod_root() {
     for (row, several, relative) in [
@@ -779,12 +747,11 @@ fn processing_and_evidence_share_the_canonical_mod_root() {
 
         let result = execute(
             &request,
-            Some(&ToolsetConfiguration::sse(Arc::clone(&toolset))),
+            Some(&ToolsetConfiguration::sse(toolset)),
             &CancellationToken::new(),
         );
 
         assert_eq!(result.outcome(), RunOutcome::Succeeded, "{row}");
-        assert_eq!(toolset.attempted_roots(), roots, "{row}");
         assert_eq!(result.asset_attempts().len(), roots.len(), "{row}");
         for (attempt, root) in result.asset_attempts().iter().zip(&roots) {
             assert_eq!(&attempt.mod_root, root, "{row}");
@@ -805,12 +772,11 @@ fn panicking_writer() -> Arc<FakeArchiveWriter> {
     Arc::new(FakeArchiveWriter::panicking_after_write())
 }
 
-/// Origin: RunExecutorTests::removedConversionRetainsModRoot (both rows). A
-/// conversion that removed its source keeps its committed attempt and Mod
-/// Root when a later checkpoint fails or cancels. Cancellation stops before
-/// Archive Finalization; the later failure is Archive Finalization's own,
-/// its packer panicking after the write, which the phase contains as an
-/// Unexpected Exception.
+/// A Texture conversion that publishes its DDS output and removes its TGA
+/// source keeps its committed attempt and canonical Mod Root when a later
+/// checkpoint fails or cancels. Cancellation stops before Archive Finalization;
+/// the later failure is Archive Finalization's own packer panicking after a
+/// write, which the phase contains as an Unexpected Exception.
 #[test]
 fn a_removed_conversion_keeps_its_attempt_after_a_later_interruption() {
     for cancels in [false, true] {
@@ -820,7 +786,7 @@ fn a_removed_conversion_keeps_its_attempt_after_a_later_interruption() {
         let root = selected.join("mod");
         common::write_tree(&root, &["textures/original.tga"]);
         let token = CancellationToken::new();
-        let staged = StagedTemporary::default();
+        let staged = ObservedStaged::default();
         let toolset = ScriptedToolset {
             writer: if cancels {
                 Arc::default()
@@ -829,17 +795,15 @@ fn a_removed_conversion_keeps_its_attempt_after_a_later_interruption() {
             },
             ..ScriptedToolset::default()
         }
-        .with_assets({
+        .with_asset_hook({
             let (token, staged) = (token.clone(), staged.clone());
-            move |asset, mod_root, artifacts| {
-                staged.stage(mod_root, artifacts);
-                let source = asset.execution_path();
-                std::fs::write(source.with_extension("dds"), "converted").unwrap();
-                std::fs::remove_file(source).unwrap();
+            move |_, target| {
+                let staged_path = staged.stage(target)?;
+                std::fs::write(&staged_path, b"converted").unwrap();
                 if cancels {
                     token.cancel();
                 }
-                Ok(AssetExecutionResult::success(CompletedMutation::Committed))
+                Ok(())
             }
         });
         let toolset = Arc::new(toolset);
@@ -927,12 +891,10 @@ fn a_removed_conversion_keeps_its_attempt_after_a_later_interruption() {
     }
 }
 
-/// Origin: RunExecutorTests::retargetedAssetUsesCanonicalContainment (both
-/// rows). The Mod Root is resolved when the attempt starts: an Asset whose
-/// folder was swapped for a link after discovery is attributed to the
-/// prepared root that really contains it, and one that now resolves outside
-/// every prepared root is never offered to the backend. A junction stands in
-/// for the C++ file symlink, which needs a privilege a junction does not.
+/// The Mod Root is resolved when each attempt starts: an Asset whose folder
+/// was swapped for a directory junction after discovery is attributed to the
+/// prepared Mod Root that really contains it, and one that now resolves outside
+/// every prepared Mod Root is never offered to the backend.
 #[test]
 fn an_asset_retargeted_after_discovery_is_attributed_to_the_root_containing_it() {
     for outside in [false, true] {
@@ -965,7 +927,9 @@ fn an_asset_retargeted_after_discovery_is_attributed_to_the_root_containing_it()
                 }
             }
         });
-        let toolset = Arc::new(ScriptedToolset::default());
+        let factory = FakeBackendFactory::default();
+        let creations = Arc::clone(&factory.creations);
+        let toolset = Arc::new(ScriptedToolset::default().with_backend(factory));
         let request = RunRequest::new(
             "SkyrimSE",
             ExecutionMode::Apply,
@@ -990,13 +954,37 @@ fn an_asset_retargeted_after_discovery_is_attributed_to_the_root_containing_it()
         if outside {
             assert_eq!(result.outcome(), RunOutcome::Failed, "{row}");
             assert_eq!(result.asset_attempts().len(), 1, "{row}");
-            assert!(toolset.attempted_roots().is_empty(), "{row}: never offered");
+            assert_eq!(
+                creations.load(Ordering::SeqCst),
+                0,
+                "{row}: out-of-root asset is rejected before backend creation"
+            );
+            assert!(toolset.attempted().is_empty(), "{row}: never offered");
             assert_eq!(attempt.mod_root, PathBuf::new(), "{row}");
+            assert_eq!(
+                attempt.result.failure(),
+                Some(AssetExecutionFailure::BackendException),
+                "{row}"
+            );
             assert!(!attempt.result.safe_to_continue(), "{row}");
         } else {
-            assert_eq!(result.outcome(), RunOutcome::Succeeded, "{row}");
-            assert_eq!(toolset.attempted_roots()[0], second, "{row}");
+            assert_eq!(
+                creations.load(Ordering::SeqCst),
+                1,
+                "{row}: attributed asset reaches backend creation"
+            );
+            assert_eq!(
+                result.outcome(),
+                RunOutcome::CompletedWithFailures,
+                "{row}: real Apply confinement refuses the junction-retargeted destination"
+            );
             assert_eq!(attempt.mod_root, second, "{row}");
+            assert_eq!(
+                attempt.result.failure(),
+                Some(AssetExecutionFailure::StagingFailed),
+                "{row}"
+            );
+            assert!(attempt.result.safe_to_continue(), "{row}");
         }
         assert_eq!(read(&target.join("asset.dds")), "target bytes", "{row}");
         assert_safety_cleanup_executed(&result, row);
@@ -1095,10 +1083,9 @@ fn applicable_work_reports_its_phases_whether_or_not_there_is_anything_to_do() {
     }
 }
 
-/// Origin: RunExecutorTests::assetWorkPhasesPrecedeAttempts. Processing
-/// Assets is published before any attempt and Archive Finalization before
-/// its packer writes the first Archive, and the whole canonical sequence is
-/// published in order.
+/// Processing Assets is published before any Asset attempt and Archive
+/// Finalization before its writer packs the first Archive, and the whole
+/// canonical Run Phase sequence is published in order.
 #[test]
 fn each_work_phase_is_published_before_its_work_starts() {
     // In a folder, since Archive Finalization never packs a root-level file.
@@ -1131,16 +1118,16 @@ fn each_work_phase_is_published_before_its_work_starts() {
         })),
         ..FakeArchiveWriter::default()
     };
-    // A failed assertion in the Asset port is contained there, so it surfaces
-    // as an unsafe attempt, and the run is not Succeeded.
+    // A failed assertion in the Asset backend hook is contained as an unsafe
+    // attempt, so the run is not Succeeded.
     let toolset = Arc::new(
         ScriptedToolset {
             writer: Arc::new(writer),
             ..ScriptedToolset::default()
         }
-        .with_assets(move |_, _, _| {
+        .with_asset_hook(move |_, _| {
             assert_eq!(last_published(), Some(RunPhase::ProcessingAssets));
-            Ok(AssetExecutionResult::success(CompletedMutation::None))
+            Ok(())
         }),
     );
     let result = execute_run(
@@ -1209,12 +1196,10 @@ fn a_preparing_diagnostic_survives_work_without_an_observer() {
     assert!(!diagnostic.detail.is_empty());
 }
 
-/// Origin: RunExecutorTests::discoveryDiagnosticCancellationFollowsAssetAttempt
-/// (all three rows). A linked-entry diagnostic found during discovery is
-/// published after the Asset attempt, before Archive Finalization: cancelling
-/// from it skips finalization, and a panicking observer, at that diagnostic
-/// or at Preparing's, is one `ObserverFailed` diagnostic and never a Run
-/// Failure. A junction stands in for the C++ file symlink.
+/// A linked-entry diagnostic found during discovery is published after the
+/// Asset attempt and before Archive Finalization: cancelling from it skips
+/// finalization, and a panicking observer—at that diagnostic or at
+/// Preparing's—records one `ObserverFailed` diagnostic and never a Run Failure.
 #[test]
 fn a_discovery_diagnostic_follows_the_attempt_and_can_cancel_finalization() {
     // (row, panics at the Preparing diagnostic, panics at the work diagnostic, cancels)
@@ -1259,13 +1244,14 @@ fn a_discovery_diagnostic_follows_the_attempt_and_can_cancel_finalization() {
                 _ => {}
             }
         });
-        let staged = StagedTemporary::default();
-        let toolset = Arc::new(ScriptedToolset::default().with_assets({
+        let staged = ObservedStaged::default();
+        let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
             let (order, staged) = (order.clone(), staged.clone());
-            move |_, mod_root, artifacts| {
-                staged.stage(mod_root, artifacts);
+            move |path, target| {
+                let staged_path = staged.stage(target)?;
+                std::fs::copy(path, &staged_path).unwrap();
                 order.lock().unwrap().push("asset");
-                Ok(AssetExecutionResult::success(CompletedMutation::None))
+                Ok(())
             }
         }));
         let request = RunRequest::new(
@@ -1319,10 +1305,9 @@ fn a_discovery_diagnostic_follows_the_attempt_and_can_cancel_finalization() {
     }
 }
 
-/// Origin: RunExecutorTests::throwingWorkObserversRetainEvidence (both rows).
 /// An observer panicking on the first attempt's progress keeps the failed
-/// attempt; the panic is a diagnostic, and only cancellation skips
-/// finalization.
+/// attempt; the panic becomes an `ObserverFailed` diagnostic, and only
+/// cancellation skips Archive Finalization.
 #[test]
 fn a_panicking_progress_observer_keeps_the_failed_attempt() {
     for cancels in [false, true] {
@@ -1350,14 +1335,14 @@ fn a_panicking_progress_observer_keeps_the_failed_attempt() {
                 }
             }
         });
-        let staged = StagedTemporary::default();
-        let toolset = Arc::new(ScriptedToolset::default().with_assets({
+        let staged = ObservedStaged::default();
+        let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
             let staged = staged.clone();
-            move |_, mod_root, artifacts| {
-                staged.stage(mod_root, artifacts);
-                Ok(AssetExecutionResult::failed(
-                    AssetExecutionFailure::CommitFailed,
-                    "controlled recoverable failure",
+            move |_, target| {
+                let staged_path = staged.stage(target)?;
+                std::fs::write(&staged_path, b"temporary").unwrap();
+                Err(AssetBackendError::Save(
+                    "controlled recoverable failure".to_owned(),
                 ))
             }
         }));
@@ -1380,8 +1365,9 @@ fn a_panicking_progress_observer_keeps_the_failed_attempt() {
         assert_eq!(result.outcome(), expected, "{row}");
         assert_eq!(result.asset_attempts().len(), 1, "{row}");
         let attempt = &result.asset_attempts()[0].result;
-        assert_eq!(attempt.failure(), Some(AssetExecutionFailure::CommitFailed));
-        assert_eq!(attempt.message(), "controlled recoverable failure");
+        assert_eq!(attempt.failure(), Some(AssetExecutionFailure::SaveFailed));
+        assert_eq!(attempt.message(), "Failed to save Texture.");
+        assert_eq!(attempt.service_detail(), "controlled recoverable failure");
         assert!(result.failures().is_empty(), "{row}");
         assert!(
             !sink
@@ -1418,18 +1404,11 @@ fn folders_an_optimized_and_packed_asset_leaves_empty_are_pruned() {
     let texture = root.join("textures/armor/cuirass.dds");
     std::fs::create_dir_all(texture.parent().unwrap()).unwrap();
     std::fs::write(&texture, "original").unwrap();
-    let toolset = Arc::new(
-        ScriptedToolset::default().with_assets(|asset, mod_root, artifacts| {
-            let path = asset.execution_path();
-            let receipt = artifacts
-                .capture_and_stage_file(mod_root, path)
-                .expect("the optimized Texture is staged");
-            std::fs::write(receipt.path().unwrap(), "optimized").unwrap();
-            let published = receipt.publish(path, PublicationPolicy::Replace);
-            assert_eq!(published.state, PublicationState::PublishedAndReleased);
-            Ok(AssetExecutionResult::success(CompletedMutation::Committed))
-        }),
-    );
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook(|_, target| {
+        let staged = target.stage()?.expect("Apply stages a writable sibling");
+        std::fs::write(staged, b"optimized").unwrap();
+        Ok(())
+    }));
     let result = execute(
         &request(
             ExecutionMode::Apply,
@@ -1463,13 +1442,12 @@ fn folders_an_optimized_and_packed_asset_leaves_empty_are_pruned() {
     );
 }
 
-/// Origin: RunExecutorTests::mixedWorkEvidenceOutlivesServices. Mixed Asset
-/// and Archive Finalization successes and failures complete with failures,
-/// and every fact is owned by the result once the services are gone.
+/// Mixed Asset and Archive Finalization successes and failures complete with
+/// failures, and every fact is owned by the result once the services are gone.
 ///
 /// The real Archive Finalization packs the unrouted Mesh into a Standard
 /// Archive, which commits, then fails to write the Textures Archive: one of
-/// its sources is held open against reads for the whole run.
+/// its sources is held open against reads once Asset processing reaches it.
 #[test]
 fn mixed_asset_evidence_outlives_every_service() {
     let root = mod_root("mixed-evidence", &["meshes/packed.nif"]);
@@ -1478,32 +1456,30 @@ fn mixed_asset_evidence_outlives_every_service() {
     for texture in [&a, &b] {
         std::fs::write(texture, "original").unwrap();
     }
-    // Denies reads while allowing writes and deletion, so only the packer's
-    // read of this source fails.
-    let unreadable = std::fs::OpenOptions::new()
-        .write(true)
-        .share_mode(SHARE_WRITE_DELETE)
-        .open(&b)
-        .unwrap();
+    // Held open against reads from the `b.dds` attempt onwards so the
+    // destination capture succeeds before the hook runs, while Archive
+    // Finalization's read of `b.dds` fails.
+    let unreadable = Arc::new(Mutex::new(None));
     let (result, writes) = {
-        let staged = StagedTemporary::default();
-        let toolset = Arc::new(ScriptedToolset::default().with_assets({
-            let staged = staged.clone();
-            move |asset, mod_root, artifacts| {
-                staged.stage(mod_root, artifacts);
-                let path = asset.execution_path();
-                Ok(if path.ends_with("a.dds") {
-                    std::fs::write(path, "committed").unwrap();
-                    AssetExecutionResult::success(CompletedMutation::Committed)
+        let staged = ObservedStaged::default();
+        let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
+            let (staged, unreadable) = (staged.clone(), Arc::clone(&unreadable));
+            move |path, target| {
+                if path.ends_with("a.dds") {
+                    let staged_path = staged.stage(target)?;
+                    std::fs::write(&staged_path, b"committed").unwrap();
+                    Ok(())
                 } else {
-                    AssetExecutionResult::failed(
-                        AssetExecutionFailure::LoadFailed,
-                        "controlled load failure",
-                    )
-                    .with_path(path)
-                    .with_operation("load_texture")
-                    .with_service_detail("raw detail")
-                })
+                    let handle = std::fs::OpenOptions::new()
+                        .write(true)
+                        .share_mode(SHARE_WRITE_DELETE)
+                        .open(path)
+                        .unwrap();
+                    *unreadable.lock().unwrap() = Some(handle);
+                    Err(AssetBackendError::Load(LoadFailure::Unreadable(
+                        "raw detail".to_owned(),
+                    )))
+                }
             }
         }));
         let result = execute(
@@ -1542,7 +1518,7 @@ fn mixed_asset_evidence_outlives_every_service() {
     );
     let failed = &attempts[1].result;
     assert_eq!(attempts[1].mod_root, root);
-    assert_eq!(failed.failure(), Some(AssetExecutionFailure::LoadFailed));
+    assert_eq!(failed.failure(), Some(AssetExecutionFailure::ReadFailed));
     assert_eq!(failed.mutation_state(), MutationState::None);
     assert_eq!(failed.affected_path(), b);
     assert_eq!(failed.operation(), "load_texture");
@@ -1772,29 +1748,24 @@ fn a_committed_archive_without_its_loading_plugin_fails_the_run() {
     assert_eq!(read(&planned_plugin), "competing plugin");
 }
 
-/// Origin: RunExecutorTests::cancellationAfterAtomicAssetAttempt (the unsafe
-/// row). Cancellation requested inside an attempt that leaves unknown
-/// mutation still lets it finish, but the run is Failed, not Cancelled, and
-/// the pending Asset is never touched.
+/// Cancellation requested inside an attempt that panics leaves an unsafe
+/// PartialOrUnknown mutation: the run ends Failed rather than Cancelled,
+/// Safety Cleanup removes the abandoned staged sibling, and pending Assets
+/// are never touched.
 #[test]
 fn an_unsafe_attempt_cancelled_mid_flight_fails_and_leaves_pending_work_untouched() {
     let root = mod_root("unsafe-cancelled-attempt", &[]);
     std::fs::write(root.join("a.dds"), "original").unwrap();
     std::fs::write(root.join("b.dds"), "unattempted").unwrap();
     let token = CancellationToken::new();
-    let staged = StagedTemporary::default();
-    let toolset = Arc::new(ScriptedToolset::default().with_assets({
+    let staged = ObservedStaged::default();
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
         let (token, staged) = (token.clone(), staged.clone());
-        move |asset, mod_root, artifacts| {
-            staged.stage(mod_root, artifacts);
+        move |_, target| {
+            let staged_path = staged.stage(target)?;
+            std::fs::write(&staged_path, b"partial").unwrap();
             token.cancel();
-            std::fs::write(asset.execution_path(), "finished atomic attempt").unwrap();
-            Ok(AssetExecutionResult::failed(
-                AssetExecutionFailure::CommitFailed,
-                "publication left the output unknown",
-            )
-            .with_mutation(MutationState::PartialOrUnknown)
-            .with_safe_to_continue(false))
+            panic!("publication left the output unknown");
         }
     }));
     let result = execute(
@@ -1827,7 +1798,7 @@ fn an_unsafe_attempt_cancelled_mid_flight_fails_and_leaves_pending_work_untouche
     assert!(result.phase(RunPhase::ArchiveFinalization).is_none());
     assert_safety_cleanup_executed(&result, "unsafe cancelled attempt");
     staged.assert_removed();
-    assert_eq!(read(&root.join("a.dds")), "finished atomic attempt");
+    assert_eq!(read(&root.join("a.dds")), "original");
     assert_eq!(read(&root.join("b.dds")), "unattempted");
 }
 
@@ -1928,12 +1899,10 @@ fn a_failing_work_configuration_leaves_stale_staging_untouched() {
     assert_safety_cleanup_executed(&result, "failing work configuration");
 }
 
-/// Origin: RunExecutorTests::workArtifactsShareRecoveryAndAreCleanedAfterFailure
-/// (both rows). Stale staging is recovered before work, the run's own staging
-/// shares the same area, the committed Asset survives, and the run's
-/// temporaries are cleaned once whether or not the work later fails. The
-/// later failure is Archive Finalization's own, after the commit: its packer
-/// panics once it has staged the Archive.
+/// Stale staging is recovered before work, the run's own staging shares the
+/// same recovery area, the committed Asset survives, and run-owned
+/// temporaries are cleaned once whether or not Archive Finalization later
+/// fails with a panicking writer.
 #[test]
 fn recovered_and_run_owned_staging_are_cleaned_even_after_a_later_failure() {
     for fails in [false, true] {
@@ -1947,7 +1916,7 @@ fn recovered_and_run_owned_staging_are_cleaned_even_after_a_later_failure() {
             &["textures/texture.dds"],
         );
         let leftover = common::crashed_run_leftover(&root, "textures/texture.dds");
-        let staged = StagedTemporary::default();
+        let staged = ObservedStaged::default();
         let toolset = ScriptedToolset {
             writer: if fails {
                 panicking_writer()
@@ -1956,12 +1925,12 @@ fn recovered_and_run_owned_staging_are_cleaned_even_after_a_later_failure() {
             },
             ..ScriptedToolset::default()
         }
-        .with_assets({
+        .with_asset_hook({
             let staged = staged.clone();
-            move |asset, mod_root, artifacts| {
-                staged.stage(mod_root, artifacts);
-                std::fs::write(asset.execution_path(), "committed asset").unwrap();
-                Ok(AssetExecutionResult::success(CompletedMutation::Committed))
+            move |_, target| {
+                let staged_path = staged.stage(target)?;
+                std::fs::write(&staged_path, b"committed asset").unwrap();
+                Ok(())
             }
         });
         let toolset = Arc::new(toolset);
@@ -2066,12 +2035,11 @@ enum WorkFact {
     UnsafeMutation,
 }
 
-/// Origin: RunExecutorTests::terminalPrecedenceRetainsAllEvidence, cut to
-/// one case per Run Outcome. Every combination is classified directly by the
-/// executor's own classification table; these full runs show the executor
-/// feeds its evidence into classification and retains every fact. Unsafe
-/// work is Failed even when cancelled; otherwise cancellation is Cancelled;
-/// otherwise a contained or cleanup failure completes with failures.
+/// Full runs exercising one case per Run Outcome confirm the Run Executor
+/// feeds Run Evidence into terminal classification and retains every fact:
+/// unsafe work is Failed even when cancelled; otherwise cancellation is
+/// Cancelled; otherwise a contained or Safety Cleanup failure completes with
+/// failures.
 #[test]
 fn terminal_precedence_classifies_each_outcome_and_keeps_every_fact() {
     use RunOutcome::{Cancelled, CompletedWithFailures, Failed, Succeeded};
@@ -2091,23 +2059,28 @@ fn terminal_precedence_classifies_each_outcome_and_keeps_every_fact() {
         let case = format!("{fact:?}, cleanup failure {cleanup_fails}, cancelled {cancelled}");
         let root = mod_root(&format!("terminal-precedence-{index}"), &["textures/a.dds"]);
         let token = CancellationToken::new();
-        let locked = LockedTemporary::default();
-        let toolset = Arc::new(ScriptedToolset::default().with_assets({
+        let locked = LockedStaged::default();
+        let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
             let locked = locked.clone();
-            move |_, mod_root, artifacts| {
-                if cleanup_fails {
-                    locked.stage_locked(mod_root, artifacts);
+            move |path, target| match fact {
+                WorkFact::Succeeded => {
+                    if cleanup_fails {
+                        locked.stage_locked_identical(path, target)?;
+                    }
+                    Ok(())
                 }
-                Ok(match fact {
-                    WorkFact::ContainedFailure => {
-                        AssetExecutionResult::failed(AssetExecutionFailure::LoadFailed, "contained")
+                WorkFact::ContainedFailure => {
+                    if cleanup_fails {
+                        locked.stage_locked_dirty(target)?;
                     }
-                    WorkFact::UnsafeMutation => {
-                        AssetExecutionResult::failed(AssetExecutionFailure::CommitFailed, "unknown")
-                            .with_mutation(MutationState::PartialOrUnknown)
+                    Err(AssetBackendError::Operation("contained".to_owned()))
+                }
+                WorkFact::UnsafeMutation => {
+                    if cleanup_fails {
+                        locked.stage_locked_dirty(target)?;
                     }
-                    WorkFact::Succeeded => AssetExecutionResult::success(CompletedMutation::None),
-                })
+                    panic!("unknown");
+                }
             }
         }));
         let sink = RecordingSink::with_hook({
@@ -2609,12 +2582,12 @@ fn a_cleanup_failure_is_never_published_as_a_run_failure_and_stays_secondary_to_
             &format!("cleanup-unpublished-{cancelled}"),
             &["textures/a.dds"],
         );
-        let locked = LockedTemporary::default();
-        let toolset = Arc::new(ScriptedToolset::default().with_assets({
+        let locked = LockedStaged::default();
+        let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
             let locked = locked.clone();
-            move |_, mod_root, artifacts| {
-                locked.stage_locked(mod_root, artifacts);
-                Ok(AssetExecutionResult::success(CompletedMutation::None))
+            move |path, target| {
+                locked.stage_locked_identical(path, target)?;
+                Ok(())
             }
         }));
         let token = CancellationToken::new();

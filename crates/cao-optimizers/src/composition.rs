@@ -23,10 +23,9 @@ use std::sync::Arc;
 use cao_archive_rules::ArchiveRules;
 use cao_core::Error;
 use cao_core::run::{
-    ArchiveSeams, AssetAttemptAdapter, AssetBackendFactory, BackendCreation, BackendCreationError,
-    CancellationToken, MeshChoices, OptimizationRunService, RunConfigurationProvider,
-    RunDiagnostic, RunDiagnosticCode, RunPhase, RunRequest, RunToolset, SelectedProfile,
-    TextureChoices,
+    ArchiveSeams, AssetBackendFactory, BackendCreation, BackendCreationError, CancellationToken,
+    MeshChoices, OptimizationRunService, RunConfigurationProvider, RunDiagnostic,
+    RunDiagnosticCode, RunPhase, RunRequest, RunToolset, SelectedProfile, TextureChoices,
 };
 use cao_profiles::{ProfileError, ProfileSettings, Profiles};
 
@@ -180,10 +179,10 @@ impl RunConfigurationProvider for ProfileConfigurationProvider {
         // itself, and the Run Executor binds the run's Execution Mode once
         // after Preparing, so neither enters the Toolset here.
         let toolset = RunToolset::new(
-            // The adapter creates the backend on the first Asset, so a run
-            // with nothing to process never pays for the headpart scan or the
-            // COM setup the backend needs.
-            Box::new(AssetAttemptAdapter::new(factory)),
+            // The Run Toolset creates the backend lazily on the first Asset, so
+            // a run with nothing to process never pays for the headpart scan or
+            // the COM setup the backend needs.
+            Box::new(factory),
             seams,
             archive_rules,
         );
@@ -194,8 +193,8 @@ impl RunConfigurationProvider for ProfileConfigurationProvider {
 /// The production backend factory: it lists the run's Headpart Meshes, then
 /// creates the [`OptimizerBackend`] on the Run Worker.
 ///
-/// The Asset attempt adapter calls it on the first Routed Asset, after
-/// Archive extraction, so the scan sees any plugin extraction produced.
+/// The Run Toolset calls it on the first Routed Asset, after Archive
+/// extraction, so the scan sees any plugin extraction produced.
 struct OptimizerBackendFactory {
     /// This run's Texture Work Choices.
     textures: TextureChoices,
@@ -258,13 +257,11 @@ impl OptimizerBackendFactory {
 }
 
 impl AssetBackendFactory for OptimizerBackendFactory {
-    type Backend = OptimizerBackend;
-
     /// Lists the Headpart Meshes, then creates the backend that recognises them.
     fn create(
         &mut self,
         stop: &CancellationToken,
-    ) -> Result<BackendCreation<OptimizerBackend>, BackendCreationError> {
+    ) -> Result<BackendCreation, BackendCreationError> {
         // List Headpart Meshes when creating the backend on the first Asset,
         // so the scan sees any plugin extraction produced.
         let Ok((headparts, diagnostics)) = self.list_headparts(stop) else {
@@ -273,8 +270,8 @@ impl AssetBackendFactory for OptimizerBackendFactory {
         let settings = &self.profile.settings;
         let meshes =
             MeshOptimizer::new(self.meshes, mesh_target(settings)).with_headparts(headparts);
-        // The adapter calls this on the Run Worker, the thread that must join
-        // COM, and contains a COM initialization failure as an unsafe
+        // The Run Toolset calls this on the Run Worker, the thread that must
+        // join COM, and contains a COM initialization failure as an unsafe
         // Operation Failure. The scan's diagnostics travel with the error, so
         // the run still retains the plugins it could not read.
         let backend = match OptimizerBackend::new(
@@ -289,7 +286,7 @@ impl AssetBackendFactory for OptimizerBackendFactory {
             }
         };
         Ok(BackendCreation::Created {
-            backend,
+            backend: Box::new(backend),
             diagnostics,
         })
     }

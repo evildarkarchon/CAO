@@ -634,12 +634,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::fs::OpenOptionsExt as _;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use cao_core::CompletedMutation;
-    use cao_core::execution::AssetExecutionResult;
     use cao_core::routing::{ExecutionMode, RequestedWork};
     use cao_core::run::{
         CancellationToken, ModSelection, OptimizationRunResult, PhaseSkipReason, RunDiagnostic,
@@ -647,7 +644,8 @@ mod tests {
         RunPhase, RunPhaseRecord, RunProgress, RunRequest,
     };
     use cao_core::test_support::{
-        DeferredScheduler, RecordingSink, ScriptedToolset, ToolsetConfiguration, execute_run,
+        DeferredScheduler, LockedStagedFile, RecordingSink, ScriptedToolset, ToolsetConfiguration,
+        execute_run,
     };
 
     use super::*;
@@ -699,7 +697,7 @@ mod tests {
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let locked_handle: Arc<Mutex<Option<std::fs::File>>> = Arc::default();
+        let locked: Arc<Mutex<Option<LockedStagedFile>>> = Arc::default();
         let (request, toolset) = if trigger_cleanup_failure {
             let texture = dir.join("textures").join("a.dds");
             std::fs::create_dir_all(texture.parent().unwrap()).unwrap();
@@ -710,21 +708,12 @@ mod tests {
                 ModSelection::SingleModRoot(dir.clone()),
                 vec![RequestedWork::NativeTextureOptimization],
             );
-            let toolset = ScriptedToolset::default().with_assets({
-                let locked_handle = Arc::clone(&locked_handle);
-                move |_, mod_root, artifacts| {
-                    let receipt = artifacts
-                        .capture_and_stage_file(mod_root, &mod_root.join("temporary.dds"))
-                        .expect("the scenario's temporary is staged");
-                    let path = receipt.path().unwrap().to_path_buf();
-                    std::fs::write(&path, b"temporary").unwrap();
-                    let handle = std::fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(0)
-                        .open(&path)
-                        .expect("holds the staged file open without delete sharing");
-                    *locked_handle.lock().unwrap() = Some(handle);
-                    Ok(AssetExecutionResult::success(CompletedMutation::None))
+            let toolset = ScriptedToolset::default().with_asset_hook({
+                let locked = Arc::clone(&locked);
+                move |path, target| {
+                    *locked.lock().unwrap() =
+                        Some(LockedStagedFile::stage_identical(path, target)?);
+                    Ok(())
                 }
             });
             (request, toolset)
@@ -744,7 +733,7 @@ mod tests {
             Some(&provider),
             &CancellationToken::new(),
         ));
-        locked_handle.lock().unwrap().take();
+        locked.lock().unwrap().take();
         let _ = std::fs::remove_dir_all(&dir);
         result
     }

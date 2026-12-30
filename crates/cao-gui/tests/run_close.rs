@@ -17,8 +17,6 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use cao_core::CompletedMutation;
-use cao_core::execution::AssetExecutionResult;
 use cao_core::run::OptimizationRunService;
 use cao_core::test_support::{ScriptedToolset, ToolsetConfiguration};
 use cao_gui::{App, MessageLevel};
@@ -61,14 +59,14 @@ fn open_gated(app_dir: &Path) -> (Rc<App>, Rc<FakeDesktop>, AttemptGate) {
     let (release_tx, release_rx) = mpsc::channel();
     let entered_tx = Mutex::new(Some(entered_tx));
     let release_rx = Mutex::new(Some(release_rx));
-    let toolset = ScriptedToolset::default().with_assets(move |_asset, _root, _artifacts| {
+    let toolset = ScriptedToolset::default().with_asset_hook(move |_path, _target| {
         if let Some(tx) = entered_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
         if let Some(rx) = release_rx.lock().unwrap().take() {
             let _ = rx.recv();
         }
-        Ok(AssetExecutionResult::success(CompletedMutation::None))
+        Ok(())
     });
     let service =
         OptimizationRunService::new(Some(Arc::new(ToolsetConfiguration::sse(Arc::new(toolset)))));

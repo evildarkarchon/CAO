@@ -134,8 +134,8 @@ pub fn junction(link: &Path, target: &Path) {
 }
 
 /// The provider most scenarios use: the SSE-like profile, with a fresh
-/// default [`ScriptedToolset`] for each run, whose Asset attempts succeed
-/// with no mutation while Archive extraction and Archive Finalization are
+/// default [`ScriptedToolset`] for each run, whose Asset attempts run through
+/// a no-op backend while Archive extraction and Archive Finalization are
 /// core's own over the fake reader, writer and probes.
 pub fn test_configuration() -> Arc<ToolsetConfiguration> {
     toolset_configuration(Arc::new(ScriptedToolset::default()))
@@ -187,10 +187,9 @@ pub fn run_with(
 }
 
 /// The production shape of a run's Asset attempts: a scripted Toolset whose
-/// attempts drive `factory`'s fake backend behind the production Asset
-/// attempt adapter, one backend per run. Keep clones of the factory's shared
-/// logs to observe it. Like every scripted Toolset, it runs core's real
-/// Archive work.
+/// attempts drive `factory`'s fake backend directly through `RunToolset`, one
+/// backend per run. Keep clones of the factory's shared logs to observe it.
+/// Like every scripted Toolset, it runs core's real Archive work.
 pub fn backend_toolset(factory: FakeBackendFactory) -> Arc<ScriptedToolset> {
     Arc::new(ScriptedToolset::default().with_backend(factory))
 }

@@ -1,85 +1,36 @@
 //! Optimization Runs over Loose Assets through the Optimization Run Service,
 //! with a fake Asset Execution Backend over real Mod Root directories.
 //!
-//! Each run's work goes through a scripted Run Toolset (#553): its Asset
-//! attempts either drive the fake backend behind the production Asset attempt
-//! adapter or return scripted results. Its Archive extraction and Archive
-//! Finalization are core's real work over the fake reader and packer (#587),
-//! observed through Run Evidence. Scenarios whose observer must panic,
-//! or cancel at a phase, run through the Run Executor with a recording Run
-//! Observation Sink instead, because the Optimization Run Service is its own
-//! sink and disables a dispatcher after its first panic.
-//!
-//! Scenarios that port a C++ test name its origin, mostly from
-//! `tests/AssetRunTests.cpp`; the rest pin Rust-side contracts from the spec
-//! (#476): panic containment.
-//!
-//! Ported elsewhere:
-//! - `throwingDiagnosticsCancellationSkipsFinalization`: `run_executor.rs`,
-//!   the "cancel then panic" row of
-//!   `a_discovery_diagnostic_follows_the_attempt_and_can_cancel_finalization`.
-//! - `archiveFailuresControlContinuation`,
-//!   `archiveExtractionPrecedesDefinitiveRoutedExecution`,
-//!   `realExtractionPreservesLooseAssetPrecedence`,
-//!   `archiveCancellationSkipsDefinitiveDiscovery`,
-//!   `finalArchiveCancellationSkipsDefinitiveDiscovery`,
-//!   `nestedArchivesAreReportedWithoutInflatingTheWorkTotal`, the
-//!   definitive-mod-tree row of `filesystemTraversalPollsCancellation`,
-//!   `unreadableArchiveStopsRunBeforeMutation` and
-//!   `reportsCollisionsBeforeOrderedExtraction`: `archive_discovery.rs`, each
-//!   naming its origin. C++'s `reportDiscoveryFailure` adapter has no Rust
-//!   counterpart: a failing failure observer is the Run Observation Sink's,
-//!   in `a_failing_preflight_observer_cannot_lose_the_failure`.
-//!
-//! Not ported, with reasons:
-//! - The diagnostics adapter of `cancelledArchiveFinalizationIsReported`:
-//!   Rust has no such adapter; diagnostics reach the Run Observation Sink,
-//!   and the Run Executor publishes them before finalization in every path.
-//! - The explicit-Archive rows of `filesystemTraversalPollsCancellation`, and
-//!   the explicit unsupported path of
-//!   `dryRunAggregatesArchiveSkipsAndKeepsDirectoryUnsupportedPathsSilent`: a
-//!   Rust Mod Selection is always a directory, so no file can be selected.
-//! - The ledger identity check of `executesOriginalLedgerAssetsInTargetOrder`:
-//!   it compared C++ pointers; the order it pins is ported.
-//!
-//! Removed by the move to Run Toolsets (#553):
-//! - A Run Worker panic raised by work that called the work milestones out of
-//!   order: a Run Toolset gives its ports no milestones to misuse. The
-//!   containment guarantees it pinned are tested inside `cao-core` (#555).
-//! - An Apply run whose work supplied no Archive adapters: every Run Toolset
-//!   carries the Archive reader and probes, so no such run exists.
-//! - The per-entry poll count of `filesystemTraversalPollsCancellation`: it
-//!   was observed through a cancellation hook, and cancellation now arrives
-//!   only through the run's cancellation token.
-//!
-//! Removed once core ran the real Archive Finalization in every run (#588):
-//! - `throwingFinalizerPropagates`: core runs the real Archive Finalization,
-//!   which returns no error but a Run Evidence invariant violation, so no
-//!   finalizer error can reach the Run Executor. Its panic row is the packer
-//!   panic contained as an Unexpected Exception in `archive_finalization.rs`
-//!   and `run_toolset.rs`.
+//! Each run's work goes through a scripted Run Toolset: its Asset attempts
+//! cross the real Asset Executor through a fake backend or hook, and its
+//! Archive extraction and Archive Finalization are core's real work over the
+//! fake reader and packer, observed through Run Evidence. Scenarios whose
+//! observer must panic, or cancel at a phase, run through the Run Executor
+//! with a recording Run Observation Sink instead, because the Optimization
+//! Run Service is its own sink and disables a dispatcher after its first
+//! panic.
 
 mod common;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::execution::{
-    AssetExecutionFailure, AssetExecutionResult, ExecutionFailureCategory, MutationState,
+    AssetBackendError, AssetExecutionFailure, ExecutionFailureCategory, LoadFailure, MutationState,
 };
 use cao_core::routing::{AssetOperation, ExecutionMode, RequestedWork, SkipReason};
 use cao_core::run::{
-    AssetInitializationCancelled, CancellationToken, InlineRunScheduler, MutationKind,
-    OptimizationRunResult, OptimizationRunService, RunDiagnosticCode, RunEvent, RunEventPayload,
-    RunExecutor, RunOutcome, RunPhase, RunPhaseRecord, RunPhaseStatus, RunProgress, RunRequest,
-    RunServices, create_run_id,
+    AssetBackendFactory, BackendCreation, BackendCreationError, CancellationToken,
+    InlineRunScheduler, MutationKind, OptimizationRunResult, OptimizationRunService,
+    RunDiagnosticCode, RunEvent, RunEventPayload, RunExecutor, RunOutcome, RunPhase,
+    RunPhaseRecord, RunPhaseStatus, RunProgress, RunRequest, RunServices, create_run_id,
 };
 use cao_core::test_support::{
     EventLog, FakeArchiveWriter, FakeBackendFactory, GatedScheduler, Observed, RecordingSink,
     ScriptedToolset, entry, write_archive,
 };
-use cao_core::{AttemptOutcome, CompletedMutation};
 use common::{
     HandleSlot, backend_toolset, canonical, converting_configuration, junction, reclaim, request,
     run_with, scratch_dir, serial, snapshot_tree, toolset_configuration, write_tree,
@@ -138,10 +89,15 @@ fn processing_progress(events: &EventLog) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// A scripted Toolset whose every Asset attempt commits.
+/// A scripted Toolset whose every Apply Asset attempt stages modified bytes so
+/// `AssetExecutor` publishes a real Committed Mutation.
 fn committing() -> ScriptedToolset {
-    ScriptedToolset::default()
-        .with_assets(|_, _, _| Ok(AssetExecutionResult::success(CompletedMutation::Committed)))
+    ScriptedToolset::default().with_asset_hook(|_, target| {
+        if let Some(staged) = target.stage()? {
+            std::fs::write(staged, b"committed").unwrap();
+        }
+        Ok(())
+    })
 }
 
 /// The file names of the completed attempts, in execution order.
@@ -396,8 +352,8 @@ fn a_directory_junction_is_excluded_and_diagnosed_without_changing_the_outcome()
     std::fs::remove_dir(&link).unwrap();
 }
 
-/// Origin: AssetRunTests::cancellationStopsBetweenRoutedAssets, through the Run
-/// Handle as a user cancelling mid-run would.
+/// Cancellation requested through the Run Handle stops between Routed Assets,
+/// retains earlier Committed Mutations, and still runs Safety Cleanup.
 #[test]
 fn cancelling_between_assets_is_cancelled_keeps_committed_mutations_and_still_cleans_up() {
     let _serial = serial();
@@ -467,7 +423,8 @@ fn cancelling_between_assets_is_cancelled_keeps_committed_mutations_and_still_cl
     drop(reclaim(slot));
 }
 
-/// Origin: AssetRunTests::cancellationDuringFinalAssetSkipsFinalization.
+/// Cancellation requested during the final Routed Asset lets that attempt
+/// finish and commit, then skips Archive Finalization.
 #[test]
 fn cancellation_during_the_final_asset_skips_archive_finalization() {
     let _serial = serial();
@@ -494,15 +451,34 @@ fn cancellation_during_the_final_asset_skips_archive_finalization() {
     assert_eq!(result.mutation_summaries()[0].committed, 2);
 }
 
-/// Origin: AssetRunTests::initializationCancellationDoesNotInventAttempt.
+/// A backend factory that observes cancellation while initializing, before any
+/// Routed Asset attempt exists.
+struct CancellingFactory {
+    creations: Arc<AtomicUsize>,
+}
+
+impl AssetBackendFactory for CancellingFactory {
+    fn create(
+        &mut self,
+        _stop: &CancellationToken,
+    ) -> Result<BackendCreation, BackendCreationError> {
+        self.creations.fetch_add(1, Ordering::SeqCst);
+        Ok(BackendCreation::Cancelled)
+    }
+}
+
 #[test]
 fn cancellation_during_backend_initialization_invents_no_attempt() {
     let _serial = serial();
     let root = scratch_dir("loose-initialization-cancelled");
     write_tree(&root, &["textures/a.dds", "textures/b.dds"]);
-    let toolset = Arc::new(
-        ScriptedToolset::default().with_assets(|_, _, _| Err(AssetInitializationCancelled)),
-    );
+    let creations = Arc::new(AtomicUsize::new(0));
+    let toolset = Arc::new(ScriptedToolset::default().with_backend_factory({
+        let creations = Arc::clone(&creations);
+        move || CancellingFactory {
+            creations: Arc::clone(&creations),
+        }
+    }));
 
     let (result, _) = run(
         &toolset,
@@ -514,6 +490,8 @@ fn cancellation_during_backend_initialization_invents_no_attempt() {
     );
 
     assert_eq!(result.outcome(), RunOutcome::Cancelled);
+    assert!(result.cancellation_observed());
+    assert_eq!(creations.load(Ordering::SeqCst), 1);
     assert!(result.asset_attempts().is_empty());
     assert_eq!(
         result.phase(RunPhase::ProcessingAssets).unwrap().progress(),
@@ -549,11 +527,9 @@ fn a_contained_load_failure_completes_with_failures_and_the_run_continues() {
     );
 }
 
-/// Origin: AssetRunTests::mutationAwareFailuresControlContinuation (the unsafe rows).
-///
-/// Spec (#605): the failed attempt still claims it is safe to continue; only
-/// its partial or unknown mutation makes the Attempt Outcome unsafe, which
-/// stops the Asset phase, fails the run and is counted in the summaries.
+/// An unsafe Operation Failure with unknown mutation stops every later Asset
+/// attempt, skips Archive Finalization, fails the run, and retains both the
+/// earlier Committed Mutation and the partial/unknown mutation in summaries.
 #[test]
 fn an_unsafe_operation_failure_stops_every_later_attempt_and_fails_the_run() {
     let _serial = serial();
@@ -562,16 +538,15 @@ fn an_unsafe_operation_failure_stops_every_later_attempt_and_fails_the_run() {
         &root,
         &["textures/a.dds", "textures/b.dds", "textures/c.dds"],
     );
-    let toolset = Arc::new(ScriptedToolset::default().with_assets(|asset, _, _| {
-        Ok(if asset.execution_path().ends_with("a.dds") {
-            AssetExecutionResult::success(CompletedMutation::Committed)
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook(|path, target| {
+        if path.ends_with("a.dds") {
+            if let Some(staged) = target.stage()? {
+                std::fs::write(staged, b"committed").unwrap();
+            }
+            Ok(())
         } else {
-            AssetExecutionResult::failed(
-                AssetExecutionFailure::CommitFailed,
-                "publication left the output unknown",
-            )
-            .with_mutation(MutationState::PartialOrUnknown)
-        })
+            panic!("publication left the output unknown")
+        }
     }));
 
     let (result, _) = run(
@@ -586,13 +561,7 @@ fn an_unsafe_operation_failure_stops_every_later_attempt_and_fails_the_run() {
     assert_eq!(result.outcome(), RunOutcome::Failed);
     assert_eq!(attempted_names(&result), ["a.dds", "b.dds"]);
     let unsafe_attempt = result.asset_attempts()[1].result.outcome();
-    assert!(matches!(
-        unsafe_attempt,
-        AttemptOutcome::Failed {
-            claimed_safe_to_continue: true,
-            ..
-        }
-    ));
+    assert_eq!(unsafe_attempt.mutation(), MutationState::PartialOrUnknown);
     assert!(!unsafe_attempt.safe_to_continue());
     let summaries: Vec<_> = result
         .mutation_summaries()
@@ -621,7 +590,7 @@ fn a_backend_panic_whose_payload_panics_again_is_still_an_operation_failure() {
     let root = scratch_dir("loose-backend-panic-payload");
     write_tree(&root, &["textures/a.dds"]);
     let toolset = Arc::new(
-        ScriptedToolset::default().with_assets(|_, _, _| std::panic::panic_any(PanicsAgainOnDrop)),
+        ScriptedToolset::default().with_asset_hook(|_, _| std::panic::panic_any(PanicsAgainOnDrop)),
     );
 
     let (result, _) = run(
@@ -684,8 +653,7 @@ fn a_panicking_backend_becomes_an_unsafe_operation_failure_with_unknown_mutation
     );
 }
 
-/// The Apply request over native Textures and Archive extraction that most
-/// C++ `AssetRunTests` scenarios ran under.
+/// The Apply request over native Textures and Archive extraction.
 fn archive_and_textures(root: &Path) -> RunRequest {
     request(
         ExecutionMode::Apply,
@@ -733,7 +701,6 @@ fn observer_failures(result: &OptimizationRunResult) -> usize {
         .count()
 }
 
-/// Origin: AssetRunTests::completeAttemptEvidenceSurvivesAdapters.
 /// Successful and failed attempt evidence, and the Archive Finalization
 /// attempt after them, outlive the adapters that produced them, and a safe
 /// failure does not stop the run reaching finalization. The finalization
@@ -743,12 +710,17 @@ fn attempt_evidence_outlives_its_adapters() {
     let _serial = serial();
     let root = canonical(&scratch_dir("loose-evidence-outlives-adapters"));
     write_tree(&root, &["textures/a.dds", "textures/b.dds"]);
-    let toolset = Arc::new(ScriptedToolset::default().with_assets(|asset, _, _| {
-        Ok(if asset.execution_path().ends_with("a.dds") {
-            AssetExecutionResult::success(CompletedMutation::Committed)
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook(|path, target| {
+        if path.ends_with("a.dds") {
+            if let Some(staged) = target.stage()? {
+                std::fs::write(staged, b"committed").unwrap();
+            }
+            Ok(())
         } else {
-            AssetExecutionResult::failed(AssetExecutionFailure::LoadFailed, "retained")
-        })
+            Err(AssetBackendError::Load(LoadFailure::Unreadable(
+                "retained".to_owned(),
+            )))
+        }
     }));
 
     let (result, _) = run(&toolset, archive_textures_and_creation(&root));
@@ -767,7 +739,12 @@ fn attempt_evidence_outlives_its_adapters() {
         root.join("textures/a.dds")
     );
     assert!(!attempts[1].result.succeeded());
-    assert_eq!(attempts[1].result.message(), "retained");
+    assert_eq!(
+        attempts[1].result.failure(),
+        Some(AssetExecutionFailure::ReadFailed)
+    );
+    assert_eq!(attempts[1].result.service_detail(), "retained");
+    assert!(!attempts[1].result.message().is_empty());
     let [packed] = result.archive_finalization().unwrap().attempts.as_slice() else {
         panic!("one output: {:?}", result.archive_finalization());
     };
@@ -831,10 +808,9 @@ fn a_cancelled_finalization_is_reported() {
     );
 }
 
-/// Origin: AssetRunTests::throwingAttemptRetainsCancellation, under the
-/// spec's panic rule. An attempt during which cancellation is requested and
-/// which then panics becomes an unsafe attempt with unknown mutation, the
-/// cancellation is still observed, and nothing runs after it.
+/// An attempt during which cancellation is requested and which then panics
+/// becomes an unsafe attempt with unknown mutation, the cancellation is still
+/// observed, and nothing runs after it.
 #[test]
 fn a_panicking_attempt_keeps_the_cancellation_it_requested() {
     let _serial = serial();
@@ -843,7 +819,7 @@ fn a_panicking_attempt_keeps_the_cancellation_it_requested() {
     let toolset = Arc::new(
         ScriptedToolset::default()
             .cancelling_at_attempt(1)
-            .with_assets(|_, _, _| panic!("adapter failed")),
+            .with_asset_hook(|_, _| panic!("adapter failed")),
     );
 
     let (result, _) = run(&toolset, archive_and_textures(&root));
@@ -857,12 +833,10 @@ fn a_panicking_attempt_keeps_the_cancellation_it_requested() {
     assert_eq!(attempt.message(), "adapter failed");
 }
 
-/// Origin: AssetRunTests::throwingObserversPreserveCommittedWork. A panicking
-/// Run Observation Sink is retained as `ObserverFailed` diagnostics; it
-/// discards no committed attempt, is never a Run Failure, and does not
-/// prevent finalization. The sink panics on the Processing Assets record
-/// that plans the work and on the one that reports the attempt's progress,
-/// standing in for C++'s diagnostics observer and progress adapter.
+/// A panicking Run Observation Sink is retained as `ObserverFailed`
+/// diagnostics; it discards no committed attempt, is never a Run Failure, and
+/// does not prevent finalization. The sink panics on both the initial
+/// Processing Assets record and the progress update after the attempt.
 #[test]
 fn panicking_presentation_adapters_preserve_committed_work() {
     let _serial = serial();
@@ -900,31 +874,34 @@ fn panicking_presentation_adapters_preserve_committed_work() {
     assert!(result.archive_finalization().is_some());
 }
 
-/// Origin: AssetRunTests::relativeSelectionRetainsMutationScope. A Mod Root
-/// selected by a relative path is recorded as its canonical absolute root,
-/// even when the attempt removes the Asset it ran on.
+/// A Mod Root selected by a relative path is recorded as its canonical
+/// absolute root, even when a Texture conversion removes the source Asset it
+/// ran on.
 #[test]
 fn a_relative_selection_records_the_canonical_mod_root() {
     let _serial = serial();
     let root = canonical(&scratch_dir("loose-relative-selection"));
-    write_tree(&root, &["a.dds"]);
-    let toolset = Arc::new(ScriptedToolset::default().with_assets(|asset, _, _| {
-        std::fs::remove_file(asset.execution_path()).unwrap();
-        Ok(AssetExecutionResult::success(CompletedMutation::Committed))
+    write_tree(&root, &["a.tga"]);
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook(|_, target| {
+        if let Some(staged) = target.stage()? {
+            std::fs::write(staged, b"converted").unwrap();
+        }
+        Ok(())
     }));
     let relative = common::relative_to_working_directory(&root);
 
-    let (result, _) = run(&toolset, archive_and_textures(&relative));
+    let (result, _) = run_converting(&toolset, archive_and_textures(&relative));
 
+    assert_eq!(result.outcome(), RunOutcome::Succeeded);
     assert_eq!(result.asset_attempts().len(), 1);
     assert_eq!(result.asset_attempts()[0].mod_root, root);
-    assert!(!root.join("a.dds").exists());
+    assert!(!root.join("a.tga").exists());
+    assert_eq!(std::fs::read(root.join("a.dds")).unwrap(), b"converted");
 }
 
-/// Origin: AssetRunTests::mutationAwareFailuresControlContinuation (all three
-/// rows). A safe failure moves on to the next Asset; an unsafe one stops
-/// every later attempt and Archive Finalization, even as the last Asset. The
-/// failure keeps all its facts and the total never changes.
+/// A safe failure moves on to the next Asset; an unsafe one stops every later
+/// attempt and Archive Finalization, even as the last Asset. The failure keeps
+/// all its facts and the total never changes.
 #[test]
 fn mutation_aware_failures_control_continuation_and_finalization() {
     let _serial = serial();
@@ -937,28 +914,19 @@ fn mutation_aware_failures_control_continuation_and_finalization() {
     for (index, (row, safe, failed_attempt)) in rows.into_iter().enumerate() {
         let root = canonical(&scratch_dir(&format!("loose-continuation-{index}")));
         write_tree(&root, &["first.dds", "second.dds"]);
-        let attempts = Arc::new(Mutex::new(0));
-        let toolset = Arc::new(ScriptedToolset::default().with_assets({
-            let attempts = attempts.clone();
-            move |asset, _, _| {
-                let mut attempts = attempts.lock().unwrap();
-                *attempts += 1;
-                if *attempts != failed_attempt {
-                    return Ok(AssetExecutionResult::success(CompletedMutation::None));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
+            let attempts = Arc::clone(&attempts);
+            move |_, _| {
+                let current = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if current != failed_attempt {
+                    return Ok(());
                 }
-                let mutation = if safe {
-                    MutationState::None
+                if safe {
+                    Err(AssetBackendError::Save("Injected failure".to_owned()))
                 } else {
-                    MutationState::PartialOrUnknown
-                };
-                Ok(AssetExecutionResult::failed(
-                    AssetExecutionFailure::SaveFailed,
-                    "Injected failure",
-                )
-                .with_mutation(mutation)
-                .with_safe_to_continue(safe)
-                .with_path(asset.execution_path())
-                .with_operation("save"))
+                    panic!("Injected failure")
+                }
             }
         }));
 
@@ -985,21 +953,35 @@ fn mutation_aware_failures_control_continuation_and_finalization() {
         } else {
             "second.dds"
         };
+        let (expected_failure, expected_mutation, expected_operation) = if safe {
+            (
+                AssetExecutionFailure::SaveFailed,
+                MutationState::None,
+                "save_texture",
+            )
+        } else {
+            (
+                AssetExecutionFailure::BackendException,
+                MutationState::PartialOrUnknown,
+                "execute_asset",
+            )
+        };
         assert_eq!(failed.mod_root, root, "{row}");
-        assert_eq!(
-            failed.result.failure(),
-            Some(AssetExecutionFailure::SaveFailed)
-        );
+        assert_eq!(failed.result.failure(), Some(expected_failure), "{row}");
+        assert_eq!(failed.result.mutation_state(), expected_mutation, "{row}");
         assert_eq!(failed.result.affected_path(), root.join(name), "{row}");
-        assert_eq!(failed.result.operation(), "save", "{row}");
+        assert_eq!(failed.result.operation(), expected_operation, "{row}");
         assert_eq!(failed.result.safe_to_continue(), safe, "{row}");
+        if safe {
+            assert_eq!(failed.result.service_detail(), "Injected failure", "{row}");
+        } else {
+            assert_eq!(failed.result.message(), "Injected failure", "{row}");
+        }
     }
 }
 
-/// Origin: AssetRunTests::animationFailuresPreserveProgressAndEvidence (all
-/// four rows). Animation outcomes advance progress and keep the whole
-/// structured failure; an unsafe one stops the next Animation and Archive
-/// Finalization.
+/// Animation outcomes advance progress and keep the whole structured failure;
+/// an unsafe one stops the next Animation and Archive Finalization.
 #[test]
 fn animation_failures_preserve_progress_and_evidence() {
     let _serial = serial();
@@ -1013,29 +995,24 @@ fn animation_failures_preserve_progress_and_evidence() {
     for (index, (row, safe, failed_attempt)) in rows.into_iter().enumerate() {
         let root = canonical(&scratch_dir(&format!("loose-animation-failure-{index}")));
         write_tree(&root, &["first.hkx", "second.hkx"]);
-        let attempts = Arc::new(Mutex::new(0));
-        let (failure, mutation) = if safe {
-            (AssetExecutionFailure::OperationFailed, MutationState::None)
-        } else {
-            (
-                AssetExecutionFailure::BackendException,
-                MutationState::PartialOrUnknown,
-            )
-        };
-        let toolset = Arc::new(ScriptedToolset::default().with_assets({
-            let attempts = attempts.clone();
-            move |asset, _, _| {
-                let mut attempts = attempts.lock().unwrap();
-                *attempts += 1;
-                if *attempts != failed_attempt {
-                    return Ok(AssetExecutionResult::success(CompletedMutation::Committed));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let toolset = Arc::new(ScriptedToolset::default().with_asset_hook({
+            let attempts = Arc::clone(&attempts);
+            move |_, target| {
+                let current = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if current != failed_attempt {
+                    if let Some(staged) = target.stage()? {
+                        std::fs::write(staged, b"converted").unwrap();
+                    }
+                    return Ok(());
                 }
-                Ok(AssetExecutionResult::failed(failure, "Animation failed")
-                    .with_mutation(mutation)
-                    .with_safe_to_continue(safe)
-                    .with_path(asset.execution_path())
-                    .with_operation("optimize_animation")
-                    .with_service_detail("animation backend diagnostic"))
+                if safe {
+                    Err(AssetBackendError::Operation(
+                        "animation backend diagnostic".to_owned(),
+                    ))
+                } else {
+                    panic!("Animation failed")
+                }
             }
         }));
 
@@ -1046,10 +1023,24 @@ fn animation_failures_preserve_progress_and_evidence() {
         assert_eq!(result.archive_finalization().is_some(), safe, "{row}");
         assert!(!result.cancellation_observed(), "{row}");
         let failed = &result.asset_attempts()[failed_attempt - 1].result;
-        let category = if safe {
-            ExecutionFailureCategory::Backend
+        let (failure, category, mutation, operation, message, service_detail) = if safe {
+            (
+                AssetExecutionFailure::OperationFailed,
+                ExecutionFailureCategory::Backend,
+                MutationState::None,
+                "optimize_animation",
+                "Failed to optimize Animation.",
+                "animation backend diagnostic",
+            )
         } else {
-            ExecutionFailureCategory::Contract
+            (
+                AssetExecutionFailure::BackendException,
+                ExecutionFailureCategory::Contract,
+                MutationState::PartialOrUnknown,
+                "execute_asset",
+                "Animation failed",
+                "",
+            )
         };
         assert_eq!(failed.failure(), Some(failure), "{row}");
         assert_eq!(failed.failure_category(), Some(category), "{row}");
@@ -1061,9 +1052,18 @@ fn animation_failures_preserve_progress_and_evidence() {
             "second.hkx"
         };
         assert_eq!(failed.affected_path(), root.join(name), "{row}");
-        assert_eq!(failed.operation(), "optimize_animation", "{row}");
-        assert_eq!(failed.message(), "Animation failed", "{row}");
-        assert_eq!(failed.service_detail(), "animation backend diagnostic");
+        assert_eq!(failed.operation(), operation, "{row}");
+        assert_eq!(failed.message(), message, "{row}");
+        assert_eq!(failed.service_detail(), service_detail, "{row}");
+        if attempted == 2 {
+            let succeeded = &result.asset_attempts()[2 - failed_attempt].result;
+            assert!(succeeded.succeeded(), "{row}");
+            assert_eq!(
+                succeeded.mutation_state(),
+                MutationState::Committed,
+                "{row}"
+            );
+        }
         // The plan, then one update per completed attempt against a fixed total.
         let progress = processing_progress(&events);
         assert_eq!(progress.len(), attempted + 1, "{row}");
@@ -1118,9 +1118,7 @@ fn discovery_polls_cancellation_while_it_walks_the_tree() {
     }
 }
 
-/// Origin: AssetRunTests::applyFinalizesArchivesAfterRoutedExecution and
-/// linkedAssetsAreReportedBeforeFinalizationWithoutExecution (the ordering
-/// half). Apply executes Assets, then publishes discovery's diagnostics, then
+/// Apply executes Assets, then publishes discovery's diagnostics, then
 /// finalizes Archives: the fake packer writes the Texture's output Archive.
 #[test]
 fn apply_publishes_diagnostics_between_execution_and_finalization() {
@@ -1142,11 +1140,11 @@ fn apply_publishes_diagnostics_between_execution_and_finalization() {
         writer: Arc::new(writer),
         ..ScriptedToolset::default()
     }
-    .with_assets({
+    .with_asset_hook({
         let order = order.clone();
-        move |_, _, _| {
+        move |_, _| {
             order.lock().unwrap().push("execute");
-            Ok(AssetExecutionResult::success(CompletedMutation::None))
+            Ok(())
         }
     });
     let service = OptimizationRunService::with_scheduler(

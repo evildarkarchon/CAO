@@ -1,8 +1,11 @@
 //! The fake Asset Execution Backend.
 
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use cao_winfs::{Access, Open, Share};
 
 use crate::execution::{
     AssetBackendError, AssetExecutionBackend, AssetExecutionResult, ExecutionTarget, LoadFailure,
@@ -104,7 +107,7 @@ impl FakeBackend {
 /// The backend factory of the fake backend, scripted per scenario.
 ///
 /// Every handle is shared, so a scenario can keep a clone after handing the
-/// factory to an [`AssetAttemptAdapter`](crate::run::AssetAttemptAdapter).
+/// factory to [`RunToolset`](crate::run::RunToolset).
 #[derive(Clone, Default)]
 pub struct FakeBackendFactory {
     /// The call log every created backend appends to.
@@ -122,15 +125,13 @@ pub struct FakeBackendFactory {
 }
 
 impl AssetBackendFactory for FakeBackendFactory {
-    type Backend = FakeBackend;
-
     /// Creates a [`FakeBackend`] over the shared logs, unless `failure` is
     /// scripted. A cancelled `stop` is observed as the production factory's
     /// Headpart Mesh scan observes it: as cancelled initialization.
     fn create(
         &mut self,
         stop: &CancellationToken,
-    ) -> Result<BackendCreation<FakeBackend>, BackendCreationError> {
+    ) -> Result<BackendCreation, BackendCreationError> {
         self.creations.fetch_add(1, Ordering::SeqCst);
         if stop.is_cancelled() {
             return Ok(BackendCreation::Cancelled);
@@ -140,10 +141,10 @@ impl AssetBackendFactory for FakeBackendFactory {
                 .with_diagnostics(self.diagnostics.clone()));
         }
         Ok(BackendCreation::Created {
-            backend: FakeBackend {
+            backend: Box::new(FakeBackend {
                 finished: Arc::clone(&self.finished),
                 ..FakeBackend::new(Arc::clone(&self.calls))
-            },
+            }),
             diagnostics: self.diagnostics.clone(),
         })
     }
@@ -199,5 +200,79 @@ impl AssetExecutionBackend for FakeBackend {
             result: result.clone(),
             source_present: asset.execution_path().exists(),
         });
+    }
+}
+
+/// A staged sibling file held open to deny deletion (or all access), so core's
+/// abandonment and Safety Cleanup leave it registered under Temporary Ownership
+/// until this guard is dropped.
+#[must_use = "dropping LockedStagedFile releases the lock"]
+pub struct LockedStagedFile {
+    path: PathBuf,
+    _handle: File,
+}
+
+impl LockedStagedFile {
+    /// Stages a writable sibling through `target`, copies `source`'s exact
+    /// bytes into it, and holds it open with `FILE_SHARE_READ` (denying write
+    /// and delete sharing).
+    ///
+    /// Core's idempotency check can still read the staged bytes and finish
+    /// cleanly with no mutation, while abandonment and Safety Cleanup cannot
+    /// delete the staged file until this guard is dropped.
+    ///
+    /// # Errors
+    /// Propagates [`AssetBackendError::StagingAborted`] if staging aborts.
+    ///
+    /// # Panics
+    /// When called outside Apply mode (where `target.stage()` returns `None`)
+    /// or when copying/opening the staged file fails.
+    pub fn stage_identical(
+        source: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<Self, AssetBackendError> {
+        let staged = target
+            .stage()?
+            .expect("Apply stages a writable sibling")
+            .to_path_buf();
+        std::fs::copy(source, &staged).unwrap();
+        let handle = Open::new(Access::READ, Share::READ)
+            .open(&staged)
+            .expect("holds the staged sibling open without delete sharing");
+        Ok(Self {
+            path: staged,
+            _handle: handle,
+        })
+    }
+
+    /// Stages a writable sibling through `target`, writes temporary bytes into
+    /// it, and holds it open exclusively (`Share::NONE`), so neither
+    /// abandonment nor Safety Cleanup can read or delete it until this guard
+    /// is dropped.
+    ///
+    /// # Errors
+    /// Propagates [`AssetBackendError::StagingAborted`] if staging aborts.
+    ///
+    /// # Panics
+    /// When called outside Apply mode (where `target.stage()` returns `None`)
+    /// or when writing/opening the staged file fails.
+    pub fn stage_dirty(target: &mut ExecutionTarget<'_>) -> Result<Self, AssetBackendError> {
+        let staged = target
+            .stage()?
+            .expect("Apply stages a writable sibling")
+            .to_path_buf();
+        std::fs::write(&staged, b"temporary").unwrap();
+        let handle = Open::new(Access::READ, Share::NONE)
+            .open(&staged)
+            .expect("holds the staged sibling open exclusively");
+        Ok(Self {
+            path: staged,
+            _handle: handle,
+        })
+    }
+
+    /// The path of the locked staged sibling.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }

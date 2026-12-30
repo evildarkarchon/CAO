@@ -327,8 +327,8 @@ impl AssetExecutionBackend for OptimizerBackend {
 
     /// Notes one finished attempt: a failed Texture conversion withholds the
     /// rewrite of every reference to that Texture in the Meshes attempted
-    /// after it. The Asset attempt adapter calls it with each attempt's result
-    /// before the next Asset executes.
+    /// after it. The Run Toolset calls it with each attempt's result before
+    /// Quarantine and before the next Asset executes.
     fn attempt_finished(&mut self, asset: &RoutedAsset, result: &AssetExecutionResult) {
         self.failed_conversions.record_attempt(asset, result);
     }

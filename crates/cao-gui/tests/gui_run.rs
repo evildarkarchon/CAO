@@ -18,8 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use cao_archive_rules::{ArchiveRules, Game};
-use cao_core::CompletedMutation;
-use cao_core::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
+use cao_core::execution::{AssetBackendError, LoadFailure};
 use cao_core::run::OptimizationRunService;
 use cao_core::test_support::{
     CountingInlineScheduler, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe,
@@ -184,15 +183,12 @@ fn run_outcome_classifications_show_status_counts_and_message_boxes() {
         let (app_dir, mod_root) = sse_app("gui_run_completed_with_failures", "mod");
         write_textures(&mod_root, 3);
         let toolset = real_archive_work(FakeArchiveReader::default(), FakeArchiveWriter::default())
-            .with_assets(|asset, _, _| {
-                Ok(if asset.execution_path().ends_with("asset-2.dds") {
-                    AssetExecutionResult::failed(
-                        AssetExecutionFailure::SaveFailed,
-                        "third attempt failed",
-                    )
+            .with_asset_hook(|path, _| {
+                if path.ends_with("asset-2.dds") {
+                    Err(AssetBackendError::Save("third attempt failed".to_owned()))
                 } else {
-                    AssetExecutionResult::success(CompletedMutation::None)
-                })
+                    Ok(())
+                }
             });
         let (app, desktop) = open_with_service(&app_dir, inline_service(toolset));
         let ui = app.window();
@@ -231,7 +227,7 @@ fn run_outcome_classifications_show_status_counts_and_message_boxes() {
         let release_rx = Mutex::new(Some(release_rx));
         let attempts = AtomicUsize::new(0);
         let toolset = real_archive_work(FakeArchiveReader::default(), FakeArchiveWriter::default())
-            .with_assets(move |_, _, _| {
+            .with_asset_hook(move |_, _| {
                 if attempts.fetch_add(1, Ordering::SeqCst) == 2 {
                     if let Some(tx) = entered_tx.lock().unwrap().take() {
                         let _ = tx.send(());
@@ -240,7 +236,7 @@ fn run_outcome_classifications_show_status_counts_and_message_boxes() {
                         let _ = rx.recv();
                     }
                 }
-                Ok(AssetExecutionResult::success(CompletedMutation::None))
+                Ok(())
             });
         let (app, desktop) = open_with_service(&app_dir, threaded_service(toolset));
         // Bind `release_tx` after `app` so a panic unwind drops the sender and
@@ -369,6 +365,8 @@ fn terminal_evidence_rows_show_collisions_failures_and_retained_mutations() {
     std::fs::create_dir_all(mod_root.join("textures")).unwrap();
     let loose = mod_root.join("textures/a.dds");
     std::fs::write(&loose, b"loose").unwrap();
+    let corrupt = mod_root.join("textures/corrupt.dds");
+    std::fs::write(&corrupt, b"corrupt").unwrap();
     let held = Arc::new(Mutex::new(Some(hold_against_deletion(&loose))));
 
     let reader = FakeArchiveReader {
@@ -388,14 +386,14 @@ fn terminal_evidence_rows_show_collisions_failures_and_retained_mutations() {
         })),
         ..FakeArchiveWriter::default()
     };
-    let toolset = real_archive_work(reader, writer).with_assets(|asset, _, _| {
-        Ok(
-            AssetExecutionResult::failed(AssetExecutionFailure::SaveFailed, "asset save failed")
-                .with_mutation(MutationState::Committed)
-                .with_path(asset.execution_path())
-                .with_operation("save_texture")
-                .with_service_detail("backend detail"),
-        )
+    let toolset = real_archive_work(reader, writer).with_asset_hook(|path, _| {
+        if path.ends_with("corrupt.dds") {
+            Err(AssetBackendError::Load(LoadFailure::Undecodable(
+                "backend detail".to_owned(),
+            )))
+        } else {
+            Ok(())
+        }
     });
 
     let (app, desktop) = open_with_service(&app_dir, inline_service(toolset));
@@ -443,8 +441,8 @@ fn terminal_evidence_rows_show_collisions_failures_and_retained_mutations() {
             shown("z_shadowed.bsa")
         ),
         format!(
-            "Asset Failure: {0} | save_texture | asset save failed | {0} | backend detail",
-            root.join("textures").join("a.dds").display()
+            "Asset Failure: {0} | load_texture | Failed to load Texture. | {0} | backend detail",
+            root.join("textures").join("corrupt.dds").display()
         ),
         format!(
             "Archive Collision: {} | textures/a.dds | winner={} | loose-asset-wins=yes | shadowed={}",
@@ -467,6 +465,10 @@ fn terminal_evidence_rows_show_collisions_failures_and_retained_mutations() {
             "{expected} missing from\n{joined}"
         );
     }
+    assert!(
+        mod_root.join("textures/corrupt.dds.caobad").exists(),
+        "undecodable Texture was quarantined"
+    );
 
     drop(app);
     pump();

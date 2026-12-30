@@ -34,10 +34,10 @@ pub fn sse_profile() -> SelectedProfile {
 }
 
 /// A fresh mode-agnostic Run Toolset over a default [`ScriptedToolset`], for
-/// providers a scenario gives no script: every Asset attempt succeeds with no
-/// mutation. Every Optimization Run has a Run Toolset, as in production, and
-/// its Archive extraction and Archive Finalization are core's own over the
-/// default fakes.
+/// providers a scenario gives no custom backend: Asset attempts run through
+/// [`AssetBackend::Noop`](crate::test_support::AssetBackend::Noop). Every
+/// Optimization Run has a Run Toolset, as in production, and its Archive
+/// extraction and Archive Finalization are core's own over the default fakes.
 pub(crate) fn default_toolset() -> RunToolset {
     Arc::new(ScriptedToolset::default()).toolset()
 }

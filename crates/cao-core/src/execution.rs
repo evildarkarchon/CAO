@@ -17,7 +17,7 @@
 //! DDS destination the attempt completes without touching either file (see
 //! `conversion_withheld`), and otherwise it publishes with `NoReplace`.
 //!
-//! [`quarantine_failed_load`] is the post-attempt step that, in Apply, renames
+//! Quarantine is the post-attempt step that, in Apply, renames
 //! a Texture or Mesh whose content the backend cannot decode to `.caobad`. One
 //! it could not read at all ([`LoadFailure`]) is left where it is.
 
@@ -53,7 +53,6 @@ pub enum MutationState {
 /// Closed failure categories, reported without rewriting the Routing Decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssetExecutionFailure {
-    UnsupportedTarget,
     IdentityMismatch,
     /// The backend read the Asset and cannot decode its content; Apply
     /// quarantines it.
@@ -176,7 +175,7 @@ impl std::error::Error for AssetBackendError {}
 /// Reports the attempt's [`ExecutionMode`] and lazily allocates a durable
 /// staged output path when the backend has changes to write. Temporary
 /// Ownership, destination capture, and staging errors remain private to
-/// [`AssetExecutor`].
+/// the Asset Executor.
 pub struct ExecutionTarget<'a> {
     mode: ExecutionMode,
     state: TargetState<'a>,
@@ -285,7 +284,7 @@ impl<'a> ExecutionTarget<'a> {
     ///
     /// # Errors
     /// [`StageAborted`] when deferred ineligibility probing, destination
-    /// capture, or staging fails. Propagate it via `?` so [`AssetExecutor`]
+    /// capture, or staging fails. Propagate it via `?` so the executor
     /// returns the recorded failure.
     pub fn stage(&mut self) -> Result<Option<&Path>, StageAborted> {
         if matches!(
@@ -560,9 +559,7 @@ impl AssetExecutionResult {
     pub fn failure_category(&self) -> Option<ExecutionFailureCategory> {
         use AssetExecutionFailure::*;
         self.failure().map(|failure| match failure {
-            UnsupportedTarget | IdentityMismatch | BackendException => {
-                ExecutionFailureCategory::Contract
-            }
+            IdentityMismatch | BackendException => ExecutionFailureCategory::Contract,
             ReadFailed | SaveFailed | SourceRemovalFailed | StagingFailed | Ineligible
             | CommitFailed | CleanupFailed => ExecutionFailureCategory::Filesystem,
             LoadFailed | OperationFailed => ExecutionFailureCategory::Backend,
@@ -1114,13 +1111,13 @@ fn remove_converted_source(
 }
 
 /// Executes carried Routed Asset facts through one backend, without reclassification.
-pub struct AssetExecutor<'b> {
+pub(crate) struct AssetExecutor<'b> {
     backend: &'b mut dyn AssetExecutionBackend,
 }
 
 impl<'b> AssetExecutor<'b> {
     /// Borrows the backend for every attempt this executor makes.
-    pub fn new(backend: &'b mut dyn AssetExecutionBackend) -> Self {
+    pub(crate) fn new(backend: &'b mut dyn AssetExecutionBackend) -> Self {
         Self { backend }
     }
 
@@ -1129,7 +1126,7 @@ impl<'b> AssetExecutor<'b> {
     /// `mod_root` is the canonical Mod Root the attempt is attributed to; the
     /// run freezes it before any source can change, and every publication is
     /// confined to it. Only Apply stages anything in `artifacts`.
-    pub fn execute(
+    pub(crate) fn execute(
         &mut self,
         asset: &RoutedAsset,
         artifacts: &mut TemporaryArtifactRegistry,
@@ -1139,10 +1136,9 @@ impl<'b> AssetExecutor<'b> {
             OptimizerTarget::Texture => self.execute_texture(asset, artifacts, mod_root),
             OptimizerTarget::Mesh => self.execute_mesh(asset, artifacts, mod_root),
             OptimizerTarget::Animation => self.execute_animation(asset, artifacts, mod_root),
-            OptimizerTarget::Archive => AssetExecutionResult::failed(
-                AssetExecutionFailure::UnsupportedTarget,
-                "Archive extraction and packing are owned by run orchestration.",
-            ),
+            OptimizerTarget::Archive => {
+                unreachable!("Archive targets are owned by Archive phases, never AssetExecutor")
+            }
         }
     }
 
@@ -1519,7 +1515,7 @@ impl<'b> AssetExecutor<'b> {
 /// A Mesh is quarantined whichever operation routed it, so Texture conversion,
 /// which routes every Mesh for Mesh Reference Maintenance, quarantines a Mesh
 /// the backend cannot load.
-pub fn quarantine_failed_load(
+pub(crate) fn quarantine_failed_load(
     asset: &RoutedAsset,
     result: AssetExecutionResult,
 ) -> AssetExecutionResult {
@@ -1829,5 +1825,51 @@ mod tests {
         apply.abandon_if_staged();
         assert!(!first.exists());
         assert!(artifacts.cleanup().is_empty());
+    }
+
+    #[test]
+    fn a_failed_asset_result_carries_its_message_as_the_operation_failure_detail() {
+        let result = AssetExecutionResult::failed(AssetExecutionFailure::SaveFailed, "save failed")
+            .with_mutation(MutationState::Committed)
+            .with_safe_to_continue(false)
+            .with_path("textures/a.dds")
+            .with_operation("save_texture")
+            .with_service_detail("backend detail");
+
+        let failure = result
+            .outcome()
+            .failure()
+            .expect("a failed result carries an Operation Failure");
+        assert_eq!(failure.category(), AssetExecutionFailure::SaveFailed);
+        assert_eq!(failure.detail(), "save failed");
+        assert_eq!(result.message(), "save failed");
+        assert_eq!(result.outcome().mutation(), MutationState::Committed);
+        assert!(!result.outcome().safe_to_continue());
+        assert_eq!(result.operation(), "save_texture");
+        assert_eq!(result.affected_path(), Path::new("textures/a.dds"));
+        assert_eq!(result.service_detail(), "backend detail");
+
+        let success = AssetExecutionResult::success(CompletedMutation::Committed);
+        assert_eq!(
+            success.outcome(),
+            &AttemptOutcome::success(CompletedMutation::Committed)
+        );
+        assert_eq!(success.message(), "");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "failure-only builder")]
+    fn a_failure_only_builder_on_a_successful_asset_result_trips_a_debug_assertion() {
+        let _ = AssetExecutionResult::success(CompletedMutation::None)
+            .with_mutation(MutationState::PartialOrUnknown);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "failure-only builder")]
+    fn a_continuation_builder_on_a_successful_asset_result_trips_a_debug_assertion() {
+        let _ = AssetExecutionResult::success(CompletedMutation::Committed)
+            .with_safe_to_continue(false);
     }
 }

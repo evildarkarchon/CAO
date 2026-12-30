@@ -5,10 +5,9 @@
 //! Apply Preparing also recovers a crashed run's leftover staging (#492).
 //!
 //! These run the production shape of a run's Asset attempts (the shared
-//! [`common::backend_toolset`]: the fake backend behind the production Asset
-//! attempt adapter, in a scripted Run Toolset) over real temporary
-//! directories; the fake backend's file-name markers choose what each Asset
-//! does.
+//! [`common::backend_toolset`]: the fake backend passed directly to a scripted
+//! Run Toolset) over real temporary directories; the fake backend's file-name
+//! markers choose what each Asset does.
 
 mod common;
 

@@ -169,8 +169,8 @@ impl ArchiveRunRequest {
     /// over the Archive seams `seams` builds, such as `cao-optimizers`'
     /// production adapters. As with [`Self::configuration`], the run's
     /// Archive work takes its choices from [`Self::request`]. Its Asset
-    /// attempts succeed with no mutation until
-    /// [`SeamsConfiguration::with_assets`] scripts them.
+    /// attempts run through [`AssetBackend::Noop`](crate::test_support::AssetBackend::Noop)
+    /// until [`SeamsConfiguration::with_assets`] configures another backend.
     pub fn seams_configuration(&self, seams: SeamsBuilder) -> SeamsConfiguration {
         SeamsConfiguration::new(self.profile(), seams)
     }

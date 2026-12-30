@@ -1,7 +1,7 @@
 //! The Run Executor's own containment, which no Run Toolset seam can reach.
 //!
-//! The work phases contain an Asset attempt's panics, and Archive
-//! extraction and Archive Finalization their own, so work that escapes the
+//! [`BoundToolset`] contains Asset processing panics, and Archive extraction
+//! and Archive Finalization contain their own, so work that escapes the
 //! executor's traversal can only be injected below its interface. These
 //! scenarios pass the traversal a scripted work closure through the
 //! crate-private [`RunExecutor::execute_with_work`] instead of the Toolset's
