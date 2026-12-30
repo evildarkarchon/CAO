@@ -3,7 +3,8 @@
 //! Given the app directory, [`run_service`] wires a profile-backed Run
 //! Configuration Provider into the Optimization Run Service that serves a
 //! whole session. It holds no options-form rules: each run's Run Request is
-//! built by [`crate::run_request`], and carries all the run's intent.
+//! built by [`Options::run_request`](cao_profiles::Options::run_request), and
+//! carries all the run's intent.
 //!
 //! During each run's Preparing, the provider builds the production Run Toolset
 //! from the same profile read as the run's Routing Policy and from the run's
@@ -40,9 +41,9 @@ use crate::profile::{mesh_target, texture_profile};
 /// wired with the profile-backed Run Configuration Provider.
 ///
 /// One service serves every run of a session: the provider captures nothing
-/// per run, so each run's request, built by [`run_request`](crate::run_request),
-/// carries all its intent. Nothing is read from the profile now. Everything a
-/// run needs from the profile, including its Conversion Preference, is read
+/// per run, so each run's request, built by
+/// [`Options::run_request`](cao_profiles::Options::run_request), carries all
+/// its intent. Nothing is read from the profile now. Everything a run needs from the profile, including its Conversion Preference, is read
 /// once by the provider during that run's Preparing, so an edit made before the
 /// run starts is honoured. A request the profile's Profile Capabilities cannot
 /// honour still starts, and its Preparing fails with a Policy Conflict Run
@@ -254,14 +255,15 @@ mod tests {
 
     use super::*;
     use crate::device::join_single_threaded_apartment;
-    use crate::run_request::run_request;
     use crate::test_support::{app_dir, profile_options};
 
-    /// The Run Request `run_request` builds under the profile identity `profile`
-    /// from the options saved in the `settings.ini` of the profile
-    /// `saved_options_profile`, which need not be `profile`.
+    /// The Run Request `Options::run_request` builds under the profile
+    /// identity `profile` from the options saved in the `settings.ini` of the
+    /// profile `saved_options_profile`, which need not be `profile`.
     fn saved_request(app: &Path, saved_options_profile: &str, profile: &str) -> RunRequest {
-        run_request(profile, &profile_options(app, saved_options_profile), None).unwrap()
+        profile_options(app, saved_options_profile)
+            .run_request(profile, None)
+            .unwrap()
     }
 
     /// `ProfileConfigurationProvider::load` delegates Preparing profile reads

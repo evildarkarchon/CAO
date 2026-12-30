@@ -1,6 +1,6 @@
 [package]
 name = "cao-profiles"
-description = "CAO's profiles: the Qt 5.15 QSettings INI port, profile discovery and the options model."
+description = "CAO's profiles: QSettings-compatible INI files, profile discovery, options model, and pure Profile-to-Core projections."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,9 @@ workspace = true
 
 [dependencies]
 # Pure-Rust `cao-archive-rules` and `cao-core` so `cao-profiles` owns
-# Archive Rules, Profile Capabilities, and Selected Profile assembly without
-# pulling in `ba2` or C++ dependencies (ADR-0004).
+# Archive Rules, Profile Capabilities, Selected Profile assembly, Admission
+# Rules, and Run Request construction without pulling in `ba2` or C++
+# dependencies (ADR-0004).
 cao-archive-rules.workspace = true
 cao-core.workspace = true
 thiserror.workspace = true

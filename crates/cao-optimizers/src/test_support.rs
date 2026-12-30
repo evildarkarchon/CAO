@@ -12,8 +12,6 @@ use cao_core::run::{OptimizationRunResult, OptimizationRunService};
 use cao_profiles::{Options, Profiles};
 use directxtex::{CP_FLAGS_NONE, DDS_FLAGS_NONE, DXGI_FORMAT, ScratchImage};
 
-use crate::run_request::run_request;
-
 /// Serializes unit tests that start runs through `OptimizationRunService`:
 /// one run may be active per process, and libtest runs tests concurrently.
 pub(crate) fn serial() -> MutexGuard<'static, ()> {
@@ -29,7 +27,7 @@ pub(crate) fn start_and_wait(
     profile: &str,
     options: &Options,
 ) -> Arc<OptimizationRunResult> {
-    let request = run_request(profile, options, None).unwrap();
+    let request = options.run_request(profile, None).unwrap();
     service.start(request, None).unwrap().wait()
 }
 

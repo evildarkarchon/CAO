@@ -8,9 +8,6 @@
 //! - [`run_service`] builds the production Optimization Run Service for an
 //!   install directory, backed by its `profiles/` directory and
 //!   `bin/hkxcmd.exe`.
-//! - [`run_request`] validates the options form into a Run Request, returning
-//!   [`RunSetupError`] on invalid options; [`admission`] and [`WorkGroup`]
-//!   expose the same Admission Rules and work-group mapping to the UI.
 //! - [`application_log`] is the `log` facade's sink `cao-gui` installs: the
 //!   Application Log's HTML file, and the rows the Log tab shows (#470).
 
@@ -26,10 +23,8 @@ mod mesh_references;
 mod meshes;
 mod plugins;
 mod profile;
-mod run_request;
 #[cfg(test)]
 mod test_support;
 mod textures;
 
 pub use composition::run_service;
-pub use run_request::{RunSetupError, WorkGroup, admission, run_request};
