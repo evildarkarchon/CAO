@@ -1,10 +1,9 @@
 //! Native target adapters from a Profile's `profile.ini` settings.
 //!
 //! Pure-Rust Archive Rules, Profile Capabilities, and Selected Profile assembly
-//! live in `cao-profiles`. This module keeps only the native conversions to
-//! DirectXTex's `TextureProfile` (`DXGI_FORMAT`) and nifly's Mesh Target
-//! (`NifVersion`), so the texture and mesh implementations stay free of
-//! `cao-profiles` imports.
+//! live in `cao-profiles`. This module keeps only the native Texture Target
+//! (`DXGI_FORMAT`) and Mesh Target (`NifVersion`) mappings, so the texture and
+//! mesh implementations stay free of `cao-profiles` imports.
 
 use cao_profiles::{ClosedSet, ProfileSettings};
 use directxtex::DXGI_FORMAT;

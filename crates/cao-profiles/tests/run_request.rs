@@ -37,7 +37,7 @@ fn dry_run_textures() -> Options {
     }
 }
 
-/// Every work group, in canonical order.
+/// Every work group, in [`group_position`] order.
 const ALL_GROUPS: [WorkGroup; 5] = [
     WorkGroup::Textures,
     WorkGroup::Meshes,
@@ -46,7 +46,20 @@ const ALL_GROUPS: [WorkGroup; 5] = [
     WorkGroup::ArchiveCreation,
 ];
 
-/// Every Requested Work, in canonical enumeration order.
+/// The index of `group` in [`ALL_GROUPS`]. The match has no wildcard arm, so a
+/// new [`WorkGroup`] does not compile here until it is listed in
+/// [`ALL_GROUPS`] too.
+fn group_position(group: WorkGroup) -> usize {
+    match group {
+        WorkGroup::Textures => 0,
+        WorkGroup::Meshes => 1,
+        WorkGroup::Animations => 2,
+        WorkGroup::ArchiveExtraction => 3,
+        WorkGroup::ArchiveCreation => 4,
+    }
+}
+
+/// Every Requested Work, in [`work_position`] order.
 const ALL_WORK: [RequestedWork; 6] = [
     RequestedWork::NativeTextureOptimization,
     RequestedWork::StandardMeshOptimization,
@@ -55,6 +68,38 @@ const ALL_WORK: [RequestedWork; 6] = [
     RequestedWork::ArchiveExtraction,
     RequestedWork::ArchiveCreation,
 ];
+
+/// The index of `work` in [`ALL_WORK`]. The match has no wildcard arm, so a
+/// new [`RequestedWork`] does not compile here until it is listed in
+/// [`ALL_WORK`] too.
+fn work_position(work: RequestedWork) -> usize {
+    match work {
+        RequestedWork::NativeTextureOptimization => 0,
+        RequestedWork::StandardMeshOptimization => 1,
+        RequestedWork::TerrainMeshOptimization => 2,
+        RequestedWork::AnimationOptimization => 3,
+        RequestedWork::ArchiveExtraction => 4,
+        RequestedWork::ArchiveCreation => 5,
+    }
+}
+
+#[test]
+fn all_groups_and_all_work_list_every_variant_in_order() {
+    for (position, group) in ALL_GROUPS.into_iter().enumerate() {
+        assert_eq!(
+            group_position(group),
+            position,
+            "{group:?} is listed out of place"
+        );
+    }
+    for (position, work) in ALL_WORK.into_iter().enumerate() {
+        assert_eq!(
+            work_position(work),
+            position,
+            "{work:?} is listed out of place"
+        );
+    }
+}
 
 #[test]
 fn the_admission_of_several_mods_caps_the_mesh_level_at_necessary() {

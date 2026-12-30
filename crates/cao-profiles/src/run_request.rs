@@ -88,24 +88,6 @@ impl WorkGroup {
         Self::ArchiveCreation,
     ];
 
-    /// Whether `options` choose this group, so that a Run Request built from
-    /// them asks for its requested work.
-    fn chosen_by(self, options: &Options) -> bool {
-        match self {
-            Self::Textures => {
-                options.textures_necessary
-                    || options.textures_compress
-                    || options.textures_mipmaps
-                    || options.textures_resize_size
-                    || options.textures_resize_ratio
-            }
-            Self::Meshes => requests_mesh_work(options),
-            Self::Animations => options.animations_optimization,
-            Self::ArchiveExtraction => options.bsa_extract,
-            Self::ArchiveCreation => options.bsa_create,
-        }
-    }
-
     /// The Requested Work this group asks for when the options choose it.
     fn work(self) -> &'static [RequestedWork] {
         match self {
@@ -207,7 +189,7 @@ impl Options {
 
         let work: Vec<RequestedWork> = WorkGroup::ALL
             .into_iter()
-            .filter(|group| group.chosen_by(self))
+            .filter(|group| self.chooses(*group))
             .flat_map(|group| group.work().iter().copied())
             .collect();
         let mode = ExecutionMode::from_dry_run(self.dry_run);
@@ -216,6 +198,31 @@ impl Options {
         // request itself, so applying it here too changes nothing.
         let work = self.mode.admission(capabilities).admitted_work(&work);
         Ok(RunRequest::new(profile, mode, mod_selection, work).with_work_choices(work_choices))
+    }
+
+    /// Whether these options choose `group`, so that a Run Request built from
+    /// them asks for its requested work.
+    fn chooses(&self, group: WorkGroup) -> bool {
+        match group {
+            WorkGroup::Textures => {
+                self.textures_necessary
+                    || self.textures_compress
+                    || self.textures_mipmaps
+                    || self.textures_resize_size
+                    || self.textures_resize_ratio
+            }
+            WorkGroup::Meshes => self.requests_mesh_work(),
+            WorkGroup::Animations => self.animations_optimization,
+            WorkGroup::ArchiveExtraction => self.bsa_extract,
+            WorkGroup::ArchiveCreation => self.bsa_create,
+        }
+    }
+
+    /// Whether these options ask for Mesh work: a level above 0, or resaving,
+    /// which is independent of the level, so resaving alone at level 0 still
+    /// asks for it.
+    fn requests_mesh_work(&self) -> bool {
+        self.meshes_optimization_level > 0 || self.meshes_resave
     }
 }
 
@@ -270,13 +277,6 @@ fn work_choices(options: &Options) -> Result<WorkChoices, WorkChoiceError> {
             merge_textures: options.bsa_merge_textures,
         },
     })
-}
-
-/// Whether the options ask for Mesh work: a level above 0, or resaving, which
-/// is independent of the level, so resaving alone at level 0 still asks for
-/// it.
-fn requests_mesh_work(options: &Options) -> bool {
-    options.meshes_optimization_level > 0 || options.meshes_resave
 }
 
 #[cfg(test)]
