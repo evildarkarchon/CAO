@@ -1,12 +1,10 @@
-//! Native pins that keep an Archive source stable while pathname-based
-//! Archive I/O runs, then clean up only that file object.
+//! Native pins that keep an Archive source or Loading Plugin stable while
+//! pathname-based Archive I/O runs, then clean up only the pinned file object.
 //!
-//! Ported from `src/Run/NativeFilePins.cpp`'s `SourceFilePin` and
-//! `backupExtractedArchive`. The archive reader opens its Archive by path, so
-//! the pin denies writes, renames and deletes of the source and of every
-//! ancestor directory for as long as that reading lasts. Cleanup then
-//! reopens the path and acts only if it still names the very file object
-//! that was pinned, unchanged.
+//! Archive extraction and creation open files by path, so the pin denies
+//! writes, renames and deletes of the source and of every ancestor directory
+//! for as long as that work lasts. Cleanup then reopens the path and acts
+//! only if it still names the exact file object that was pinned, unchanged.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -19,7 +17,7 @@ use cao_winfs::{Access, FileFacts, Open, RenameMode, Share, delete_by_handle, re
 /// Why a source could not be pinned or cleaned up. Nothing has been mutated
 /// when one is returned: a cleanup either happens whole or not at all.
 #[derive(Debug, thiserror::Error)]
-pub enum SourcePinError {
+pub(crate) enum SourcePinError {
     /// The pinned source or plugin is not strictly inside its Mod Root.
     #[error("A pinned file is outside its Mod Root.")]
     OutsideModRoot,
@@ -63,7 +61,7 @@ impl SourcePinError {
 /// write, rename or delete the source, plus a pin on each ancestor directory
 /// from the volume root down, so no parent can be swapped for a junction
 /// either. Dropping it releases everything.
-pub struct SourceFilePin {
+pub(crate) struct SourceFilePin {
     source: PathBuf,
     /// The ancestor pins, from the volume root to the source's parent. They
     /// stay live through cleanup, so a parent cannot be substituted while the
@@ -78,7 +76,8 @@ pub struct SourceFilePin {
 impl SourceFilePin {
     /// Pins the ordinary file `source` inside `mod_root`, and its directory chain.
     ///
-    /// Both paths are made absolute and lexically normal first, as C++ did.
+    /// Both paths are resolved to absolute, lexically normal form first so
+    /// containment and ancestor pinning work against one stable prefix.
     ///
     /// # Errors
     /// [`SourcePinError::OutsideModRoot`] for a source not strictly inside
@@ -86,7 +85,7 @@ impl SourceFilePin {
     /// [`SourcePinError::NotOrdinaryFile`] when a link stands in the way; and
     /// [`SourcePinError::Io`] when an open or query fails, including a
     /// sharing violation with a handle that already writes the source.
-    pub fn new(source: &Path, mod_root: &Path) -> Result<Self, SourcePinError> {
+    pub(crate) fn new(source: &Path, mod_root: &Path) -> Result<Self, SourcePinError> {
         let mut directories = SourceDirectoryPins::default();
         let mut pin = Self::with_shared_directories(source, mod_root, &mut directories)?;
         pin._directories = directories.handles.into_values().collect();
@@ -94,16 +93,15 @@ impl SourceFilePin {
     }
 
     /// Pins `source` as [`Self::new`] does, but keeps its directory chain in
-    /// `directories`, reusing any directory already pinned there, as C++
-    /// `SourceFilePin::sharedDirectoryPins` let one output's sources share
-    /// ancestor handles.
+    /// `directories`, reusing any directory already pinned there so one output
+    /// Archive's sources share ancestor handles.
     ///
     /// The returned pin owns no directory handle: keep `directories` alive
     /// until its cleanup ends.
     ///
     /// # Errors
     /// As [`Self::new`].
-    pub fn with_shared_directories(
+    pub(crate) fn with_shared_directories(
         source: &Path,
         mod_root: &Path,
         directories: &mut SourceDirectoryPins,
@@ -129,13 +127,13 @@ impl SourceFilePin {
     }
 
     /// The absolute source path the pin holds.
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.source
     }
 
-    /// Releases the read pin so a delete-capable handle can be opened, as a
-    /// replacement test does. The directory pins stay live.
-    pub fn release_for_cleanup(&mut self) {
+    /// Releases the read pin so a delete-capable handle can be opened without
+    /// holding the read handle. The directory pins stay live.
+    pub(crate) fn release_for_cleanup(&mut self) {
         self.pinned = None;
     }
 
@@ -149,7 +147,7 @@ impl SourceFilePin {
     /// [`SourcePinError::Changed`] for a replaced or modified source, and
     /// [`SourcePinError::Io`] when Windows refuses the delete, for example
     /// because another handle or a memory map still holds the file.
-    pub fn remove_if_unchanged(&mut self) -> Result<(), SourcePinError> {
+    pub(crate) fn remove_if_unchanged(&mut self) -> Result<(), SourcePinError> {
         let candidate = self.open_for_cleanup()?;
         delete_by_handle(&candidate).map_err(SourcePinError::io(
             "A source file could not be removed",
@@ -169,7 +167,7 @@ impl SourceFilePin {
     /// [`SourcePinError::Changed`] for a replaced or modified source, and
     /// [`SourcePinError::Io`] when a rename fails for any reason but an
     /// occupied name.
-    pub fn backup_if_unchanged(&mut self) -> Result<PathBuf, SourcePinError> {
+    pub(crate) fn backup_if_unchanged(&mut self) -> Result<PathBuf, SourcePinError> {
         let candidate = self.open_for_cleanup()?;
         let mut name = OsString::from(self.source.as_os_str());
         loop {
@@ -197,7 +195,7 @@ impl SourceFilePin {
     /// [`SourcePinError::Changed`] when the path no longer names the pinned,
     /// unchanged source, since a replacement is not recovery material for the
     /// bytes already extracted; [`SourcePinError::Io`] when it cannot be opened.
-    pub fn pin_unchanged_for_recovery(&mut self) -> Result<(), SourcePinError> {
+    pub(crate) fn pin_unchanged_for_recovery(&mut self) -> Result<(), SourcePinError> {
         let candidate = Open::new(Access::READ, Share::READ)
             .open(&self.source)
             .map_err(SourcePinError::io(
@@ -260,18 +258,18 @@ fn inspect_source(file: &File, source: &Path) -> Result<FileFacts, SourcePinErro
 ///
 /// Dropping it releases every directory it pinned.
 #[derive(Default)]
-pub struct SourceDirectoryPins {
+pub(crate) struct SourceDirectoryPins {
     handles: BTreeMap<PathBuf, File>,
 }
 
 /// Keeps one ordinary Loading Plugin entry usable until its Archive's source
-/// cleanup ends (C++ `LoadingPluginPin`).
+/// cleanup ends.
 ///
 /// Packed sources are deleted only because the new Archive loads through this
 /// plugin, so the plugin must not disappear, or become a link a later
 /// retarget could unload, before the last source is gone. Its directory chain
 /// shares only reading, and its entry is held without write or delete sharing.
-pub struct LoadingPluginPin {
+pub(crate) struct LoadingPluginPin {
     _directories: BTreeMap<PathBuf, File>,
     _entry: File,
 }
@@ -284,7 +282,7 @@ impl LoadingPluginPin {
     /// empty file: an attribute-only write can retarget a symlink despite
     /// sharing locks, while a nonempty ordinary file cannot become one without
     /// a write this pin excludes. Otherwise as [`SourceFilePin::new`].
-    pub fn new(plugin: &Path, mod_root: &Path) -> Result<Self, SourcePinError> {
+    pub(crate) fn new(plugin: &Path, mod_root: &Path) -> Result<Self, SourcePinError> {
         let plugin = absolute_normal(plugin)?;
         let root = absolute_normal(mod_root)?;
         let mut directories = BTreeMap::new();
@@ -306,9 +304,9 @@ impl LoadingPluginPin {
     }
 }
 
-/// `path` made absolute and lexically normal, as C++ `absolute(...)
-/// .lexically_normal()` did; Windows' full-path resolution does both.
-pub(crate) fn absolute_normal(path: &Path) -> Result<PathBuf, SourcePinError> {
+/// Resolves `path` to an absolute, lexically normal path via Windows'
+/// full-path resolution.
+fn absolute_normal(path: &Path) -> Result<PathBuf, SourcePinError> {
     std::path::absolute(path).map_err(SourcePinError::io("Could not resolve", path))
 }
 
@@ -320,10 +318,12 @@ pub(crate) fn absolute_normal(path: &Path) -> Result<PathBuf, SourcePinError> {
 /// Each pin is opened before the next child, from a root that cannot be
 /// renamed down: checking only the final parent could still follow an earlier
 /// junction. Directory read access makes the withheld delete sharing actually
-/// stop a parent rename. `share` is what the pins let other handles do:
-/// sources share reading and writing; a Loading Plugin and a Dummy Plugin
-/// being removed share only reading, as C++ did.
-pub(crate) fn pin_directories(
+/// stop a parent rename. `share` controls what other handles may do on each
+/// pinned ancestor: Archive sources share reading and writing so sibling files
+/// inside the Mod Root can still be created or removed, whereas a Loading
+/// Plugin shares only reading so no handle can mutate its directory chain
+/// while packed sources are deleted.
+fn pin_directories(
     path: &Path,
     root: &Path,
     share: Share,
@@ -362,4 +362,83 @@ pub(crate) fn pin_directories(
         pins.insert(directory.to_path_buf(), pin);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::SourceCleanup;
+
+    /// A fresh canonical Mod Root under the system temporary directory,
+    /// removed again when dropped.
+    struct ScratchRoot(PathBuf);
+
+    impl ScratchRoot {
+        fn new(name: &str) -> Self {
+            let directory = std::env::temp_dir()
+                .join("cao-core-unit")
+                .join(format!("{name}-{}", std::process::id()));
+            // A missing directory is the expected case; anything else surfaces in create_dir_all.
+            let _ = std::fs::remove_dir_all(&directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            Self(cao_winfs::canonical(&directory).unwrap())
+        }
+    }
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            // Best effort: a leftover is removed by the next run's `new`.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Once a pinned source is released for cleanup, moved aside, and replaced
+    /// at its original path, neither cleanup nor the recovery pin touches the
+    /// replacement or the displaced original, and the extracted destination
+    /// stays intact with no backup created.
+    #[test]
+    fn a_replaced_source_is_not_cleaned() {
+        for cleanup in [SourceCleanup::Backup, SourceCleanup::Remove] {
+            // Declared before `pin` so directory pins release before cleanup on drop.
+            let root = ScratchRoot::new(&format!("replaced-source-{cleanup:?}"));
+            let source = root.0.join("assets.bsa");
+            let displaced = root.0.join("earlier.bsa");
+            let extracted = root.0.join("textures").join("fixture.dds");
+            std::fs::write(&source, b"original archive bytes").unwrap();
+
+            let mut pin = SourceFilePin::new(&source, &root.0).unwrap();
+            std::fs::create_dir_all(extracted.parent().unwrap()).unwrap();
+            std::fs::write(&extracted, b"extracted bytes").unwrap();
+
+            pin.release_for_cleanup();
+            std::fs::rename(&source, &displaced).unwrap();
+            std::fs::write(&source, b"replacement archive bytes").unwrap();
+
+            let cleaned = match cleanup {
+                SourceCleanup::Remove => pin.remove_if_unchanged(),
+                SourceCleanup::Backup => pin.backup_if_unchanged().map(|_| ()),
+            };
+            assert!(
+                matches!(cleaned, Err(SourcePinError::Changed(ref path)) if path == pin.path()),
+                "{cleanup:?}: expected SourcePinError::Changed, got {cleaned:?}"
+            );
+            let recovery = pin.pin_unchanged_for_recovery();
+            assert!(
+                matches!(recovery, Err(SourcePinError::Changed(ref path)) if path == pin.path()),
+                "{cleanup:?}: expected SourcePinError::Changed, got {recovery:?}"
+            );
+            drop(pin);
+
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                b"replacement archive bytes"
+            );
+            assert_eq!(
+                std::fs::read(&displaced).unwrap(),
+                b"original archive bytes"
+            );
+            assert!(!root.0.join("assets.bsa.bak").exists());
+            assert_eq!(std::fs::read(&extracted).unwrap(), b"extracted bytes");
+        }
+    }
 }

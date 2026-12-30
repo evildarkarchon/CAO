@@ -6,11 +6,17 @@ does not inspect or mutate staging. The recovery entry point does not create sta
 integrated Optimization Run uses the same Temporary Ownership scope for recovery and production.
 Windows is the supported target; Wine runs the same Windows executable and ownership protocol.
 
-`TemporaryArtifactRegistry` owns a recovery/production scope, or borrows the run's existing scope.
-Apply preparation recovers selected Mod Roots before traversal, and the scope retains ownership
-locks through the terminal cleanup pass. The production adapter supplies the actual selected
-Mod Root, including each immediate child in Several Mods mode. Standalone Asset calls can treat
-the Asset's parent as their Mod Root. Dry Run does not create, recover, or clean staging.
+Temporary Ownership lives inside `cao-core`'s crate-private `run::staging` module
+(`TemporaryArtifactRegistry`, organized with private `publication` and `recovery` submodules; see
+ADR-0007). `is_staging_name` is `cao-core::run`'s sole public staging export, used by
+`cao-optimizers`'s Headpart Mesh discovery to skip the reserved namespace. Apply preparation
+recovers or verifies each selected canonical Mod Root before traversal, caches each prepared Mod
+Root (its live root directory pin, `FileIdentity`, and lazy volume identity) inside the registry,
+and retains ownership locks through the terminal Safety Cleanup pass. Subsequent staging and
+publication calls for a prepared Mod Root reuse that cached root pin without repeating Win32
+canonicalization or recovery directory scans, while still failing closed without adopting an
+existing directory if `.cao-staging` appears mid-run before first staging. Dry Run does not
+create, recover, or clean staging.
 
 Each Mod Root reserves `.cao-staging`. Other names beginning with `.cao-staging`, compared using
 ASCII case-insensitive matching, are unknown staging-like entries: Apply fails with their path
@@ -28,8 +34,9 @@ Recovery never unlinks or replaces either control file or the reserved directory
 run cannot acquire a new lock identity while an earlier run still owns the old one.
 
 The writer emits v3 manifests; recovery also accepts existing v1 and v2 manifests. All are UTF-8,
-bounded to 8 MiB and 100,000 registrations. Whitespace separates fields;
-strings use C++ `std::quoted` double-quote/backslash escaping. All string fields must be quoted.
+bounded to 8 MiB and 100,000 registrations. ASCII whitespace (including vertical tab `0x0B` and
+form feed `0x0C`) separates fields; strings use double-quote/backslash escaping (`\` escapes the
+next byte). All string fields must be quoted.
 The grammar is:
 
 ```text
@@ -73,9 +80,13 @@ is reported. Recovery can discard a partial scratch file
 only after validating the authoritative v2 or v3 manifest and the owned tree. A v1 manifest does
 not authorize this extra control file.
 
-Durable producers write and validate bytes at a move-only `PublicationReceipt` path. Texture
-(`.dds`), Mesh (`.nif`, `.btr`, `.bto`), and Animation (`.hkx`) publish from sibling staging with
-`Replace`, bound to the destination selected at staging. A Texture conversion is the exception:
+Durable producers write staged bytes exclusively through crate-private `PublicationReceipt` write
+primitives (`open_for_write`, `write_all`, and `write_buffered`, verifying an ordinary,
+single-link, empty staged file without following reparse points and closing the handle before
+publication or abandonment; see ADR-0006), with subprocess-based Animation conversion
+(`hkxcmd.exe`) as the sole raw-path exception. Texture (`.dds`), Mesh (`.nif`, `.btr`, `.bto`),
+and Animation (`.hkx`) publish from sibling staging with `Replace`, bound to the destination
+selected at staging. A Texture conversion is the exception:
 its DDS output is a different file from its source, so it never replaces. When a file already
 stands at that destination the attempt completes without staging or touching either file, and
 otherwise it publishes with `NoReplace`. Archive extraction writes entry bytes in
@@ -86,24 +97,35 @@ plugin is staged and published separately with `NoReplace` after the Archive, un
 planned dummy is already present.
 
 An Asset producer captures its destination, and a Texture conversion pins its source, before the
-backend loads anything and before anything is staged. A failure there changes nothing, so the
-attempt is contained and safe to continue. A destination or source that is a link or has more than
-one hard link is never replaced: renaming output over a hard link would leave its other names on
-the old bytes, and a hardlink-deploying mod manager makes every file it deploys one. Its attempt is
-`Ineligible`, and Dry Run reports the same result by reading the same facts without capturing.
-From staging onward only a path lookup failure, which precedes any manifest change, is safe to
-continue; any other staging failure stops the run.
+backend loads anything and before anything is staged. Capture reuses the cached Mod Root pin when
+the root was prepared, pinning only strict subdirectories beneath it while snapshotting the leaf.
+A failure there changes nothing, so the attempt is contained and safe to continue. A destination
+or source that is a link or has more than one hard link is never replaced: renaming output over a
+hard link would leave its other names on the old bytes, and a hardlink-deploying mod manager makes
+every file it deploys one. Its attempt is `Ineligible`, and Dry Run reports the same result by
+reading the same facts without capturing. Asset staging validates the canonical lowercase sibling
+extension (`.dds`, `.nif`, `.btr`, `.bto`, `.hkx`), destination confinement, and unchanged leaf
+metadata before claiming `.cao-staging`, then pins missing ordinary ancestors directly into the
+area's parent pins in one walk, verifies parent identity and same-volume confinement (comparing
+`FileIdentity::same_volume` when full/fallback file-ID kinds match and falling back to a lazily
+cached volume GUID path only when they differ), and immediately releases any unneeded parent pins
+if staging fails before registration. From staging onward only a path lookup failure, which
+precedes any manifest change, is safe to continue; any other staging failure stops the run.
 
-The receipt's single publication attempt revalidates an absolute destination beneath its canonical
-Mod Root, outside reserved staging, on the same volume, through an ordinary parent. It flushes
-staged bytes before a native same-volume publication with no copy fallback; `NoReplace` also
-rejects a leaf occupied after preflight. Publication consumes the receipt even on failure, and it
-never throws: it is declared `noexcept`, and a failure while building the error detail returns the
-state reached so far with an empty detail, so no producer needs defensive handling around it. The
-native destination mutation precedes the snapshot that releases the temporary registration.
-Generic `commit` retains only non-durable registrations; it cannot release a durable claim even
-after a separate move. Registrations identify deletion candidates by their temporary paths:
-source Assets, committed destinations, backups, and retained evidence are never registered.
+The receipt's single publication attempt flushes staged bytes before a native same-volume rename
+with no copy fallback; `NoReplace` also rejects a leaf occupied after preflight. For Asset
+receipts, publication confirms the destination matches the intended path (`same_artifact_path`),
+requires the destination's parent to match the staged canonical parent exactly while reusing the
+live root or parent pin already held in the registry (verifying its `FileIdentity` matches the
+staged parent without reopening the ancestor chain), and rechecks the full destination leaf
+snapshot before renaming. For Archive receipts whose destinations are chosen
+at publication, publication revalidates confinement, ambiguous Windows names, and ordinary
+non-linked parents while pinning strict subdirectories beneath the cached root pin. `publish`
+consumes the receipt even on failure and always returns a `PublicationResult` with the state
+reached and any error detail, so a Committed Mutation is never hidden behind a failed release. The
+native destination mutation precedes the snapshot that releases the temporary registration. Only
+durable temporary paths created under Temporary Ownership are registered: source Assets, committed
+destinations, backups, and retained evidence are never registered.
 
 The receipt returns one of three states, which also describe the crash windows:
 
@@ -149,13 +171,15 @@ precedence independently of the receipt state.
 
 Bootstrap claims only a newly created reserved directory. The initial complete manifest is
 published before any run child or staged Asset or Archive bytes are created. A bootstrap that
-fails before that initial ownership proof is published removes what it created: its scratch
-snapshot, its `owner.lock` and the reserved directory, each only while it is still the ordinary
-entry bootstrap made, and the directory only if empty. A bootstrap interrupted in that window
-leaves only `owner.lock` and perhaps the scratch snapshot. Preparation preserves them, and its
-`StagingOwnershipUnverified` failure says that this state means a run stopped before staging
-anything. Existing empty directories, incomplete initial manifests, and other unproven collisions
-are never silently adopted. No Asset mutation has begun in that bootstrap window.
+fails before that initial ownership proof is published rolls back any pins, locks, and newly added
+prepared-root cache entry created by that attempt (keeping a root pin established earlier by
+Preparing) and removes what it created: its scratch snapshot, its `owner.lock` and the reserved
+directory, each only while it is still the ordinary entry bootstrap made, and the directory only
+if empty. A bootstrap interrupted in that window leaves only `owner.lock` and perhaps the scratch
+snapshot. Preparation preserves them, and its `StagingOwnershipUnverified` failure says that this
+state means a run stopped before staging anything. Existing empty directories, incomplete initial
+manifests, and other unproven collisions are never silently adopted. No Asset mutation has begun
+in that bootstrap window.
 
 Recovery acquires the OS lock, pins the manifest against Windows writes/replacement while
 reading it, validates root and run-child identity, checks the entire control tree, and pins every

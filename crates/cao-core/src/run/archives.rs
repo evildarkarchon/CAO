@@ -23,10 +23,9 @@ use cao_winfs::{
 };
 
 use crate::execution::MutationState;
-use crate::run::artifacts::reserved_device_name;
 use crate::run::capacity::{CapacityCheck, ExtractionCapacityVerdict};
 use crate::run::source_pin::SourceFilePin;
-use crate::run::staging::{has_staging_component, pin_directory};
+use crate::run::staging::{has_staging_component, pin_directory, reserved_device_name};
 use crate::run::{
     ArchiveEntry, ArchivePrecedence, ArchiveReader, ArchiveSeams, CancellationToken,
     PublicationPolicy, PublicationReceipt, RunDiagnostic, RunFailure, RunFailureCode, RunPhase,

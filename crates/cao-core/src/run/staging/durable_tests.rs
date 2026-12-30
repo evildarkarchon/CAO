@@ -1,36 +1,35 @@
-//! C++ `DurableStagingTests`, ported against [`TemporaryArtifactRegistry`] and
-//! real temporary directories: the producer half (#491) and the recovery of
-//! leftover staging (#492). C++ `StagingRecovery::recover` is
-//! [`TemporaryArtifactRegistry::prepare_root`] here, which recovers as it
-//! prepares a Mod Root.
+//! Durable staging protocol and crash-recovery tests over
+//! [`TemporaryArtifactRegistry`] and real temporary directories: staged
+//! publication (#491), ownership manifests, parent pinning, Safety Cleanup,
+//! and recovery of leftover staging via [`TemporaryArtifactRegistry::prepare_root`]
+//! (#492).
 //!
-//! Three crash scenarios run a real producer in a child process (this test
+//! Four crash scenarios run a real producer in a child process (this test
 //! binary, re-entered through `CAO_STAGING_CHILD`), kill it between
 //! publication steps, and recover what it left.
-
-mod common;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cao_core::execution::MutationState;
-use cao_core::run::{
+use cao_winfs::{Access, Open, OwnerLock, Share, canonical};
+
+use super::test_support::{ScratchRoot, junction, renaming_denied, snapshot_tree};
+use crate::execution::MutationState;
+use crate::run::{
     CancellationToken, PublicationPolicy, PublicationReceipt, PublicationState, RunFailure,
     RunFailureCode, StagingError, TemporaryArtifactRegistry, create_run_id,
 };
-use cao_winfs::{Access, Open, OwnerLock, Share};
-use common::{canonical, scratch_dir};
 
 /// A fresh registry with its own Run ID.
 fn registry() -> TemporaryArtifactRegistry {
     TemporaryArtifactRegistry::new(create_run_id())
 }
 
-/// A fresh, canonical Mod Root.
-fn mod_root(name: &str) -> PathBuf {
-    canonical(&scratch_dir(&format!("durable-staging/{name}")))
+/// A fresh, canonical Mod Root removed when dropped.
+fn mod_root(name: &str) -> ScratchRoot {
+    ScratchRoot::new(&format!("durable-staging-{name}"))
 }
 
 fn read(path: &Path) -> String {
@@ -48,21 +47,6 @@ fn manifest(root: &Path) -> String {
 /// The receipt's staged path, while its registry lives.
 fn staged(receipt: &PublicationReceipt) -> PathBuf {
     receipt.path().unwrap().to_path_buf()
-}
-
-/// Whether renaming `directory` is refused, restoring it if it was not.
-fn renaming_denied(directory: &Path) -> bool {
-    let shifted = directory.with_file_name(format!(
-        "{}-shifted",
-        directory.file_name().unwrap().to_string_lossy()
-    ));
-    match std::fs::rename(directory, &shifted) {
-        Ok(()) => {
-            std::fs::rename(&shifted, directory).unwrap();
-            false
-        }
-        Err(_) => true,
-    }
 }
 
 /// Recovers `root` with a fresh registry, which is then dropped, returning
@@ -755,8 +739,8 @@ fn asset_publication_rejects_a_changed_destination() {
 }
 
 /// Archive publication rejects destinations outside the Mod Root, inside the
-/// reserved namespace, relative, or naming a DOS device (deviation 15 trims
-/// trailing spaces from the device stem).
+/// reserved namespace, relative, or naming a DOS device (including stems with
+/// trailing spaces).
 #[test]
 fn archive_publication_rejects_unsafe_destinations() {
     let root = mod_root("unsafe-destinations");
@@ -800,7 +784,7 @@ fn archive_publication_rejects_a_linked_parent() {
     let root = mod_root("linked-parent");
     let outside = mod_root("linked-parent-outside");
     let linked = root.join("linked");
-    common::junction(&linked, &outside);
+    junction(&linked, &outside);
     let mut registry = registry();
     let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
     let temporary = staged(&receipt);
@@ -816,7 +800,7 @@ fn archive_publication_rejects_a_linked_parent() {
 }
 
 /// A staged Asset's parent stays pinned, so it cannot be replaced before
-/// publication; C++ skipped its rejection branch on such file systems too.
+/// publication.
 #[test]
 fn an_asset_parent_cannot_be_replaced_after_staging() {
     let root = mod_root("replaced-parent");
@@ -992,7 +976,7 @@ fn an_unknown_staging_like_name_fails_closed() {
         std::fs::write(staged(&receipt), "partial").unwrap();
     }
     std::fs::create_dir(&unknown).unwrap();
-    let before = common::snapshot_tree(&root);
+    let before = snapshot_tree(&root);
     let failure = recover(&root).expect("an unowned staging-like name fails closed");
     assert_eq!(failure.code, RunFailureCode::StagingOwnershipUnverified);
     assert_eq!(failure.path, unknown);
@@ -1001,7 +985,7 @@ fn an_unknown_staging_like_name_fails_closed() {
         "{}",
         failure.detail
     );
-    assert_eq!(common::snapshot_tree(&root), before);
+    assert_eq!(snapshot_tree(&root), before);
 }
 
 /// Arbitrary extracted Archive bytes remain recoverable after their producer
@@ -1391,6 +1375,15 @@ impl Drop for CrashChild {
     }
 }
 
+/// The exact `libtest` filter for [`staging_crash_child`]. Unit test names
+/// omit the crate prefix that `module_path!()` includes.
+fn crash_child_test_name() -> String {
+    let module = module_path!()
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap_or(module_path!());
+    format!("{module}::staging_crash_child")
+}
+
 /// Starts this test binary as a producer and waits, at most 30 seconds, for
 /// its report. The report and the child's output sit beside the Mod Root,
 /// never inside it.
@@ -1400,9 +1393,10 @@ fn crash_child(mode: &str, root: &Path) -> (CrashChild, String) {
     // Leftovers from an earlier run would satisfy the wait below; absence is fine.
     let _ = std::fs::remove_file(&report);
     let log = File::create(&output).unwrap();
+    let test_name = crash_child_test_name();
     let mut child = CrashChild(
         Command::new(std::env::current_exe().unwrap())
-            .args(["staging_crash_child", "--exact", "--test-threads=1"])
+            .args([test_name.as_str(), "--exact", "--test-threads=1"])
             .env("CAO_STAGING_CHILD", mode)
             .env("CAO_STAGING_ROOT", root)
             .env("CAO_STAGING_REPORT", &report)
@@ -1548,7 +1542,7 @@ fn a_bootstrap_that_fails_before_its_first_manifest_leaves_nothing() {
     // "b" and an unpaired surrogate: a legal NTFS name with no UTF-8 form.
     let root = parent.join(std::ffi::OsString::from_wide(&[0x62, 0xD800]));
     std::fs::create_dir(&root).unwrap();
-    let root = canonical(&root);
+    let root = canonical(&root).unwrap();
     let mut registry = registry();
 
     for attempt in ["first", "second"] {
@@ -1567,6 +1561,6 @@ fn a_bootstrap_that_fails_before_its_first_manifest_leaves_nothing() {
     assert!(recover(&root).is_none());
     assert!(std::fs::read_dir(&root).unwrap().next().is_none());
     // Tools that convert names through UTF-8, such as Git's tar and rm,
-    // cannot address this name, so it is not left in target/tmp for them.
+    // cannot address this name, so it is removed before leaving the test.
     std::fs::remove_dir(&root).unwrap();
 }
