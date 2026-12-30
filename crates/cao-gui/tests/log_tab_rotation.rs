@@ -33,7 +33,7 @@ fn the_log_tab_keeps_the_rows_from_before_the_log_file_rotated() {
     let (app, _desktop) = open_with_log(&app_dir, Arc::clone(&log));
     pump();
 
-    // Well past one file's worth, so the live file rolls at least once.
+    // Well past two files' worth, so the live file rolls at least twice.
     let filler = "x".repeat(1_000);
     let records = 2 * ApplicationLog::MAX_FILE_SIZE as usize / filler.len();
     for n in 0..records {
@@ -43,8 +43,12 @@ fn the_log_tab_keeps_the_rows_from_before_the_log_file_rotated() {
 
     let live = log.current_path();
     let stem = live.file_stem().unwrap().to_str().unwrap();
-    assert!(live.with_file_name(format!("{stem}.1.html")).exists());
+    let first_chunk = live.with_file_name(format!("{stem}.1.html"));
+    let second_chunk = live.with_file_name(format!("{stem}.2.html"));
+    assert!(read(&first_chunk).contains("a startup record"));
+    assert!(!read(&second_chunk).contains("a startup record"));
     assert!(!read(&live).contains("a startup record"));
+    assert!(read(&live).contains(&format!("record {} ", records - 1)));
 
     let shown = rows(&app);
     assert_eq!(shown.len(), 1 + records);
