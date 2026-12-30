@@ -20,7 +20,7 @@ use crate::error::ArchiveError;
 ///
 /// - Files are compressed when `compress` is set, except in an Incompressible
 ///   Archive, and always in an FO4 DX10 Textures BA2. In a BSA, a file is only
-///   compressed where that stores it in fewer bytes.
+///   compressed where that stores it in fewer bytes; see [`smaller_stored`].
 /// - Each file is keyed by its path relative to `root`, with backslashes; `ba2`
 ///   stores names lowercase.
 /// - TES5 and SSE write BSA v104 and v105 with directory and file strings, plus
@@ -52,7 +52,8 @@ use crate::error::ArchiveError;
 /// - [`ArchiveError::ArchiveTooLarge`] when a BSA would not fit its 32-bit
 ///   sizes and offsets. BA2s have 64-bit offsets and no such limit.
 /// - [`ArchiveError::ArchiveOverSizeCap`] when a BSA would pass its game's size
-///   cap, which planning never lets happen. Nothing is written.
+///   cap, which planning never lets happen; see [`check_size_cap`]. Nothing is
+///   written.
 pub fn write_archive(
     compress: bool,
     data: &ArchiveData,

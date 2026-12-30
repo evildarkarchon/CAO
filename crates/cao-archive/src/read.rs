@@ -30,8 +30,8 @@ pub struct ArchivedAsset {
     /// are. Every byte decodes, so no name makes the Archive unreadable;
     /// [`ReadArchive::extract`] finds the entry again by its stored bytes.
     pub name: String,
-    /// The bytes it extracts to: the decompressed size, plus the 148-byte
-    /// rebuilt DDS header (`DX10_HEADER_LEN`) for a DX10 texture.
+    /// The bytes it extracts to: the decompressed size, plus
+    /// [`DX10_HEADER_LEN`] for a DX10 texture.
     pub size: u64,
     /// Whether its data is stored compressed (for FO4: every chunk is).
     pub compressed: bool,

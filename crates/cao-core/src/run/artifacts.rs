@@ -1015,6 +1015,36 @@ mod tests {
         canonical(&scratch_dir(name)).unwrap()
     }
 
+    fn create_junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    /// Asserts that `open_for_write`, `write_all`, and `write_buffered` all
+    /// reject `receipt` with an error matching `check`, and that
+    /// `write_buffered` never invokes its closure.
+    fn assert_staged_writes_rejected(receipt: &PublicationReceipt, check: impl Fn(&StagingError)) {
+        check(&receipt.open_for_write().unwrap_err());
+        check(&receipt.write_all(b"rejected").unwrap_err());
+        let mut invoked = false;
+        let buffered_error = receipt
+            .write_buffered::<()>(|_| {
+                invoked = true;
+                Ok(())
+            })
+            .unwrap_err();
+        check(&buffered_error);
+        assert!(
+            !invoked,
+            "write_buffered must reject an unsafe staged file before invoking its closure"
+        );
+    }
+
     #[test]
     fn write_all_writes_exact_bytes_and_closes_handle_for_publish_and_abandon() {
         let root = canonical_mod_root("write-all-happy");
@@ -1126,193 +1156,58 @@ mod tests {
     }
 
     #[test]
-    fn write_buffered_rejects_unsafe_staged_files_before_invoking_closure() {
-        let root = canonical_mod_root("write-buffered-unsafe");
-        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
-
-        // Non-empty staged file.
-        let non_empty = registry.stage_archive_file_for_publication(&root).unwrap();
-        let non_empty_path = non_empty.path().unwrap().to_path_buf();
-        std::fs::write(&non_empty_path, b"existing").unwrap();
-        let mut called = false;
-        assert!(matches!(
-            non_empty.write_buffered::<()>(|_| {
-                called = true;
-                Ok(())
-            }),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(!called);
-        assert_eq!(std::fs::read(&non_empty_path).unwrap(), b"existing");
-
-        // Hard-linked staged file.
-        let hard_linked = registry.stage_archive_file_for_publication(&root).unwrap();
-        let hard_linked_path = hard_linked.path().unwrap().to_path_buf();
-        let alias = root.join("buffered-hard-link-alias");
-        std::fs::hard_link(&hard_linked_path, &alias).unwrap();
-        assert!(matches!(
-            hard_linked.write_buffered::<()>(|_| {
-                called = true;
-                Ok(())
-            }),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(!called);
-        std::fs::remove_file(&alias).unwrap();
-
-        // Directory junction replacing the staged file.
-        let junction_target = root.join("buffered-junction-target");
-        std::fs::create_dir(&junction_target).unwrap();
-        let junctioned = registry.stage_archive_file_for_publication(&root).unwrap();
-        let junctioned_path = junctioned.path().unwrap().to_path_buf();
-        std::fs::remove_file(&junctioned_path).unwrap();
-        let made = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&junctioned_path)
-            .arg(&junction_target)
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
-        assert!(matches!(
-            junctioned.write_buffered::<()>(|_| {
-                called = true;
-                Ok(())
-            }),
-            Err(StagingError::Io { .. } | StagingError::Invalid(_))
-        ));
-        assert!(!called);
-        assert!(
-            std::fs::read_dir(&junction_target)
-                .unwrap()
-                .next()
-                .is_none()
-        );
-        std::fs::remove_dir(&junctioned_path).unwrap();
-
-        // Exclusively locked staged file.
-        let locked = registry.stage_archive_file_for_publication(&root).unwrap();
-        let locked_path = locked.path().unwrap().to_path_buf();
-        let holder = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&locked_path)
-            .unwrap();
-        let locked_error = locked
-            .write_buffered::<()>(|_| {
-                called = true;
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(
-            matches!(&locked_error, StagingError::Io { source, .. } if cao_winfs::is_sharing_violation(source)),
-            "{locked_error:?}"
-        );
-        assert!(!called);
-        drop(holder);
-
-        // Closed registry.
-        assert!(registry.cleanup().is_empty());
-        assert!(matches!(
-            locked.write_buffered::<()>(|_| {
-                called = true;
-                Ok(())
-            }),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(!called);
-
-        // Dropped registry.
-        let dropped_root = canonical_mod_root("write-buffered-dropped");
-        let mut dropped_registry = TemporaryArtifactRegistry::new(create_run_id());
-        let dropped_receipt = dropped_registry
-            .stage_archive_file_for_publication(&dropped_root)
-            .unwrap();
-        drop(dropped_registry);
-        assert!(matches!(
-            dropped_receipt.write_buffered::<()>(|_| {
-                called = true;
-                Ok(())
-            }),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(!called);
-    }
-
-    #[test]
-    fn open_for_write_and_write_all_reject_a_closed_or_dropped_registry() {
-        let closed_root = canonical_mod_root("write-all-closed-registry");
+    fn staged_writes_reject_a_closed_or_dropped_registry() {
+        let closed_root = canonical_mod_root("staged-write-closed-registry");
         let mut closed_registry = TemporaryArtifactRegistry::new(create_run_id());
         let closed_receipt = closed_registry
             .stage_archive_file_for_publication(&closed_root)
             .unwrap();
         assert!(closed_registry.cleanup().is_empty());
-        assert!(matches!(
-            closed_receipt.open_for_write(),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(matches!(
-            closed_receipt.write_all(b"closed"),
-            Err(StagingError::Invalid(_))
-        ));
+        assert_staged_writes_rejected(&closed_receipt, |error| {
+            assert!(matches!(error, StagingError::Invalid(_)), "{error:?}");
+        });
 
-        let dropped_root = canonical_mod_root("write-all-dropped-registry");
+        let dropped_root = canonical_mod_root("staged-write-dropped-registry");
         let mut dropped_registry = TemporaryArtifactRegistry::new(create_run_id());
         let dropped_receipt = dropped_registry
             .stage_archive_file_for_publication(&dropped_root)
             .unwrap();
         let staged = dropped_receipt.path().unwrap().to_path_buf();
         drop(dropped_registry);
-        assert!(matches!(
-            dropped_receipt.open_for_write(),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(matches!(
-            dropped_receipt.write_all(b"dropped"),
-            Err(StagingError::Invalid(_))
-        ));
+        assert_staged_writes_rejected(&dropped_receipt, |error| {
+            assert!(matches!(error, StagingError::Invalid(_)), "{error:?}");
+        });
         assert_eq!(std::fs::read(&staged).unwrap(), b"");
     }
 
     #[test]
-    fn open_for_write_and_write_all_reject_a_non_empty_staged_file() {
-        let root = canonical_mod_root("write-all-non-empty");
+    fn staged_writes_reject_a_non_empty_staged_file() {
+        let root = canonical_mod_root("staged-write-non-empty");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
         std::fs::write(&staged, b"existing").unwrap();
 
-        assert!(matches!(
-            receipt.open_for_write(),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(matches!(
-            receipt.write_all(b"overwrite"),
-            Err(StagingError::Invalid(_))
-        ));
+        assert_staged_writes_rejected(&receipt, |error| {
+            assert!(matches!(error, StagingError::Invalid(_)), "{error:?}");
+        });
         assert_eq!(std::fs::read(&staged).unwrap(), b"existing");
 
         assert!(registry.cleanup().is_empty());
     }
 
     #[test]
-    fn open_for_write_and_write_all_reject_a_hard_linked_staged_file() {
-        let root = canonical_mod_root("write-all-hard-link");
+    fn staged_writes_reject_a_hard_linked_staged_file() {
+        let root = canonical_mod_root("staged-write-hard-link");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
         let alias = root.join("hard-link-alias");
         std::fs::hard_link(&staged, &alias).unwrap();
 
-        assert!(matches!(
-            receipt.open_for_write(),
-            Err(StagingError::Invalid(_))
-        ));
-        assert!(matches!(
-            receipt.write_all(b"linked"),
-            Err(StagingError::Invalid(_))
-        ));
+        assert_staged_writes_rejected(&receipt, |error| {
+            assert!(matches!(error, StagingError::Invalid(_)), "{error:?}");
+        });
         assert_eq!(std::fs::read(&staged).unwrap(), b"");
 
         std::fs::remove_file(&alias).unwrap();
@@ -1320,32 +1215,22 @@ mod tests {
     }
 
     #[test]
-    fn open_for_write_and_write_all_reject_a_directory_junction_replacing_the_staged_file() {
-        let root = canonical_mod_root("write-all-junction");
+    fn staged_writes_reject_a_directory_junction_replacing_the_staged_file() {
+        let root = canonical_mod_root("staged-write-junction");
         let target = root.join("junction-target");
         std::fs::create_dir(&target).unwrap();
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
         std::fs::remove_file(&staged).unwrap();
-        let made = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&staged)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        create_junction(&staged, &target);
 
-        assert!(matches!(
-            receipt.open_for_write(),
-            Err(StagingError::Io { .. } | StagingError::Invalid(_))
-        ));
-        assert!(matches!(
-            receipt.write_all(b"through-junction"),
-            Err(StagingError::Io { .. } | StagingError::Invalid(_))
-        ));
+        assert_staged_writes_rejected(&receipt, |error| {
+            assert!(
+                matches!(error, StagingError::Io { .. } | StagingError::Invalid(_)),
+                "{error:?}"
+            );
+        });
         assert!(
             std::fs::read_dir(&target).unwrap().next().is_none(),
             "junction target must stay empty"
@@ -1356,8 +1241,8 @@ mod tests {
     }
 
     #[test]
-    fn open_for_write_and_write_all_reject_an_exclusively_locked_staged_file() {
-        let root = canonical_mod_root("write-all-locked");
+    fn staged_writes_reject_an_exclusively_locked_staged_file() {
+        let root = canonical_mod_root("staged-write-locked");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
@@ -1367,16 +1252,12 @@ mod tests {
             .open(&staged)
             .unwrap();
 
-        let open_error = receipt.open_for_write().unwrap_err();
-        assert!(
-            matches!(&open_error, StagingError::Io { source, .. } if cao_winfs::is_sharing_violation(source)),
-            "{open_error:?}"
-        );
-        let write_error = receipt.write_all(b"blocked").unwrap_err();
-        assert!(
-            matches!(&write_error, StagingError::Io { source, .. } if cao_winfs::is_sharing_violation(source)),
-            "{write_error:?}"
-        );
+        assert_staged_writes_rejected(&receipt, |error| {
+            assert!(
+                matches!(error, StagingError::Io { source, .. } if cao_winfs::is_sharing_violation(source)),
+                "{error:?}"
+            );
+        });
 
         drop(holder);
         assert_eq!(std::fs::read(&staged).unwrap(), b"");
@@ -1422,15 +1303,7 @@ mod tests {
         let target = dir.join("target");
         std::fs::create_dir(&target).unwrap();
         let link = dir.join("link");
-        let made = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&link)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        create_junction(&link, &target);
 
         let error = destination_snapshot(&link).unwrap_err();
 

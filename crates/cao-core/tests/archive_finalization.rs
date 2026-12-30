@@ -2723,7 +2723,8 @@ fn finalization_passes_the_planned_archive_path_and_flushes_buffered_output() {
 /// When `ArchiveWriter::write` writes partial buffered bytes and then stops
 /// with `Error::Cancelled`, an error, or a panic, `write_buffered` skips
 /// flushing and closes the exclusive staged handle before abandonment or
-/// Safety Cleanup so no sharing violation occurs.
+/// Safety Cleanup so no sharing violation occurs; on `Error::Cancelled`,
+/// `receipt.abandon()` deletes the staged file before Safety Cleanup begins.
 #[test]
 fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2733,9 +2734,28 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
         Panic,
     }
 
+    fn staged_archive_files(root: &Path) -> Vec<PathBuf> {
+        let staging = root.join(".cao-staging");
+        let Ok(entries) = std::fs::read_dir(&staging) else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                for child in std::fs::read_dir(&path).unwrap() {
+                    files.push(child.unwrap().path());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
     struct PartialWriter {
         mode: Mode,
         seen_paths: Arc<Mutex<Vec<PathBuf>>>,
+        staged_during_write: Arc<Mutex<Vec<PathBuf>>>,
     }
 
     impl ArchiveWriter for PartialWriter {
@@ -2743,7 +2763,7 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
             &self,
             _: &ArchiveData,
             _: bool,
-            _: &Path,
+            root: &Path,
             archive_path: &Path,
             out: &mut dyn Write,
             _: &(dyn Fn() -> bool + Sync),
@@ -2752,6 +2772,7 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
                 .lock()
                 .unwrap()
                 .push(archive_path.to_path_buf());
+            *self.staged_during_write.lock().unwrap() = staged_archive_files(root);
             out.write_all(b"partial buffered archive").unwrap();
             match self.mode {
                 Mode::Cancelled => Err(Error::Cancelled),
@@ -2759,6 +2780,37 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
                 Mode::Panic => panic!("simulated archive writer panic"),
             }
         }
+    }
+
+    type StagedSnapshot = Vec<(PathBuf, Vec<u8>)>;
+
+    struct PreCleanupObserver {
+        root: PathBuf,
+        staged_before_cleanup: Arc<Mutex<Option<StagedSnapshot>>>,
+    }
+
+    impl RunObservationSink for PreCleanupObserver {
+        fn record_phase(&self, phase: &RunPhaseRecord) {
+            if phase.phase() == RunPhase::SafetyCleanup {
+                // `RunExecutor` records Safety Cleanup immediately before
+                // running `artifacts.cleanup()`, so observing here proves what
+                // remained on disk prior to Safety Cleanup.
+                let snapshot = staged_archive_files(&self.root)
+                    .into_iter()
+                    .map(|path| {
+                        let bytes = std::fs::read(&path).expect(
+                            "exclusive staged handle must already be closed before Safety Cleanup",
+                        );
+                        (path, bytes)
+                    })
+                    .collect();
+                *self.staged_before_cleanup.lock().unwrap() = Some(snapshot);
+            }
+        }
+
+        fn record_failure(&self, _: &RunFailure) {}
+
+        fn record_diagnostic(&self, _: &RunDiagnostic) {}
     }
 
     for (label, mode) in [
@@ -2771,6 +2823,13 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
         real_plugin(&root);
         let seen_paths = Arc::new(Mutex::new(Vec::new()));
         let seen_for_seam = Arc::clone(&seen_paths);
+        let staged_during_write = Arc::new(Mutex::new(Vec::new()));
+        let staged_for_seam = Arc::clone(&staged_during_write);
+        let staged_before_cleanup = Arc::new(Mutex::new(None));
+        let observer = PreCleanupObserver {
+            root: root.clone(),
+            staged_before_cleanup: Arc::clone(&staged_before_cleanup),
+        };
 
         let request =
             ArchiveRunRequest::new(&root).with_archive_finalization(ArchiveFinalizationChoices {
@@ -2784,10 +2843,41 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
             writer: Arc::new(PartialWriter {
                 mode,
                 seen_paths: Arc::clone(&seen_for_seam),
+                staged_during_write: Arc::clone(&staged_for_seam),
             }),
         }));
-        let result = request.execute(&configuration, None, &CancellationToken::new());
+        let result = request.execute(&configuration, Some(&observer), &CancellationToken::new());
 
+        let during_write = staged_during_write.lock().unwrap().clone();
+        assert_eq!(
+            during_write.len(),
+            1,
+            "{label}: expected one staged archive file during write, got {during_write:?}"
+        );
+        let before_cleanup = staged_before_cleanup
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("Safety Cleanup phase was observed");
+        match mode {
+            Mode::Cancelled => {
+                assert!(
+                    before_cleanup.is_empty(),
+                    "{label}: receipt.abandon() must delete staged file before Safety Cleanup, found {before_cleanup:?}"
+                );
+            }
+            Mode::Error | Mode::Panic => {
+                assert_eq!(
+                    before_cleanup,
+                    vec![(during_write[0].clone(), Vec::new())],
+                    "{label}: expected unflushed, closed staged file left for Safety Cleanup"
+                );
+            }
+        }
+        assert!(
+            staged_archive_files(&root).is_empty(),
+            "{label}: staged archive files remained after Safety Cleanup"
+        );
         assert!(
             result.cleanup_failures().is_empty(),
             "{label}: {:?}",

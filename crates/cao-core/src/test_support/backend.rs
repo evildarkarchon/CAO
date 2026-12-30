@@ -87,6 +87,16 @@ impl FakeBackend {
         name.contains("changes")
     }
 
+    /// Formats `<prefix> <name>` for Apply persistence, or fails when the
+    /// Asset's name contains `unsaveable`.
+    fn save_payload(path: &Path, prefix: &str) -> Result<String, AssetBackendError> {
+        let name = Self::name_of(path);
+        if name.contains("unsaveable") {
+            return Err(AssetBackendError::Save(format!("cannot save {name}")));
+        }
+        Ok(format!("{prefix} {name}"))
+    }
+
     /// Writes `<prefix> <name>` through [`ExecutionTarget::write_staged`] in
     /// Apply, unless the Asset's name contains `unsaveable`.
     fn save_staged(
@@ -97,11 +107,8 @@ impl FakeBackend {
         if target.mode() == ExecutionMode::DryRun {
             return Ok(());
         }
-        let name = Self::name_of(path);
-        if name.contains("unsaveable") {
-            return Err(AssetBackendError::Save(format!("cannot save {name}")));
-        }
-        target.write_staged(format!("{prefix} {name}").as_bytes())
+        let payload = Self::save_payload(path, prefix)?;
+        target.write_staged(payload.as_bytes())
     }
 
     /// Stages and writes `<prefix> <name>` through [`ExecutionTarget::stage`]
@@ -114,11 +121,8 @@ impl FakeBackend {
         let Some(staged) = target.stage()? else {
             return Ok(());
         };
-        let name = Self::name_of(path);
-        if name.contains("unsaveable") {
-            return Err(AssetBackendError::Save(format!("cannot save {name}")));
-        }
-        std::fs::write(staged, format!("{prefix} {name}")).unwrap();
+        let payload = Self::save_payload(path, prefix)?;
+        std::fs::write(staged, payload).unwrap();
         Ok(())
     }
 }

@@ -211,15 +211,25 @@ enum TargetState<'a> {
     Staged {
         receipt: PublicationReceipt,
         staged: PathBuf,
-        written: bool,
+        write_state: StagedWriteState,
     },
     /// `stage()` failed during deferred probe, capture, or staging.
     Aborted(AssetExecutionResult),
 }
 
+enum StagedWriteState {
+    NotWritten,
+    Written,
+    /// A `write_staged` call failed (open/verify/write or repeat write);
+    /// keeps the first concrete error so even a backend that ignores `Err(Save)`
+    /// cannot publish invalid or partial staged bytes.
+    Failed(String),
+}
+
 enum TargetFinish {
     NotStaged,
     Staged(PublicationReceipt, PathBuf),
+    WriteFailed(PublicationReceipt, PathBuf, String),
     Aborted(AssetExecutionResult),
 }
 
@@ -324,7 +334,7 @@ impl<'a> ExecutionTarget<'a> {
                         self.state = TargetState::Staged {
                             receipt,
                             staged,
-                            written: false,
+                            write_state: StagedWriteState::NotWritten,
                         };
                     }
                     Err(error) => {
@@ -352,7 +362,7 @@ impl<'a> ExecutionTarget<'a> {
                             self.state = TargetState::Staged {
                                 receipt,
                                 staged,
-                                written: false,
+                                write_state: StagedWriteState::NotWritten,
                             };
                         }
                         Err(error) => {
@@ -399,7 +409,9 @@ impl<'a> ExecutionTarget<'a> {
     /// exclusively without following reparse points, verifies it is ordinary,
     /// single-link, and empty, writes `bytes`, and closes the handle before
     /// returning. A second call on the same target is rejected even if the
-    /// first call wrote zero bytes.
+    /// first call wrote zero bytes, and any failed write marks the staged
+    /// sibling unpublishable so the executor abandons it even if a backend
+    /// ignores the returned error.
     ///
     /// # Errors
     /// [`AssetBackendError::StagingAborted`] if staging or deferred
@@ -412,18 +424,30 @@ impl<'a> ExecutionTarget<'a> {
         }
         match &mut self.state {
             TargetState::Staged {
-                receipt, written, ..
-            } => {
-                if *written {
-                    return Err(AssetBackendError::Save(
-                        "Staged output was already written for this attempt.".to_owned(),
-                    ));
+                receipt,
+                write_state,
+                ..
+            } => match write_state {
+                StagedWriteState::NotWritten => match receipt.write_all(bytes) {
+                    Ok(()) => {
+                        *write_state = StagedWriteState::Written;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let detail = error.to_string();
+                        *write_state = StagedWriteState::Failed(detail.clone());
+                        Err(AssetBackendError::Save(detail))
+                    }
+                },
+                StagedWriteState::Written => {
+                    let detail = "Staged output was already written for this attempt.".to_owned();
+                    *write_state = StagedWriteState::Failed(detail.clone());
+                    Err(AssetBackendError::Save(detail))
                 }
-                *written = true;
-                receipt
-                    .write_all(bytes)
-                    .map_err(|error| AssetBackendError::Save(error.to_string()))
-            }
+                StagedWriteState::Failed(_) => Err(AssetBackendError::Save(
+                    "Staged output was already written for this attempt.".to_owned(),
+                )),
+            },
             _ => unreachable!("stage() returned Some"),
         }
     }
@@ -439,6 +463,11 @@ impl<'a> ExecutionTarget<'a> {
 
     fn finish(self) -> TargetFinish {
         match self.state {
+            TargetState::Staged {
+                receipt,
+                staged,
+                write_state: StagedWriteState::Failed(detail),
+            } => TargetFinish::WriteFailed(receipt, staged, detail),
             TargetState::Staged {
                 receipt, staged, ..
             } => TargetFinish::Staged(receipt, staged),
@@ -1041,6 +1070,16 @@ struct AssetErrorContext<'a> {
     save_path: &'a Path,
 }
 
+fn save_failed(kind: &str, operation: &str, path: &Path, detail: String) -> AssetExecutionResult {
+    AssetExecutionResult::failed(
+        AssetExecutionFailure::SaveFailed,
+        format!("Failed to save {kind}."),
+    )
+    .with_path(path)
+    .with_operation(operation)
+    .with_service_detail(detail)
+}
+
 /// Maps an [`AssetBackendError`] returned by the backend into an
 /// [`AssetExecutionResult`], abandoning any staged receipt on failure.
 fn finish_backend_error(
@@ -1051,7 +1090,8 @@ fn finish_backend_error(
     if matches!(error, AssetBackendError::StagingAborted) {
         return match target.finish() {
             TargetFinish::Aborted(result) => result,
-            TargetFinish::Staged(receipt, staged) => {
+            TargetFinish::Staged(receipt, staged)
+            | TargetFinish::WriteFailed(receipt, staged, _) => {
                 abandon(receipt, &staged);
                 AssetExecutionResult::failed(
                     AssetExecutionFailure::BackendException,
@@ -1100,13 +1140,12 @@ fn finish_backend_error(
         .with_path(context.source_path)
         .with_operation("maintain_mesh_references")
         .with_service_detail(detail),
-        AssetBackendError::Save(detail) => AssetExecutionResult::failed(
-            AssetExecutionFailure::SaveFailed,
-            format!("Failed to save {}.", context.kind),
-        )
-        .with_path(context.save_path)
-        .with_operation(context.save_operation)
-        .with_service_detail(detail),
+        AssetBackendError::Save(detail) => save_failed(
+            context.kind,
+            context.save_operation,
+            context.save_path,
+            detail,
+        ),
         AssetBackendError::StagingAborted => unreachable!("handled above"),
     }
 }
@@ -1290,6 +1329,10 @@ impl<'b> AssetExecutor<'b> {
 
         let (receipt, staged) = match target.finish() {
             TargetFinish::Staged(receipt, staged) => (receipt, staged),
+            TargetFinish::WriteFailed(receipt, staged, detail) => {
+                abandon(receipt, &staged);
+                return save_failed("Texture", "save_texture", &output, detail);
+            }
             TargetFinish::NotStaged => {
                 return AssetExecutionResult::success(CompletedMutation::None);
             }
@@ -1420,6 +1463,10 @@ impl<'b> AssetExecutor<'b> {
 
         let (receipt, staged) = match target.finish() {
             TargetFinish::Staged(receipt, staged) => (receipt, staged),
+            TargetFinish::WriteFailed(receipt, staged, detail) => {
+                abandon(receipt, &staged);
+                return save_failed("Mesh", "save_mesh", path, detail);
+            }
             TargetFinish::NotStaged => {
                 return AssetExecutionResult::success(CompletedMutation::None);
             }
@@ -1512,6 +1559,10 @@ impl<'b> AssetExecutor<'b> {
 
         let (receipt, staged) = match target.finish() {
             TargetFinish::Staged(receipt, staged) => (receipt, staged),
+            TargetFinish::WriteFailed(receipt, staged, detail) => {
+                abandon(receipt, &staged);
+                return save_failed("Animation", "save_animation", path, detail);
+            }
             TargetFinish::NotStaged => {
                 return AssetExecutionResult::success(CompletedMutation::None);
             }
