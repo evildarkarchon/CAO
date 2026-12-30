@@ -7,10 +7,11 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cao_core::run::OptimizationRunService;
-use cao_gui::{App, Desktop, MessageLevel};
+use cao_gui::{App, ApplicationLog, Desktop, MessageLevel};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use slint::ComponentHandle;
 
@@ -200,10 +201,25 @@ pub fn headless() {
     i_slint_backend_testing::init_no_event_loop();
 }
 
+/// Opens the window over `app` with an optional injected Optimization Run
+/// Service (defaulting to the production one), an optional attached
+/// Application Log, and a fresh fake desktop, and shows it.
+fn open_with(
+    app: &Path,
+    service: Option<OptimizationRunService>,
+    log: Option<Arc<ApplicationLog>>,
+) -> (Rc<App>, Rc<FakeDesktop>) {
+    let service = service.unwrap_or_else(|| cao_optimizers::run_service(app));
+    let desktop = Rc::new(FakeDesktop::default());
+    let window = App::new(app, desktop.clone(), service, log).unwrap();
+    window.window().show().unwrap();
+    (window, desktop)
+}
+
 /// Opens the window over `app` with the production Optimization Run Service and
 /// a fresh fake desktop, and shows it.
 pub fn open(app: &Path) -> (Rc<App>, Rc<FakeDesktop>) {
-    open_with_service(app, cao_optimizers::run_service(app))
+    open_with(app, None, None)
 }
 
 /// Opens the window over `app` with an injected Optimization Run Service and a
@@ -212,10 +228,13 @@ pub fn open_with_service(
     app: &Path,
     service: OptimizationRunService,
 ) -> (Rc<App>, Rc<FakeDesktop>) {
-    let desktop = Rc::new(FakeDesktop::default());
-    let window = App::new(app, desktop.clone(), service).unwrap();
-    window.window().show().unwrap();
-    (window, desktop)
+    open_with(app, Some(service), None)
+}
+
+/// Opens the window over `app` with the production Optimization Run Service, an
+/// attached Application Log, and a fresh fake desktop, and shows it.
+pub fn open_with_log(app: &Path, log: Arc<ApplicationLog>) -> (Rc<App>, Rc<FakeDesktop>) {
+    open_with(app, None, Some(log))
 }
 
 /// Runs the event loop until everything queued so far has run.
@@ -250,7 +269,7 @@ pub fn run_event_loop_until(mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The run-detail rows the Log tab shows below its log rows (#510).
+/// The Run Evidence rows the Log tab shows below its Application Log rows (#510).
 pub fn detail_rows(ui: &cao_gui::ui::MainWindow) -> Vec<String> {
     use cao_gui::ui::{LogSeverity, LogTab};
     use slint::Model;

@@ -435,11 +435,6 @@ impl ProfileForm {
         chosen_mode(ui)
     }
 
-    /// The CAO install directory (parent of `profiles/`).
-    pub(super) fn app_dir(&self) -> &Path {
-        self.profiles.root().parent().unwrap_or(Path::new(""))
-    }
-
     /// The tab bar's arrow, Home, and End keys (GUI-5): selects the enabled
     /// tab `delta` enabled tabs after the current one, or before it for a
     /// negative `delta`, stopping at the last or first enabled tab.

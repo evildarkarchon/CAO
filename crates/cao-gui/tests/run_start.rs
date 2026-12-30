@@ -7,8 +7,9 @@
 
 mod common;
 
-use cao_gui::MessageLevel;
-use cao_optimizers::application_log::ApplicationLog;
+use std::sync::Arc;
+
+use cao_gui::{ApplicationLog, MessageLevel};
 use common::*;
 
 /// The messages shown so far, as (level, title, text).
@@ -49,19 +50,23 @@ fn a_log_file_that_cannot_be_opened_shows_an_error_and_starts_no_run() {
     let _serial = serial();
     headless();
     let (app_dir, mods) = sse_app("run_log_unopenable");
-    let (app, desktop) = open(&app_dir);
-    let log = ApplicationLog::open(&app_dir.join("startup.html"), false).unwrap();
-    app.attach_log(Box::leak(Box::new(log)));
-    // A file where the `logs` folder belongs: the newly selected profile's
-    // `logs/TES5/<stamp>.html` cannot be created, so the log stays on the
-    // startup file, and the profile's runs have no log file.
-    std::fs::write(app_dir.join("logs"), "").unwrap();
+    let log = ApplicationLog::open(&app_dir, "SSE", false).unwrap();
+    let (app, desktop) = open_with_log(&app_dir, Arc::clone(&log));
+    // A file where TES5's log folder belongs: selecting TES5 cannot open
+    // `logs/TES5/<stamp>.html`, so the log stays on SSE's file while
+    // remembering TES5's path for the Profile session's runs.
+    let blocked = app_dir.join("logs").join("TES5");
+    std::fs::write(&blocked, "").unwrap();
     let ui = app.window();
     choose_profile(ui, "TES5");
     assert_eq!(
         desktop.message_titles(),
         ["Profile"],
         "the failed stamp is reported"
+    );
+    assert_eq!(
+        log.current_path().parent(),
+        Some(app_dir.join("logs").join("SSE").as_path())
     );
     ui.set_user_path(mods.display().to_string().into());
     ui.set_dry_run(true);
@@ -79,11 +84,15 @@ fn a_log_file_that_cannot_be_opened_shows_an_error_and_starts_no_run() {
     assert_unlocked(ui);
     assert_eq!(ui.get_status_text(), "", "no run was presented");
 
-    // Once the profile's log file can be opened, the same run starts.
-    std::fs::remove_file(app_dir.join("logs")).unwrap();
+    // Once the Profile's log folder can be created, the same run starts.
+    std::fs::remove_file(&blocked).unwrap();
     click(ui, "Run");
     assert!(ui.get_running());
     assert_eq!(messages(&desktop).len(), 2);
+    assert_eq!(
+        log.current_path().parent(),
+        Some(app_dir.join("logs").join("TES5").as_path())
+    );
 }
 
 /// Picks `name` in the profile combo, as choosing it from the list would.
@@ -164,7 +173,7 @@ fn invalid_options_show_the_setup_error_and_start_no_run() {
         [(
             MessageLevel::Error,
             "Start Error".to_owned(),
-            // The window cleans the folder to forward slashes, as Qt's did.
+            // Folder paths are normalized to forward slashes before validation.
             "The selected folder `relative/mod` is not an absolute path.".to_owned()
         )]
     );

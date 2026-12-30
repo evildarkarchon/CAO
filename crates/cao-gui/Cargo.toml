@@ -31,11 +31,14 @@ cao-gui-ui.workspace = true
 cao-core.workspace = true
 # `exe_directory`, the app directory only `main` derives (deviation 1, #463).
 cao-winfs.workspace = true
-# The Application Log sink the window bootstraps, stamps and shows (#470, #511),
-# and the composition root that starts runs (#510).
+# The composition root `main` and integration tests call to build the
+# production Optimization Run Service (#510). Library code does not import it.
 cao-optimizers.workspace = true
-# The startup records the window logs, and the sink's install error (#470, #511).
-log.workspace = true
+# The Application Log sink's record and filename timestamps (ADR-0005).
+chrono.workspace = true
+# The Application Log sink (`set_logger` / `SetLoggerError` require `std`) and
+# GUI log records.
+log = { workspace = true, features = ["std"] }
 # The dialog owner's HWND, read from Slint's window handle (#462).
 raw-window-handle.workspace = true
 # Native message and folder dialogs, parented to the main window (#462).
