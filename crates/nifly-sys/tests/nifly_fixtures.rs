@@ -9,24 +9,23 @@
 
 mod common;
 
-use common::{assert_same_bytes, fixture, scratch_dir};
+use common::{assert_matches_fixture, fixture};
 use nifly_sys::{LoadOptions, Nif, NifVersion, OptimizeOptions};
 
-/// Loads and saves `name`, optimizing first when `optimize` is given, and
+/// Loads and serializes `name`, optimizing first when `optimize` is given, and
 /// compares the result with nifly's expected file.
 fn check_fixture(name: &str, optimize: Option<OptimizeOptions>) {
     let input = fixture(&format!("{name}.nif"));
     let expected = fixture(&format!("{name}_expected.nif"));
-    let output = scratch_dir(name).join(format!("{name}_output.nif"));
 
     let mut nif = Nif::new();
     nif.load(&input, LoadOptions::default()).unwrap();
     if let Some(options) = optimize {
         nif.optimize_for(&options).unwrap();
     }
-    nif.save(&output).unwrap();
+    let actual = nif.save_bytes().unwrap();
 
-    assert_same_bytes(&output, &expected);
+    assert_matches_fixture(&actual, &expected);
 }
 
 /// nifly's own tests leave `removeParallax` at its default, `true`.

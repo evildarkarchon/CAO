@@ -1,10 +1,10 @@
-//! Behaviour of the safe `Nif` type beyond nifly's own fixture cases: load and
-//! save failures, non-ASCII paths, the `OptimizeFor` report and texture
-//! references.
+//! Behaviour of the safe `Nif` type beyond nifly's own fixture cases: load
+//! failures, non-ASCII load paths, in-memory serialization, the `OptimizeFor`
+//! report and texture references.
 
 mod common;
 
-use common::{assert_same_bytes, fixture, scratch_dir};
+use common::{assert_matches_fixture, assert_same_bytes, fixture, scratch_dir};
 use nifly_sys::{LoadOptions, Nif, NifError, NifVersion, OptimizeOptions, OptimizeReport};
 
 const STATIC_SE: &str = "TestNifFile_Static_SE.nif";
@@ -73,7 +73,6 @@ fn loading_a_file_held_open_without_sharing_is_a_read_error() {
 /// index through a null pointer if asked, so every such call is refused.
 #[test]
 fn an_empty_handle_refuses_every_call_on_the_mesh() {
-    let output = scratch_dir("empty_handle").join("out.nif");
     let mut nif = Nif::new();
 
     assert_eq!(nif.is_sse_compatible(), Err(NifError::NotLoaded));
@@ -85,8 +84,7 @@ fn an_empty_handle_refuses_every_call_on_the_mesh() {
         remove_parallax: false,
     };
     assert_eq!(nif.optimize_for(&options).err(), Some(NifError::NotLoaded));
-    assert_eq!(nif.save(&output), Err(NifError::NotLoaded));
-    assert!(!output.exists(), "a refused save writes nothing");
+    assert_eq!(nif.save_bytes(), Err(NifError::NotLoaded));
 }
 
 #[test]
@@ -112,36 +110,44 @@ fn a_failed_load_clears_an_earlier_mesh_and_a_later_load_still_works() {
 
     nif.load(&fixture(STATIC_SE), LoadOptions::default())
         .unwrap();
-    let output = dir.join("out.nif");
-    nif.save(&output).unwrap();
-    assert_same_bytes(&output, &fixture(STATIC_SE_EXPECTED));
+    let saved = nif.save_bytes().unwrap();
+    assert_matches_fixture(&saved, &fixture(STATIC_SE_EXPECTED));
 }
 
-/// Paths cross the shim as raw UTF-16, so characters outside the active code
-/// page, including a surrogate pair, must reach nifly intact.
+/// Non-ASCII load paths, including surrogate pairs outside the active code
+/// page, load cleanly and serialize to the expected bytes.
 #[test]
-fn non_ascii_paths_load_and_save() {
+fn non_ascii_paths_load_and_serialize() {
     let dir = scratch_dir("non_ascii").join("ñ_日本_メッシュ_😀");
     std::fs::create_dir_all(&dir).unwrap();
     let input = dir.join("入力_ñ.nif");
     std::fs::copy(fixture(STATIC_SE), &input).unwrap();
-    let output = dir.join("出力_😀.nif");
 
     let mut nif = Nif::new();
     nif.load(&input, LoadOptions::default()).unwrap();
-    nif.save(&output).unwrap();
+    let saved = nif.save_bytes().unwrap();
 
-    assert_same_bytes(&output, &fixture(STATIC_SE_EXPECTED));
+    assert_matches_fixture(&saved, &fixture(STATIC_SE_EXPECTED));
 }
 
+/// A single `Nif` handle can be reused across multiple loads and in-memory
+/// serializations without leaking bytes from an earlier Mesh.
 #[test]
-fn saving_into_a_missing_directory_fails() {
-    let dir = scratch_dir("save_missing_dir");
-    let mut nif = loaded(STATIC_SE);
+fn reusing_a_handle_across_saves_serializes_each_mesh_independently() {
+    let mut nif = Nif::new();
 
-    let error = nif.save(&dir.join("absent").join("out.nif")).unwrap_err();
+    nif.load(&fixture(STATIC_SE), LoadOptions::default())
+        .unwrap();
+    let first = nif.save_bytes().unwrap();
+    assert_matches_fixture(&first, &fixture(STATIC_SE_EXPECTED));
 
-    assert!(matches!(error, NifError::Save), "{error:?}");
+    nif.load(
+        &fixture("TestNifFile_Animated_LE.nif"),
+        LoadOptions::default(),
+    )
+    .unwrap();
+    let second = nif.save_bytes().unwrap();
+    assert_matches_fixture(&second, &fixture("TestNifFile_Animated_LE_expected.nif"));
 }
 
 #[test]
@@ -151,17 +157,14 @@ fn errors_describe_what_failed() {
         "nifly cannot load this file version (load code 2)"
     );
     assert_eq!(
-        NifError::Save.to_string(),
-        "nifly could not open the output file"
-    );
-    assert_eq!(
-        NifError::Write.to_string(),
-        "nifly could not write the whole output file"
+        NifError::Serialize.to_string(),
+        "nifly failed to serialize the Mesh"
     );
     assert_eq!(
         NifError::Exception("bad allocation".into()).to_string(),
         "nifly raised a C++ exception: bad allocation"
     );
+    assert_eq!(NifError::NotLoaded.to_string(), "no Mesh is loaded");
 }
 
 #[test]
@@ -262,11 +265,11 @@ const RAW_FIXTURES: &[&str] = &[
     "TestNifFile_Static_SE.nif",
 ];
 
-/// Loads `source` and saves it to `output`.
-fn resave(source: &std::path::Path, output: &std::path::Path) {
+/// Loads `bytes` and serializes them back to bytes.
+fn resave(bytes: &[u8]) -> Vec<u8> {
     let mut nif = Nif::new();
-    nif.load(source, LoadOptions::default()).unwrap();
-    nif.save(output).unwrap();
+    nif.load_bytes(bytes, LoadOptions::default()).unwrap();
+    nif.save_bytes().unwrap()
 }
 
 /// Fixtures whose header string table nifly reorders once more on the
@@ -288,17 +291,13 @@ const SETTLING_ON_THE_SECOND_SAVE: &[&str] =
 /// (audit BE-6).
 #[test]
 fn saving_a_mesh_again_reaches_the_same_bytes() {
-    let dir = scratch_dir("resave_fixed_point");
     for name in RAW_FIXTURES {
-        let saves: Vec<_> = (1..=3)
-            .map(|count| dir.join(format!("save{count}-{name}")))
-            .collect();
-        resave(&fixture(name), &saves[0]);
-        resave(&saves[0], &saves[1]);
-        resave(&saves[1], &saves[2]);
-        assert_same_bytes(&saves[2], &saves[1]);
-        let settles_at_once =
-            std::fs::read(&saves[1]).unwrap() == std::fs::read(&saves[0]).unwrap();
+        let source = std::fs::read(fixture(name)).unwrap();
+        let save1 = resave(&source);
+        let save2 = resave(&save1);
+        let save3 = resave(&save2);
+        assert_same_bytes(&save3, &save2, &format!("{name} save 3 vs save 2"));
+        let settles_at_once = save2 == save1;
         assert_eq!(
             settles_at_once,
             !SETTLING_ON_THE_SECOND_SAVE.contains(name),
@@ -312,13 +311,11 @@ fn saving_a_mesh_again_reaches_the_same_bytes() {
 /// reaches a fixed point by the second re-save, as an unconverted Mesh does.
 #[test]
 fn a_converted_mesh_saved_again_reaches_the_same_bytes() {
-    let dir = scratch_dir("resave_converted");
     for name in [
         "TestNifFile_Optimize_LE_to_SE.nif",
         "TestNifFile_Optimize_Dynamic_LE_to_SE.nif",
         "TestNifFile_Animated_LE.nif",
     ] {
-        let converted = dir.join(format!("converted-{name}"));
         let mut nif = loaded(name);
         let report = nif
             .optimize_for(&OptimizeOptions {
@@ -328,12 +325,10 @@ fn a_converted_mesh_saved_again_reaches_the_same_bytes() {
             })
             .unwrap();
         assert!(!report.version_mismatch, "{name}");
-        nif.save(&converted).unwrap();
-        let again = dir.join(format!("again-{name}"));
-        let settled = dir.join(format!("settled-{name}"));
-        resave(&converted, &again);
-        resave(&again, &settled);
-        assert_same_bytes(&settled, &again);
+        let converted = nif.save_bytes().unwrap();
+        let again = resave(&converted);
+        let settled = resave(&again);
+        assert_same_bytes(&settled, &again, &format!("{name} settled vs again"));
     }
 }
 
@@ -385,10 +380,9 @@ fn keeping_parallax_keeps_vertex_colours() {
 }
 
 /// `OptimizeFor` only converts between LE and SSE. Any other target, such as
-/// FO4, sets `versionMismatch` and leaves the Mesh alone; CAO ports that as-is.
+/// FO4, sets `versionMismatch` and leaves the Mesh alone.
 #[test]
 fn optimize_for_an_unsupported_target_is_a_reported_no_op() {
-    let dir = scratch_dir("optimize_mismatch");
     let mut nif = loaded(STATIC_SE);
 
     let report = nif
@@ -405,9 +399,8 @@ fn optimize_for_an_unsupported_target_is_a_reported_no_op() {
 
     assert!(report.version_mismatch);
     assert!(!report.dupes_renamed);
-    let output = dir.join("out.nif");
-    nif.save(&output).unwrap();
-    assert_same_bytes(&output, &fixture(STATIC_SE_EXPECTED));
+    let saved = nif.save_bytes().unwrap();
+    assert_matches_fixture(&saved, &fixture(STATIC_SE_EXPECTED));
 }
 
 #[test]
@@ -434,7 +427,6 @@ fn texture_paths_are_readable_as_bytes() {
 
 #[test]
 fn texture_paths_are_rewritten_in_place_and_saved() {
-    let dir = scratch_dir("texture_rewrite");
     let renamed: &[u8] = b"textures\\cao\\r\xe9named.dds"; // Latin-1 é: paths are bytes.
     let mut nif = loaded(STATIC_SE);
 
@@ -445,10 +437,9 @@ fn texture_paths_are_rewritten_in_place_and_saved() {
     textures.set(index, renamed).unwrap();
     assert_eq!(textures.get(index), Some(renamed));
 
-    let output = dir.join("out.nif");
-    nif.save(&output).unwrap();
+    let saved = nif.save_bytes().unwrap();
     let mut reloaded = Nif::new();
-    reloaded.load(&output, LoadOptions::default()).unwrap();
+    reloaded.load_bytes(&saved, LoadOptions::default()).unwrap();
     let textures = reloaded.texture_paths().unwrap();
     assert!((0..textures.len()).any(|i| textures.get(i) == Some(renamed)));
 }

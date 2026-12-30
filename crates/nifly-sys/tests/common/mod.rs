@@ -25,24 +25,30 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Asserts two files hold the same bytes, reporting the first difference
-/// rather than dumping both files.
-pub fn assert_same_bytes(actual: &Path, expected: &Path) {
-    let actual_bytes = std::fs::read(actual).unwrap();
-    let expected_bytes = std::fs::read(expected).unwrap();
-    if actual_bytes == expected_bytes {
+/// Asserts two byte slices are equal, reporting the first difference rather
+/// than dumping both buffers.
+pub fn assert_same_bytes(actual: &[u8], expected: &[u8], label: &str) {
+    if actual == expected {
         return;
     }
-    let first_difference = actual_bytes
+    let first_difference = actual
         .iter()
-        .zip(&expected_bytes)
+        .zip(expected)
         .position(|(a, e)| a != e)
-        .unwrap_or(actual_bytes.len().min(expected_bytes.len()));
+        .unwrap_or(actual.len().min(expected.len()));
     panic!(
-        "{} differs from {}: {} vs {} bytes, first difference at offset {first_difference}",
-        actual.display(),
-        expected.display(),
-        actual_bytes.len(),
-        expected_bytes.len(),
+        "{label} differs: {} vs {} bytes, first difference at offset {first_difference}",
+        actual.len(),
+        expected.len(),
+    );
+}
+
+/// Asserts `actual` matches the bytes of the fixture file at `expected`.
+pub fn assert_matches_fixture(actual: &[u8], expected: &Path) {
+    let expected_bytes = std::fs::read(expected).unwrap();
+    assert_same_bytes(
+        actual,
+        &expected_bytes,
+        &format!("serialized bytes vs {}", expected.display()),
     );
 }

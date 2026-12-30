@@ -23,4 +23,3 @@ thiserror.workspace = true
 [build-dependencies]
 # nifly is built from source with `cc`, not CMake or vcpkg (#460).
 cc.workspace = true
-embed-resource.workspace = true

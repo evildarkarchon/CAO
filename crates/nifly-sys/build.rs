@@ -1,5 +1,4 @@
-//! Builds vendored nifly and CAO's C shim over it with `cc`, and links CAO's
-//! application manifest into this crate's test binaries (#460, #471).
+//! Builds vendored nifly and CAO's C shim over it with `cc` (#460).
 //!
 //! nifly's own build is one static library of 13 sources with no configure
 //! step, so `cc` reproduces it from an explicit file list. The flags mirror
@@ -26,7 +25,6 @@ const NIFLY_SOURCES: [&str; 13] = [
 
 fn main() {
     build_nifly();
-    embed_manifest();
 }
 
 /// Compiles nifly and `shim/cao_nif.cpp` into one static library.
@@ -62,29 +60,4 @@ fn build_nifly() {
         // nifly is third-party code we never edit; its warnings are noise here.
         .warnings(false)
         .compile("nifly_cao");
-}
-
-/// Links CAO's application manifest into every artifact of this crate.
-///
-/// The manifest's `longPathAware` decides how the shim's `std::ofstream`
-/// treats a long *plain* output path, so the tests run under it as the app
-/// does. The app itself hands `Nif::save` the extended-length form of a long
-/// path (`cao_optimizers::meshes`), which needs neither the manifest nor the
-/// host's `LongPathsEnabled`. Loads read the file in Rust, which needs no
-/// manifest.
-fn embed_manifest() {
-    const RESOURCE_SCRIPT: &str = "../../resources/cao-manifest.rc";
-    const MANIFEST: &str = "../../resources/Cathedral_Assets_Optimizer.manifest";
-
-    // embed-resource emits no rerun annotations for files the resource script
-    // pulls in, so name both inputs.
-    println!("cargo:rerun-if-changed={RESOURCE_SCRIPT}");
-    println!("cargo:rerun-if-changed={MANIFEST}");
-
-    // `compile_for_everything` reaches unit-test binaries too; see cao-winfs's
-    // build script for why `compile_for_tests` is not enough. Link arguments
-    // never reach dependents, so the app's binaries are unaffected.
-    embed_resource::compile_for_everything(RESOURCE_SCRIPT, embed_resource::NONE)
-        .manifest_required()
-        .unwrap();
 }

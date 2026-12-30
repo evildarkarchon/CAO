@@ -65,7 +65,7 @@ const VERBATIM_UNC: &[u16] = &[
 /// Returns [`io::ErrorKind::InvalidInput`] for a path with an interior NUL or
 /// an empty path that needs resolving, and otherwise the `GetFullPathNameW`
 /// error.
-pub fn extended_length_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn extended_length_path(path: &Path) -> io::Result<PathBuf> {
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
     if units.contains(&0) {
         return Err(io::Error::new(
