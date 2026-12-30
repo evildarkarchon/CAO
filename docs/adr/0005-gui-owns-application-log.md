@@ -1,0 +1,8 @@
+# GUI Owns the Application Log
+
+Although `cao-core` and `cao-optimizers` emit `log` facade records, `cao-gui` is the workspace's sole frontend and sole consumer of the Application Log. Keeping `application_log` in `cao-optimizers` forced that native backend crate to depend on `chrono`, exported 11 public items with zero internal callers, kept `cao-gui`'s library coupled to `cao-optimizers`, and split Application Log state across a Slint-agnostic `LogFeed` seam and `cao-gui`'s shallow `AttachedLog` wrapper (`OnceLock<LogFeed>`, a separate Profile-session path cell, and a three-step Profile-switch sequence). `cao-gui` therefore owns `application_log` (and `chrono`) directly inside one private `Arc`-backed `ApplicationLog` module that unifies the rolling HTML sink, per-Profile session path, and Slint `LogTab` feed behind whole-transition methods, leaving `cao-optimizers` with only `run_service` on its public surface and zero `cao-optimizers` imports in `cao-gui`'s library.
+
+## Considered Options
+
+- **Keep `application_log` in `cao-optimizers` (with a Slint-agnostic `LogFeed` seam)**: preserves a ready-made sink for a hypothetical non-GUI frontend, at the cost of `chrono` and 11 public items in `cao-optimizers`, cross-crate `LogFeed`/`OnceLock`/`AttachedLog` indirection, and library coupling from `cao-gui` to `cao-optimizers`.
+- **Extract a dedicated `cao-log` crate**: drops `chrono` and the log surface from `cao-optimizers`, but adds a single-consumer crate while keeping the Slint-agnostic `LogFeed` and `AttachedLog` split for a second frontend that does not exist. If a CLI or headless frontend is introduced later, it can either use a simpler terminal sink or extract the rolling sink then.
