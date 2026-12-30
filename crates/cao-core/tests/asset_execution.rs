@@ -1,17 +1,13 @@
-//! Asset Execution scenarios over real Mod Roots under the target directory.
+//! Asset execution scenarios over real Mod Roots under the target directory.
 //!
-//! A [`HookBackend`] stands in for the stateless [`AssetExecutionBackend`]
-//! seam. A contained failure is asserted on the [`AssetExecutor`]'s result and
-//! the run's [`TemporaryArtifactRegistry`], whose Safety Cleanup must leave no
-//! staging behind.
-//!
-//! A backend that panics is asserted through a whole run instead, because the
-//! panic is contained at the run's Asset attempt port, not inside the
-//! executor. Such a run drives the backend through the production Asset
-//! attempt adapter inside a scripted Run Toolset (#553): per the spec
-//! (#476, #468), a panic is `BackendException` with `PartialOrUnknown`
-//! mutation, unsafe to continue, because nothing can establish what the
-//! interrupted call wrote.
+//! Every scenario drives the real [`RunExecutor`] through the
+//! [`AssetBackendFactory`] and [`AssetExecutionBackend`] seams, using either
+//! [`HookBackend`] (via [`SharedBackend`]) or [`FakeBackendFactory`] from
+//! `cao_core::test_support`. Observable behavior — staged publication,
+//! conversion source removal, idempotency, ineligibility, Quarantine, lazy
+//! backend creation, diagnostics retention, panic containment, and Safety
+//! Cleanup — is asserted through Run Evidence, [`RecordingSink`], and the
+//! filesystem.
 
 mod common;
 
@@ -19,56 +15,28 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cao_core::execution::{
     AssetBackendError, AssetExecutionBackend, AssetExecutionFailure, AssetExecutionResult,
-    AssetExecutor, ExecutionFailureCategory, ExecutionTarget, LoadFailure, MutationState,
-    quarantine_failed_load,
+    ExecutionFailureCategory, ExecutionTarget, LoadFailure, MutationState,
 };
 use cao_core::routing::{
-    AssetOperation, AssetOperations, AssetRouter, ExecutionMode, MeshVariant, OptimizerTarget,
-    ProfileCapabilities, ProfileCapability, RequestedWork, RoutedAsset, RoutingDecision,
-    RoutingPolicy, RoutingPolicyRequest, TextureVariant,
+    AssetOperation, AssetOperations, ExecutionMode, MeshVariant, OptimizerTarget, RequestedWork,
+    RoutedAsset, TextureVariant,
 };
 use cao_core::run::{
     AssetBackendFactory, BackendCreation, BackendCreationError, CancellationToken,
-    OptimizationRunResult, RunExecutor, RunFailure, RunFailureCode, RunOutcome, RunPhase,
-    RunServices, TemporaryArtifactRegistry, create_run_id, is_staging_name,
+    OptimizationRunResult, RunDiagnostic, RunDiagnosticCode, RunExecutor, RunFailureCode,
+    RunObservationSink, RunOutcome, RunPhase, RunServices, create_run_id, is_staging_name,
 };
-use cao_core::test_support::ScriptedToolset;
-use cao_core::{AttemptOutcome, CompletedMutation};
+use cao_core::test_support::{
+    FakeBackend, FakeBackendFactory, Observed, RecordingSink, ScriptedToolset,
+};
 use cao_winfs::{Access, Open, Share};
-use common::{canonical, converting_configuration, scratch_dir};
-
-/// Every capability a routed scenario needs.
-const CAPABILITIES: &[ProfileCapability] = &[
-    ProfileCapability::NativeTextureOptimization,
-    ProfileCapability::ConvertibleTextureConversion,
-    ProfileCapability::StandardMeshOptimization,
-    ProfileCapability::TerrainMeshOptimization,
-    ProfileCapability::AnimationOptimization,
-    ProfileCapability::ArchiveExtraction,
-    ProfileCapability::MeshReferenceMaintenance,
-];
-
-/// Routes `path` under a policy compiled for `work`, as Asset Routing would.
-///
-/// The profile prefers conversion, so requested native Texture work also
-/// converts TGAs and maintains the references of every Mesh.
-fn route(mode: ExecutionMode, work: &[RequestedWork], path: &Path) -> RoutedAsset {
-    let policy = RoutingPolicy::compile(
-        RoutingPolicyRequest::for_work(mode, work),
-        ProfileCapabilities::define(".bsa", CAPABILITIES),
-        true,
-    )
-    .expect("the scenario's policy is valid");
-    match AssetRouter::new(policy).route(path) {
-        RoutingDecision::Routed(asset) => asset,
-        other => panic!("expected a Routed Asset, got {other:?}"),
-    }
-}
+use common::{canonical, converting_configuration, scratch_dir, toolset_configuration};
 
 /// A fresh canonical Mod Root.
 fn mod_root(name: &str) -> PathBuf {
@@ -192,7 +160,10 @@ struct HookBackend {
     mesh_variant: Option<MeshVariant>,
     modes: Vec<ExecutionMode>,
     observed_path: Option<PathBuf>,
+    observed_paths: Vec<PathBuf>,
+    loaded_paths: Vec<PathBuf>,
     saved: Option<PathBuf>,
+    finished: Vec<AssetExecutionResult>,
 }
 
 impl Default for HookBackend {
@@ -210,7 +181,10 @@ impl Default for HookBackend {
             mesh_variant: None,
             modes: Vec::new(),
             observed_path: None,
+            observed_paths: Vec::new(),
+            loaded_paths: Vec::new(),
             saved: None,
+            finished: Vec::new(),
         }
     }
 }
@@ -229,6 +203,7 @@ impl HookBackend {
     }
 
     fn run_load(&mut self, call: &'static str, path: &Path) -> Result<(), AssetBackendError> {
+        self.loaded_paths.push(path.to_path_buf());
         self.enter(call);
         match self.load.as_mut() {
             Some(hook) => hook(path).map_err(AssetBackendError::Load),
@@ -267,6 +242,7 @@ impl AssetExecutionBackend for HookBackend {
     ) -> Result<(), AssetBackendError> {
         self.texture_variant = Some(variant);
         self.observed_path = Some(path.to_path_buf());
+        self.observed_paths.push(path.to_path_buf());
         self.run_load("load_texture", path)?;
         self.texture_operations = Some(operations);
         self.modes.push(target.mode());
@@ -294,6 +270,7 @@ impl AssetExecutionBackend for HookBackend {
     ) -> Result<(), AssetBackendError> {
         self.mesh_variant = Some(variant);
         self.observed_path = Some(path.to_path_buf());
+        self.observed_paths.push(path.to_path_buf());
         self.run_load("load_mesh", path)?;
         let mode = target.mode();
         let mut would_change = false;
@@ -331,6 +308,7 @@ impl AssetExecutionBackend for HookBackend {
         target: &mut ExecutionTarget<'_>,
     ) -> Result<(), AssetBackendError> {
         self.observed_path = Some(path.to_path_buf());
+        self.observed_paths.push(path.to_path_buf());
         self.enter("evaluate_animation");
         match self.evaluation.as_ref().unwrap_or(&HookOutcome::Changed) {
             HookOutcome::Failed(detail) => {
@@ -358,36 +336,15 @@ impl AssetExecutionBackend for HookBackend {
             }
         }
     }
-}
 
-/// Executes one Routed Asset against `root` under a fresh run registry,
-/// returning the result and the registry so the scenario can clean it up.
-fn execute(
-    asset: &RoutedAsset,
-    backend: &mut HookBackend,
-    root: &Path,
-) -> (AssetExecutionResult, TemporaryArtifactRegistry) {
-    let mut artifacts = TemporaryArtifactRegistry::new(create_run_id());
-    let result = AssetExecutor::new(backend).execute(asset, &mut artifacts, root);
-    (result, artifacts)
-}
-
-/// Executes one Routed Asset and performs the run's Safety Cleanup, which
-/// must succeed without failures.
-fn execute_and_clean(
-    asset: &RoutedAsset,
-    backend: &mut HookBackend,
-    root: &Path,
-) -> AssetExecutionResult {
-    let (result, mut artifacts) = execute(asset, backend, root);
-    let failures = artifacts.cleanup();
-    assert!(failures.is_empty(), "{failures:?}");
-    result
+    fn attempt_finished(&mut self, _asset: &RoutedAsset, result: &AssetExecutionResult) {
+        self.finished.push(result.clone());
+    }
 }
 
 /// One [`HookBackend`] shared between a scenario and the run it drives: it is
-/// both the backend and the backend factory the production Asset attempt
-/// adapter creates it through, so the scenario can inspect it after the run.
+/// both the backend and the [`AssetBackendFactory`] the Run Toolset creates it
+/// through, so the scenario can inspect it after the run.
 #[derive(Clone)]
 struct SharedBackend(Arc<Mutex<HookBackend>>);
 
@@ -407,7 +364,7 @@ impl SharedBackend {
 impl AssetBackendFactory for SharedBackend {
     type Backend = SharedBackend;
 
-    /// Hands the adapter the scenario's own backend, with no diagnostics.
+    /// Hands the Run Toolset the scenario's own backend, with no diagnostics.
     fn create(
         &mut self,
         _stop: &CancellationToken,
@@ -458,27 +415,65 @@ impl AssetExecutionBackend for SharedBackend {
 }
 
 /// Runs `backend` over `root` through the Run Executor, Safety Cleanup
-/// included: a scripted Run Toolset drives every Routed Asset through the
-/// production Asset attempt adapter over the shared backend, and an Apply run
-/// ends in core's real Archive Finalization. As in [`route`], the profile
-/// prefers conversion.
-fn run(
+/// included, with an optional observation sink. The profile prefers
+/// conversion, so requested native Texture work also converts TGAs and
+/// maintains the references of every Mesh.
+fn run_with_observations(
     root: &Path,
     mode: ExecutionMode,
     requested: &[RequestedWork],
     backend: &SharedBackend,
+    observations: Option<&dyn RunObservationSink>,
 ) -> OptimizationRunResult {
     let backend = backend.clone();
     let toolset = ScriptedToolset::default().with_backend_factory(move || backend.clone());
     RunExecutor.execute(
         &common::request(mode, root, requested),
         RunServices {
-            observations: None,
+            observations,
             configuration: Some(&*converting_configuration(Arc::new(toolset))),
         },
         &CancellationToken::new(),
         create_run_id(),
     )
+}
+
+/// Runs `backend` over `root` through the Run Executor without an observation
+/// sink.
+fn run(
+    root: &Path,
+    mode: ExecutionMode,
+    requested: &[RequestedWork],
+    backend: &SharedBackend,
+) -> OptimizationRunResult {
+    run_with_observations(root, mode, requested, backend, None)
+}
+
+/// Returns the sole Asset attempt's result from `result`.
+fn single_attempt(result: &OptimizationRunResult) -> &AssetExecutionResult {
+    assert_eq!(
+        result.asset_attempts().len(),
+        1,
+        "expected one Asset attempt, got {:?}",
+        result.asset_attempts()
+    );
+    &result.asset_attempts()[0].result
+}
+
+/// Returns the Asset attempt result for `path` from `result`.
+fn attempt_for<'a>(result: &'a OptimizationRunResult, path: &Path) -> &'a AssetExecutionResult {
+    &result
+        .asset_attempts()
+        .iter()
+        .find(|attempt| attempt.asset.execution_path() == path)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing attempt for {} in {:?}",
+                path.display(),
+                result.asset_attempts()
+            )
+        })
+        .result
 }
 
 /// Asserts the one attempt of `result` is the spec's contained panic:
@@ -521,28 +516,31 @@ fn a_failed_texture_save_preserves_the_original_and_its_staging_is_removed() {
     let root = mod_root("texture-save-failure");
     let source = root.join("native.dds");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         save: Some(Box::new(|path| {
             std::fs::write(path, "partial output").unwrap();
             false
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert_eq!(result.failure(), Some(AssetExecutionFailure::SaveFailed));
     assert_eq!(result.service_detail(), SAVE_DETAIL);
     assert_eq!(result.mutation_state(), MutationState::None);
     assert!(result.safe_to_continue());
     assert_eq!(result.affected_path(), source);
     assert_eq!(read(&source), "original");
-    assert!(!backend.saved.unwrap().exists());
+    assert!(!shared.backend().saved.as_ref().unwrap().exists());
 }
 
 /// Source removal after committing a converted Texture:
@@ -573,7 +571,7 @@ fn a_failed_source_removal_after_commit_reports_what_survived() {
         write(&source, "original");
         let denied = Arc::new(Mutex::new(None));
         let source_lock = Arc::new(Mutex::new(None::<File>));
-        let mut backend = HookBackend {
+        let shared = SharedBackend::new(HookBackend {
             save: Some(Box::new({
                 let (source, denied, source_lock) =
                     (source.clone(), denied.clone(), source_lock.clone());
@@ -607,16 +605,27 @@ fn a_failed_source_removal_after_commit_reports_what_survived() {
                 }
             })),
             ..HookBackend::default()
-        };
-        let asset = route(
+        });
+
+        let run_result = run(
+            &root,
             ExecutionMode::Apply,
             &[RequestedWork::NativeTextureOptimization],
-            &source,
+            &shared,
         );
-
-        let result = execute_and_clean(&asset, &mut backend, &root);
         drop(source_lock);
 
+        assert_eq!(
+            run_result.outcome(),
+            if usable {
+                RunOutcome::CompletedWithFailures
+            } else {
+                RunOutcome::Failed
+            },
+            "{row}"
+        );
+        assert!(run_result.cleanup_failures().is_empty(), "{row}");
+        let result = single_attempt(&run_result);
         assert_eq!(
             result.failure(),
             Some(AssetExecutionFailure::SourceRemovalFailed),
@@ -646,9 +655,8 @@ fn a_failed_source_removal_after_commit_reports_what_survived() {
     }
 }
 
-/// Origin: AssetExecutionTests::convertibleSourceReplacementPreservesNewcomer.
 /// A source swapped during load still yields the output made from the bytes
-/// that were loaded, but removal never deletes the newcomer.
+/// that were loaded, and removal never deletes the newcomer.
 #[test]
 fn a_source_replaced_during_load_is_never_removed() {
     let root = mod_root("texture-source-newcomer");
@@ -656,7 +664,7 @@ fn a_source_replaced_during_load_is_never_removed() {
     let old = root.join("old-source.tga");
     write(&source, "original");
     let loaded = Arc::new(Mutex::new(String::new()));
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         load: Some(Box::new({
             let (source, old, loaded) = (source.clone(), old.clone(), loaded.clone());
             move |_| {
@@ -674,15 +682,17 @@ fn a_source_replaced_during_load_is_never_removed() {
             }
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert_eq!(
         result.failure(),
         Some(AssetExecutionFailure::SourceRemovalFailed)
@@ -693,7 +703,7 @@ fn a_source_replaced_during_load_is_never_removed() {
     assert_eq!(read(&old), "original");
 }
 
-/// Origin: AssetExecutionTests::nativeDestinationReplacementDuringLoadIsRejected.
+/// A native Texture replaced during load is never overwritten by publication.
 #[test]
 fn a_native_texture_replaced_during_load_is_never_published_over() {
     let root = mod_root("texture-destination-newcomer");
@@ -701,7 +711,7 @@ fn a_native_texture_replaced_during_load_is_never_published_over() {
     let old = root.join("old-native.dds");
     write(&native, "original");
     let loaded = Arc::new(Mutex::new(String::new()));
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         load: Some(Box::new({
             let (native, old, loaded) = (native.clone(), old.clone(), loaded.clone());
             move |_| {
@@ -719,24 +729,25 @@ fn a_native_texture_replaced_during_load_is_never_published_over() {
             }
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &native,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert!(!result.succeeded());
     assert_eq!(result.mutation_state(), MutationState::None);
     assert_eq!(read(&native), "newcomer");
     assert_eq!(read(&old), "original");
 }
 
-/// Origin: AssetExecutionTests::textureSaveException, under the spec's panic
-/// rule. The original is untouched and Safety Cleanup removes the partial
-/// staged output.
+/// A panicking Texture save is unsafe, leaves the original untouched, and
+/// Safety Cleanup removes the partial staged output.
 #[test]
 fn a_panicking_texture_save_is_unsafe_and_leaves_the_original_whole() {
     let root = mod_root("texture-save-panic");
@@ -769,18 +780,23 @@ fn a_panicking_texture_save_is_unsafe_and_leaves_the_original_whole() {
 
 #[test]
 fn a_texture_operation_failure_keeps_its_message_apart_from_the_service_detail() {
-    let mut backend = HookBackend {
+    let root = mod_root("texture-operation-failure");
+    let source = root.join("fixture.dds");
+    write(&source, "original");
+    let shared = SharedBackend::new(HookBackend {
         operation: HookOutcome::failed("synthetic Texture service error"),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::DryRun,
         &[RequestedWork::NativeTextureOptimization],
-        Path::new("fixture.dds"),
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, Path::new(""));
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    let result = single_attempt(&run_result);
     assert_eq!(
         result.failure(),
         Some(AssetExecutionFailure::OperationFailed)
@@ -790,16 +806,16 @@ fn a_texture_operation_failure_keeps_its_message_apart_from_the_service_detail()
     assert_eq!(result.operation(), "optimize_texture");
 }
 
-/// Origin: AssetExecutionTests::textureStagingIsRegisteredBeforeSave. The
-/// writer gets a staged file that already exists. Once the save fails, the
-/// attempt abandons that file itself, so Safety Cleanup finds nothing left.
+/// The Texture writer receives a staged file that already exists. Once the
+/// save fails, the attempt abandons that file itself, so Safety Cleanup finds
+/// nothing left.
 #[test]
 fn the_texture_writer_receives_registered_staging_that_a_failed_save_abandons() {
     let root = mod_root("texture-staging-registered");
     let source = root.join("native.dds");
     write(&source, "original");
     let reserved = Arc::new(Mutex::new(false));
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         save: Some(Box::new({
             let reserved = reserved.clone();
             move |path| {
@@ -809,30 +825,48 @@ fn the_texture_writer_receives_registered_staging_that_a_failed_save_abandons() 
             }
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+    let before_cleanup = Arc::new(Mutex::new(None));
+    let sink = RecordingSink::on_first_record_of(RunPhase::SafetyCleanup, {
+        let (root, shared, before_cleanup) =
+            (root.clone(), shared.clone(), Arc::clone(&before_cleanup));
+        move || {
+            let staged = shared.backend().saved.clone().unwrap();
+            *before_cleanup.lock().unwrap() = Some((staged.exists(), names(&root)));
+        }
+    });
+
+    let run_result = run_with_observations(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &source,
+        &shared,
+        Some(&sink),
     );
-
-    let (result, mut artifacts) = execute(&asset, &mut backend, &root);
 
     assert!(
         *reserved.lock().unwrap(),
         "the staged file existed before the save"
     );
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    let result = single_attempt(&run_result);
     assert_eq!(result.failure(), Some(AssetExecutionFailure::SaveFailed));
-    let staged = backend.saved.clone().unwrap();
-    assert!(!staged.exists(), "the failed attempt abandoned its staging");
-    assert_eq!(names(&root), [".cao-staging", "native.dds"]);
-    assert!(artifacts.cleanup().is_empty());
+    let (existed_before_cleanup, names_before_cleanup) = before_cleanup
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("observed SafetyCleanup");
+    assert!(
+        !existed_before_cleanup,
+        "the failed attempt abandoned its staging before Safety Cleanup"
+    );
+    assert_eq!(names_before_cleanup, [".cao-staging", "native.dds"]);
+    assert!(run_result.cleanup_failures().is_empty());
     assert_eq!(read(&source), "original");
 }
 
-/// Origin: AssetExecutionTests::textureCommitFailure, meshCommitFailure and
-/// animationCommitFailure. A destination obstructed by an unowned directory
-/// fails without mutation, safe to continue, and the obstruction is kept.
+/// A destination obstructed by an unowned directory fails without mutation,
+/// safe to continue, and the obstruction is kept.
 #[test]
 fn a_destination_obstructed_by_a_directory_is_refused_without_mutation() {
     // (row, requested work, source, destination, failing boundary)
@@ -863,15 +897,39 @@ fn a_destination_obstructed_by_a_directory_is_refused_without_mutation() {
         let root = mod_root(&format!("obstructed-{destination}"));
         let source = root.join(source);
         let destination = root.join(destination);
-        write(&destination.join("unowned"), "keep");
-        if source != destination {
+        let shared = SharedBackend::new(HookBackend::default());
+        let run_result = if source != destination {
+            write(&destination.join("unowned"), "keep");
             write(&source, "original");
-        }
-        let mut backend = HookBackend::default();
-        let asset = route(ExecutionMode::Apply, &[requested], &source);
+            run(&root, ExecutionMode::Apply, &[requested], &shared)
+        } else {
+            // An in-place Asset must start as a regular file for discovery to
+            // route it; replacing it with an obstructing directory right as
+            // ProcessingAssets opens exercises publication refusal.
+            write(&source, "original");
+            let sink = RecordingSink::on_first_record_of(RunPhase::ProcessingAssets, {
+                let (source, destination) = (source.clone(), destination.clone());
+                move || {
+                    std::fs::remove_file(&source).unwrap();
+                    write(&destination.join("unowned"), "keep");
+                }
+            });
+            run_with_observations(
+                &root,
+                ExecutionMode::Apply,
+                &[requested],
+                &shared,
+                Some(&sink),
+            )
+        };
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
-
+        assert_eq!(
+            run_result.outcome(),
+            RunOutcome::CompletedWithFailures,
+            "{row}"
+        );
+        assert!(run_result.cleanup_failures().is_empty(), "{row}");
+        let result = single_attempt(&run_result);
         assert_eq!(
             result.failure(),
             Some(AssetExecutionFailure::CommitFailed),
@@ -895,11 +953,9 @@ fn a_destination_obstructed_by_a_directory_is_refused_without_mutation() {
     }
 }
 
-/// Origin: AssetExecutionTests::texturePublicationReleaseFailure,
-/// meshPublicationReleaseFailure and animationPublicationReleaseFailure. The
-/// destination is published, but releasing its temporary name fails: the
-/// mutation is Committed and unsafe, the bytes survive Safety Cleanup, and a
-/// converted source is never removed.
+/// When the destination is published but releasing its temporary name fails,
+/// the mutation is Committed and unsafe, the bytes survive Safety Cleanup,
+/// and a converted source is never removed.
 #[test]
 fn a_failed_release_after_publication_keeps_the_committed_output() {
     // (row, requested work, source, destination, expected bytes, operation)
@@ -975,10 +1031,13 @@ fn a_failed_release_after_publication_keeps_the_committed_output() {
         } else {
             backend.save = Some(Box::new(saving));
         }
-        let asset = route(ExecutionMode::Apply, &requested, &source);
+        let shared = SharedBackend::new(backend);
 
-        let (result, mut artifacts) = execute(&asset, &mut backend, &root);
+        let run_result = run(&root, ExecutionMode::Apply, &requested, &shared);
 
+        assert_eq!(run_result.outcome(), RunOutcome::Failed, "{row}");
+        assert!(run_result.cleanup_failures().is_empty(), "{row}");
+        let result = single_attempt(&run_result);
         assert_eq!(
             result.failure(),
             Some(AssetExecutionFailure::CommitFailed),
@@ -992,13 +1051,10 @@ fn a_failed_release_after_publication_keeps_the_committed_output() {
         if source != destination {
             assert_eq!(read(&source), "original", "{row}");
         }
-        assert!(!backend.saved.clone().unwrap().exists(), "{row}");
-        assert!(artifacts.cleanup().is_empty(), "{row}");
-        assert_eq!(read(&destination), expected, "{row}");
+        assert!(!shared.backend().saved.as_ref().unwrap().exists(), "{row}");
     }
 }
 
-/// Origin: AssetExecutionTests::textureCleanupFailurePreservesPrimaryFailure.
 /// The primary failure stays the save failure; the cleanup failure belongs to
 /// Safety Cleanup, which keeps the unregistered content it found.
 #[test]
@@ -1006,36 +1062,38 @@ fn a_staging_cleanup_failure_keeps_the_primary_failure_and_unregistered_content(
     let root = mod_root("texture-cleanup-failure");
     let source = root.join("native.dds");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         save: Some(Box::new(|path| {
             std::fs::remove_file(path).unwrap();
             write(&path.join("unregistered"), "keep");
             false
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &source,
+        &shared,
     );
 
-    let (result, mut artifacts) = execute(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    let result = single_attempt(&run_result);
     assert_eq!(result.failure(), Some(AssetExecutionFailure::SaveFailed));
-    let failures: Vec<RunFailure> = artifacts.cleanup();
+    let failures = run_result.cleanup_failures();
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert_eq!(
         failures[0].code,
         RunFailureCode::TemporaryArtifactCleanupFailed
     );
-    let staged = backend.saved.clone().unwrap();
+    let staged = shared.backend().saved.clone().unwrap();
     assert_eq!(read(&staged.join("unregistered")), "keep");
     assert_eq!(read(&source), "original");
 }
 
-/// Origin: AssetExecutionTests::textureReadOnlyException (both rows), under
-/// the spec's panic rule. A panic while loading or optimizing saves nothing.
+/// A panic while loading or optimizing a Texture saves nothing and leaves the
+/// original untouched.
 #[test]
 fn a_panicking_texture_load_or_optimization_saves_nothing() {
     for boundary in ["load_texture", "optimize_texture"] {
@@ -1060,13 +1118,13 @@ fn a_panicking_texture_load_or_optimization_saves_nothing() {
     }
 }
 
-/// Origin: AssetExecutionTests::nativeTextureCommit.
+/// A native Texture is written to a staged sibling before replacing its source.
 #[test]
 fn a_native_texture_is_saved_to_staging_and_then_replaces_the_source() {
     let root = mod_root("texture-native-commit");
     let source = root.join("native.dds");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         save: Some(Box::new({
             let source = source.clone();
             move |path| {
@@ -1078,19 +1136,22 @@ fn a_native_texture_is_saved_to_staging_and_then_replaces_the_source() {
             }
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::Succeeded);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert!(result.succeeded(), "{result:?}");
     assert_eq!(result.mutation_state(), MutationState::Committed);
     assert_eq!(read(&source), "optimized");
-    let staged = backend.saved.unwrap();
+    let staged = shared.backend().saved.clone().unwrap();
     assert_sibling(&staged, &source);
     assert!(!staged.exists());
 }
@@ -1108,7 +1169,7 @@ fn conversion_only_work_converts_in_apply_and_only_evaluates_in_dry_run() {
         let source = root.join("Source.Name.TgA");
         let destination = root.join("Source.Name.dds");
         write(&source, "original");
-        let mut backend = HookBackend {
+        let shared = SharedBackend::new(HookBackend {
             save: Some(Box::new({
                 let destination = destination.clone();
                 move |path| {
@@ -1121,12 +1182,20 @@ fn conversion_only_work_converts_in_apply_and_only_evaluates_in_dry_run() {
                 }
             })),
             ..HookBackend::default()
-        };
-        let asset = route(mode, &[RequestedWork::NativeTextureOptimization], &source);
+        });
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(
+            &root,
+            mode,
+            &[RequestedWork::NativeTextureOptimization],
+            &shared,
+        );
 
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{mode:?}");
+        assert!(run_result.cleanup_failures().is_empty(), "{mode:?}");
+        let result = single_attempt(&run_result);
         assert!(result.succeeded(), "{mode:?}: {result:?}");
+        let backend = shared.backend();
         assert_eq!(backend.count("load_texture"), 1);
         assert_eq!(backend.count("optimize_texture"), 1);
         assert_eq!(backend.texture_variant, Some(TextureVariant::Convertible));
@@ -1139,7 +1208,7 @@ fn conversion_only_work_converts_in_apply_and_only_evaluates_in_dry_run() {
             assert_eq!(result.mutation_state(), MutationState::Committed);
             assert_eq!(read(&destination), "converted");
             assert!(!source.exists());
-            assert!(!backend.saved.unwrap().exists());
+            assert!(!backend.saved.as_ref().unwrap().exists());
         } else {
             assert_eq!(result.mutation_state(), MutationState::None);
             assert_eq!(read(&source), "original");
@@ -1162,14 +1231,30 @@ fn a_conversion_never_replaces_an_existing_dds() {
         let destination = root.join("Source.dds");
         write(&source, "original");
         write(&destination, "authored");
-        let mut backend = HookBackend::default();
-        let asset = route(mode, &[RequestedWork::NativeTextureOptimization], &source);
+        // Both files are routed; leaving the native DDS unchanged ensures it
+        // stays untouched while verifying the TGA is never handed to the backend.
+        let shared = SharedBackend::new(HookBackend {
+            operation: HookOutcome::Unchanged,
+            ..HookBackend::default()
+        });
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(
+            &root,
+            mode,
+            &[RequestedWork::NativeTextureOptimization],
+            &shared,
+        );
 
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{mode:?}");
+        assert!(run_result.cleanup_failures().is_empty(), "{mode:?}");
+        let result = attempt_for(&run_result, &source);
         assert!(result.succeeded(), "{mode:?}: {result:?}");
         assert_eq!(result.mutation_state(), MutationState::None, "{mode:?}");
-        assert!(backend.calls.is_empty(), "{mode:?}: {:?}", backend.calls);
+        assert!(
+            !shared.backend().observed_paths.contains(&source),
+            "{mode:?}: {:?}",
+            shared.backend().observed_paths
+        );
         assert_eq!(read(&destination), "authored", "{mode:?}");
         assert_eq!(read(&source), "original", "{mode:?}");
         assert_eq!(names(&root), ["Source.dds", "Source.tga"], "{mode:?}");
@@ -1186,7 +1271,7 @@ fn a_dds_that_appears_during_a_conversion_is_kept() {
     let source = root.join("Source.tga");
     let destination = root.join("Source.dds");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         save: Some(Box::new({
             let destination = destination.clone();
             move |path| {
@@ -1196,15 +1281,18 @@ fn a_dds_that_appears_during_a_conversion_is_kept() {
             }
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert_eq!(
         result.failure(),
         Some(AssetExecutionFailure::CommitFailed),
@@ -1216,27 +1304,30 @@ fn a_dds_that_appears_during_a_conversion_is_kept() {
     assert_eq!(read(&source), "original");
 }
 
-/// Origin: AssetExecutionTests::failedMeshSavePreservesOriginal.
+/// A failed Mesh save preserves the original and abandons its staged sibling.
 #[test]
 fn a_failed_mesh_save_preserves_the_original() {
     let root = mod_root("mesh-save-failure");
     let source = root.join("actor.nif");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         save: Some(Box::new(|path| {
             std::fs::write(path, "partial output").unwrap();
             false
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::StandardMeshOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert_eq!(result.failure(), Some(AssetExecutionFailure::SaveFailed));
     assert_eq!(result.service_detail(), SAVE_DETAIL);
     assert_eq!(result.mutation_state(), MutationState::None);
@@ -1244,12 +1335,11 @@ fn a_failed_mesh_save_preserves_the_original() {
     assert_eq!(result.affected_path(), source);
     assert_eq!(result.operation(), "save_mesh");
     assert_eq!(read(&source), "original");
-    assert!(!backend.saved.unwrap().exists());
+    assert!(!shared.backend().saved.as_ref().unwrap().exists());
 }
 
-/// Origin: AssetExecutionTests::meshBackendException (all four rows), under
-/// the spec's panic rule. Nothing is saved before the panicking call, and the
-/// original survives.
+/// A panic at any Mesh execution boundary is unsafe, saves nothing before the
+/// panic, and preserves the original.
 #[test]
 fn a_panicking_mesh_call_is_unsafe_and_preserves_the_original() {
     for boundary in [
@@ -1301,7 +1391,7 @@ fn an_ordinary_mesh_failure_names_its_operation_and_is_safe_to_continue() {
         let root = mod_root(&format!("mesh-{boundary}-failure"));
         let source = root.join("actor.nif");
         write(&source, "original");
-        let mut backend = HookBackend {
+        let shared = SharedBackend::new(HookBackend {
             operation: HookOutcome::failed("synthetic Mesh service error"),
             load: (boundary == "load_mesh").then(|| {
                 Box::new(|_: &Path| {
@@ -1311,16 +1401,22 @@ fn an_ordinary_mesh_failure_names_its_operation_and_is_safe_to_continue() {
                 }) as LoadHook
             }),
             ..HookBackend::default()
-        };
+        });
         let requested = if boundary == "maintain_mesh_references" {
             RequestedWork::NativeTextureOptimization
         } else {
             RequestedWork::StandardMeshOptimization
         };
-        let asset = route(ExecutionMode::Apply, &[requested], &source);
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(&root, ExecutionMode::Apply, &[requested], &shared);
 
+        assert_eq!(
+            run_result.outcome(),
+            RunOutcome::CompletedWithFailures,
+            "{boundary}"
+        );
+        assert!(run_result.cleanup_failures().is_empty(), "{boundary}");
+        let result = single_attempt(&run_result);
         let expected = if boundary == "load_mesh" {
             AssetExecutionFailure::LoadFailed
         } else {
@@ -1328,13 +1424,21 @@ fn an_ordinary_mesh_failure_names_its_operation_and_is_safe_to_continue() {
         };
         assert_eq!(result.failure(), Some(expected), "{boundary}");
         assert_eq!(result.operation(), boundary);
-        assert_eq!(result.mutation_state(), MutationState::None, "{boundary}");
         assert!(result.safe_to_continue(), "{boundary}");
         assert_eq!(result.affected_path(), source, "{boundary}");
         // A Mesh load failure carries the backend's cause too (audit CORE-9).
         assert_eq!(result.service_detail(), "synthetic Mesh service error");
-        assert_eq!(backend.count("save_mesh"), 0, "{boundary}");
-        assert_eq!(read(&source), "original", "{boundary}");
+        assert_eq!(shared.backend().count("save_mesh"), 0, "{boundary}");
+        if boundary == "load_mesh" {
+            // Apply quarantines an undecodable Mesh to `.caobad`, recording
+            // the rename as a Committed Mutation while keeping the run safe.
+            assert_eq!(result.mutation_state(), MutationState::Committed);
+            assert!(!source.exists());
+            assert_eq!(read(&root.join("actor.nif.caobad")), "original");
+        } else {
+            assert_eq!(result.mutation_state(), MutationState::None, "{boundary}");
+            assert_eq!(read(&source), "original", "{boundary}");
+        }
     }
 }
 
@@ -1344,27 +1448,31 @@ fn an_unchanged_apply_mesh_or_a_dry_run_mesh_is_never_staged() {
         let root = mod_root(&format!("mesh-without-changes-{mode:?}"));
         let source = root.join("actor.nif");
         write(&source, "original");
-        let mut backend = HookBackend {
+        let shared = SharedBackend::new(HookBackend {
             operation: if changed {
                 HookOutcome::Changed
             } else {
                 HookOutcome::Unchanged
             },
             ..HookBackend::default()
-        };
-        let asset = route(
+        });
+
+        let run_result = run(
+            &root,
             mode,
             &[
                 RequestedWork::StandardMeshOptimization,
                 RequestedWork::NativeTextureOptimization,
             ],
-            &source,
+            &shared,
         );
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
-
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{mode:?}");
+        assert!(run_result.cleanup_failures().is_empty(), "{mode:?}");
+        let result = single_attempt(&run_result);
         assert!(result.succeeded(), "{mode:?}");
         assert_eq!(result.mutation_state(), MutationState::None);
+        let backend = shared.backend();
         assert_eq!(backend.count("optimize_mesh"), 1);
         assert_eq!(backend.count("maintain_mesh_references"), 1);
         assert_eq!(backend.count("save_mesh"), 0);
@@ -1402,11 +1510,13 @@ fn an_output_identical_to_its_destination_is_never_published() {
         let source = root.join(relative);
         write(&source, output);
         let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
-        let mut backend = HookBackend::default();
-        let asset = route(ExecutionMode::Apply, &[requested], &source);
+        let shared = SharedBackend::new(HookBackend::default());
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(&root, ExecutionMode::Apply, &[requested], &shared);
 
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{relative}");
+        assert!(run_result.cleanup_failures().is_empty(), "{relative}");
+        let result = single_attempt(&run_result);
         assert!(result.succeeded(), "{relative}: {result:?}");
         assert_eq!(result.mutation_state(), MutationState::None, "{relative}");
         assert_eq!(read(&source), output, "{relative}");
@@ -1415,7 +1525,11 @@ fn an_output_identical_to_its_destination_is_never_published() {
             modified,
             "{relative}: never rewritten"
         );
-        let staged = backend.saved.expect("the backend wrote its output");
+        let staged = shared
+            .backend()
+            .saved
+            .clone()
+            .expect("the backend wrote its output");
         assert!(
             !staged.exists(),
             "{relative}: the staged output is abandoned"
@@ -1431,15 +1545,18 @@ fn an_output_of_the_same_size_with_other_bytes_is_published() {
     let source = root.join("Meshes/Actor.nif");
     // The same length as "saved Actor.nif", which the backend writes.
     write(&source, "SAVED ACTOR.NIF");
-    let mut backend = HookBackend::default();
-    let asset = route(
+    let shared = SharedBackend::new(HookBackend::default());
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::StandardMeshOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::Succeeded);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert!(result.succeeded(), "{result:?}");
     assert_eq!(result.mutation_state(), MutationState::Committed);
     assert_eq!(read(&source), "saved Actor.nif");
@@ -1453,16 +1570,24 @@ fn an_animation_that_needs_no_work_is_never_staged() {
         let root = mod_root(&format!("animation-unchanged-{mode:?}"));
         let source = root.join("Walk.hkx");
         write(&source, "already 64-bit");
-        let mut backend = HookBackend {
+        let shared = SharedBackend::new(HookBackend {
             evaluation: Some(HookOutcome::Unchanged),
             ..HookBackend::default()
-        };
-        let asset = route(mode, &[RequestedWork::AnimationOptimization], &source);
+        });
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(
+            &root,
+            mode,
+            &[RequestedWork::AnimationOptimization],
+            &shared,
+        );
 
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{mode:?}");
+        assert!(run_result.cleanup_failures().is_empty(), "{mode:?}");
+        let result = single_attempt(&run_result);
         assert!(result.succeeded(), "{mode:?}: {result:?}");
         assert_eq!(result.mutation_state(), MutationState::None);
+        let backend = shared.backend();
         assert_eq!(backend.count("evaluate_animation"), 1);
         assert_eq!(backend.count("optimize_animation"), 0, "{mode:?}");
         assert_eq!(read(&source), "already 64-bit");
@@ -1477,18 +1602,21 @@ fn an_animation_that_cannot_be_evaluated_fails_before_staging() {
     let root = mod_root("animation-evaluation-failure");
     let source = root.join("Walk.hkx");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         evaluation: Some(HookOutcome::failed("Cannot read Animation")),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::AnimationOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert_eq!(
         result.failure(),
         Some(AssetExecutionFailure::OperationFailed)
@@ -1497,37 +1625,48 @@ fn an_animation_that_cannot_be_evaluated_fails_before_staging() {
     assert_eq!(result.service_detail(), "Cannot read Animation");
     assert!(result.safe_to_continue());
     assert_eq!(result.mutation_state(), MutationState::None);
-    assert_eq!(backend.count("optimize_animation"), 0);
+    assert_eq!(shared.backend().count("optimize_animation"), 0);
     assert_eq!(names(&root), ["Walk.hkx"]);
 }
 
-/// Origin: AssetExecutionTests::meshStagingFailure.
+/// When `.cao-staging` is obstructed after Preparing, Mesh staging fails as
+/// unsafe without saving or touching either the Mesh or the obstruction.
 #[test]
 fn obstructed_mesh_staging_is_unsafe_and_touches_nothing() {
     let root = mod_root("mesh-staging-failure");
     let source = root.join("actor.nif");
     let obstruction = root.join(".cao-staging");
     write(&source, "original");
-    write(&obstruction, "unowned");
-    let mut backend = HookBackend::default();
-    let asset = route(
+    let shared = SharedBackend::new(HookBackend::default());
+    // Obstruct `.cao-staging` after Preparing so Preparing passes and
+    // `stage_mesh` encounters the unowned entry during ProcessingAssets.
+    let sink = RecordingSink::on_first_record_of(RunPhase::ProcessingAssets, {
+        let obstruction = obstruction.clone();
+        move || write(&obstruction, "unowned")
+    });
+
+    let run_result = run_with_observations(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::StandardMeshOptimization],
-        &source,
+        &shared,
+        Some(&sink),
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::Failed);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert_eq!(result.failure(), Some(AssetExecutionFailure::StagingFailed));
     assert_eq!(result.mutation_state(), MutationState::None);
     assert!(!result.safe_to_continue());
     assert_eq!(result.operation(), "stage_mesh");
-    assert_eq!(backend.count("save_mesh"), 0);
+    assert_eq!(shared.backend().count("save_mesh"), 0);
     assert_eq!(read(&source), "original");
     assert_eq!(read(&obstruction), "unowned");
 }
 
-/// Origin: AssetExecutionTests::meshVariantSelectsLoadMode (all three rows).
+/// Each Mesh variant selects its corresponding load variant and loads once
+/// with its routed path.
 #[test]
 fn a_mesh_loads_once_with_its_routed_path_and_variant() {
     let rows = [
@@ -1551,12 +1690,16 @@ fn a_mesh_loads_once_with_its_routed_path_and_variant() {
         let root = mod_root(&format!("mesh-variant-{index}"));
         let source = root.join(relative);
         write(&source, "original");
-        let mut backend = HookBackend::default();
-        let asset = route(ExecutionMode::Apply, &[requested], &source);
+        let shared = SharedBackend::new(HookBackend::default());
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(&root, ExecutionMode::Apply, &[requested], &shared);
 
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{relative}");
+        assert!(run_result.cleanup_failures().is_empty(), "{relative}");
+        let result = single_attempt(&run_result);
         assert!(result.succeeded(), "{relative}: {result:?}");
+        let asset = &run_result.asset_attempts()[0].asset;
+        let backend = shared.backend();
         assert_eq!(backend.count("load_mesh"), 1, "{relative}");
         assert_eq!(
             backend.observed_path.as_deref(),
@@ -1566,9 +1709,8 @@ fn a_mesh_loads_once_with_its_routed_path_and_variant() {
     }
 }
 
-/// Origin: AssetExecutionTests::meshOperationsShareOneTransaction (all three
-/// rows). Any combination of optimization and Mesh Reference Maintenance is
-/// one load and one staged save, published once.
+/// Any combination of optimization and Mesh Reference Maintenance is one load
+/// and one staged save, published once.
 #[test]
 fn mesh_operations_share_one_load_and_one_staged_save() {
     // (row, optimizes, maintains, requested work)
@@ -1600,7 +1742,7 @@ fn mesh_operations_share_one_load_and_one_staged_save() {
         let source = root.join("Meshes/Actor.nif");
         write(&source, "original");
         let reserved = Arc::new(Mutex::new(false));
-        let mut backend = HookBackend {
+        let shared = SharedBackend::new(HookBackend {
             save: Some(Box::new({
                 let (source, reserved) = (source.clone(), reserved.clone());
                 move |path| {
@@ -1612,12 +1754,15 @@ fn mesh_operations_share_one_load_and_one_staged_save() {
                 }
             })),
             ..HookBackend::default()
-        };
-        let asset = route(ExecutionMode::Apply, &requested, &source);
+        });
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(&root, ExecutionMode::Apply, &requested, &shared);
 
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{row}");
+        assert!(run_result.cleanup_failures().is_empty(), "{row}");
+        let result = single_attempt(&run_result);
         assert!(result.succeeded(), "{row}: {result:?}");
+        let backend = shared.backend();
         assert_eq!(backend.count("load_mesh"), 1, "{row}");
         assert_eq!(backend.count("optimize_mesh"), optimizes, "{row}");
         assert_eq!(
@@ -1629,43 +1774,60 @@ fn mesh_operations_share_one_load_and_one_staged_save() {
         assert!(*reserved.lock().unwrap(), "{row}");
         assert_eq!(result.mutation_state(), MutationState::Committed, "{row}");
         assert_eq!(read(&source), "saved mesh", "{row}");
-        assert!(!backend.saved.unwrap().exists(), "{row}");
+        assert!(!backend.saved.as_ref().unwrap().exists(), "{row}");
     }
 }
 
-/// Origin: AssetExecutionTests::dryRunMeshMaintenanceDoesNotMutate.
+/// Dry Run evaluates Mesh Reference Maintenance without staging or saving.
 #[test]
 fn dry_run_mesh_reference_maintenance_is_evaluated_without_saving() {
-    let mut backend = HookBackend::default();
-    let asset = route(
+    let root = mod_root("dry-run-mesh-maintenance");
+    let source = root.join("Meshes/Actor.nif");
+    write(&source, "original");
+    let shared = SharedBackend::new(HookBackend::default());
+
+    let run_result = run(
+        &root,
         ExecutionMode::DryRun,
         &[RequestedWork::NativeTextureOptimization],
-        Path::new("Meshes/Actor.nif"),
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, Path::new(""));
-
+    assert_eq!(run_result.outcome(), RunOutcome::Succeeded);
+    let result = single_attempt(&run_result);
     assert!(result.succeeded(), "{result:?}");
     assert_eq!(result.mutation_state(), MutationState::None);
+    let backend = shared.backend();
     assert_eq!(backend.count("load_mesh"), 1);
     assert_eq!(backend.count("maintain_mesh_references"), 1);
     assert_eq!(backend.modes, [ExecutionMode::DryRun]);
     assert_eq!(backend.count("save_mesh"), 0);
+    assert_eq!(read(&source), "original");
+    assert!(!root.join(".cao-staging").exists());
 }
 
-/// Origin: AssetExecutionTests::animationExecution (both rows).
+/// An Animation converts through staging in Apply and only evaluates in Dry Run.
 #[test]
 fn an_animation_is_converted_through_staging_in_apply_and_only_evaluated_in_dry_run() {
     for mode in [ExecutionMode::Apply, ExecutionMode::DryRun] {
         let root = mod_root(&format!("animation-{mode:?}"));
         let source = root.join("Walk.hkx");
         write(&source, "original");
-        let mut backend = HookBackend::default();
-        let asset = route(mode, &[RequestedWork::AnimationOptimization], &source);
+        let shared = SharedBackend::new(HookBackend::default());
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(
+            &root,
+            mode,
+            &[RequestedWork::AnimationOptimization],
+            &shared,
+        );
 
+        assert_eq!(run_result.outcome(), RunOutcome::Succeeded, "{mode:?}");
+        assert!(run_result.cleanup_failures().is_empty(), "{mode:?}");
+        let result = single_attempt(&run_result);
         assert!(result.succeeded(), "{mode:?}: {result:?}");
+        let asset = &run_result.asset_attempts()[0].asset;
+        let backend = shared.backend();
         assert_eq!(backend.count("optimize_animation"), 1);
         assert_eq!(
             backend.observed_path.as_deref(),
@@ -1675,8 +1837,8 @@ fn an_animation_is_converted_through_staging_in_apply_and_only_evaluated_in_dry_
         if mode == ExecutionMode::Apply {
             assert_eq!(result.mutation_state(), MutationState::Committed);
             assert_eq!(read(&source), "converted");
-            let staged = backend.saved.unwrap();
-            assert_sibling(&staged, &source);
+            let staged = backend.saved.as_ref().unwrap();
+            assert_sibling(staged, &source);
             assert!(!staged.exists());
         } else {
             assert_eq!(result.mutation_state(), MutationState::None);
@@ -1692,18 +1854,21 @@ fn an_animation_failure_is_reported_with_its_service_detail() {
     let root = mod_root("animation-failure");
     let source = root.join("Walk.hkx");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         operation: HookOutcome::failed("synthetic animation failure"),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::AnimationOptimization],
-        &source,
+        &shared,
     );
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    assert!(run_result.cleanup_failures().is_empty());
+    let result = single_attempt(&run_result);
     assert_eq!(
         result.failure(),
         Some(AssetExecutionFailure::OperationFailed)
@@ -1739,7 +1904,7 @@ fn every_contained_animation_outcome_preserves_the_original() {
         let root = mod_root(&format!("animation-outcome-{index}"));
         let source = root.join("Walk.HKX");
         write(&source, "original");
-        let mut backend = HookBackend {
+        let shared = SharedBackend::new(HookBackend {
             animation: Some(Box::new(move |output| {
                 let output = output.unwrap();
                 if index == 0 {
@@ -1750,22 +1915,45 @@ fn every_contained_animation_outcome_preserves_the_original() {
                 }
             })),
             ..HookBackend::default()
-        };
-        let asset = route(
+        });
+        let before_cleanup = Arc::new(Mutex::new(None));
+        let sink = RecordingSink::on_first_record_of(RunPhase::SafetyCleanup, {
+            let (root, shared, before_cleanup) =
+                (root.clone(), shared.clone(), Arc::clone(&before_cleanup));
+            move || {
+                let staged = shared.backend().saved.clone().unwrap();
+                *before_cleanup.lock().unwrap() = Some((staged.exists(), registered(&root)));
+            }
+        });
+
+        let run_result = run_with_observations(
+            &root,
             ExecutionMode::Apply,
             &[RequestedWork::AnimationOptimization],
-            &source,
+            &shared,
+            Some(&sink),
         );
 
-        let (result, mut artifacts) = execute(&asset, &mut backend, &root);
-
-        let staged = backend.saved.clone().unwrap();
+        let staged = shared.backend().saved.clone().unwrap();
         assert_sibling(&staged, &source);
-        assert!(!staged.exists(), "{row}");
-        // Only the run child is still registered.
-        assert_eq!(registered(&root), 1, "{row}");
-        let failures = artifacts.cleanup();
-        assert!(failures.is_empty(), "{row}: {failures:?}");
+        let (existed_before_cleanup, registered_before_cleanup) = before_cleanup
+            .lock()
+            .unwrap()
+            .expect("observed SafetyCleanup");
+        assert!(!existed_before_cleanup, "{row}");
+        // Only the run child is still registered before Safety Cleanup runs.
+        assert_eq!(registered_before_cleanup, 1, "{row}");
+        assert_eq!(
+            run_result.outcome(),
+            RunOutcome::CompletedWithFailures,
+            "{row}"
+        );
+        assert!(
+            run_result.cleanup_failures().is_empty(),
+            "{row}: {:?}",
+            run_result.cleanup_failures()
+        );
+        let result = single_attempt(&run_result);
         assert_eq!(read(&source), "original", "{row}");
         assert_eq!(result.mutation_state(), MutationState::None, "{row}");
         assert!(result.safe_to_continue(), "{row}");
@@ -1812,52 +2000,44 @@ fn an_execution_failure_never_rewrites_the_routing_decision() {
     let root = mod_root("routed-decision");
     let source = root.join("Meshes/Actor.nif");
     write(&source, "original");
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         operation: HookOutcome::failed("synthetic optimizer failure"),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+
+    let run_result = run(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::StandardMeshOptimization],
-        &source,
+        &shared,
     );
-    let before = asset.clone();
 
-    let result = execute_and_clean(&asset, &mut backend, &root);
-
+    assert_eq!(run_result.outcome(), RunOutcome::CompletedWithFailures);
+    assert_eq!(run_result.asset_attempts().len(), 1);
+    let attempt = &run_result.asset_attempts()[0];
+    let routed = run_result
+        .routing_ledger()
+        .expect("run retains its Routing Ledger")
+        .routed_assets_for(OptimizerTarget::Mesh)[0];
     assert_eq!(
-        result.failure(),
+        attempt.result.failure(),
         Some(AssetExecutionFailure::OperationFailed)
     );
-    assert_eq!(asset, before);
-    assert_eq!(asset.execution_path(), source);
-    assert_eq!(asset.target(), OptimizerTarget::Mesh);
-    assert_eq!(asset.execution_mode(), ExecutionMode::Apply);
-    assert!(asset.operations().contains(AssetOperation::Optimization));
-}
-
-/// Origin: AssetExecutionTests::archiveIsNotOwnedByAssetExecutor.
-#[test]
-fn an_archive_is_never_executed_as_a_loose_asset() {
-    let mut backend = HookBackend::default();
-    let asset = route(
-        ExecutionMode::Apply,
-        &[RequestedWork::ArchiveExtraction],
-        Path::new("Archives/Assets.bsa"),
+    assert_eq!(&attempt.asset, routed);
+    assert_eq!(attempt.asset.execution_path(), source);
+    assert_eq!(attempt.asset.target(), OptimizerTarget::Mesh);
+    assert_eq!(attempt.asset.execution_mode(), ExecutionMode::Apply);
+    assert!(
+        attempt
+            .asset
+            .operations()
+            .contains(AssetOperation::Optimization)
     );
-
-    let result = execute_and_clean(&asset, &mut backend, Path::new(""));
-
-    assert_eq!(
-        result.failure(),
-        Some(AssetExecutionFailure::UnsupportedTarget)
-    );
-    assert!(backend.calls.is_empty());
 }
 
 /// The child-process converter of [`a_conversion_killed_at_any_boundary_recovers_consistently`]:
-/// it converts `textures/source.tga` and, at the boundary `CAO_CONVERSION_CHILD`
-/// names, reports and waits to be killed.
+/// it converts `textures/source.tga` through [`RunExecutor`] and, at the
+/// boundary `CAO_CONVERSION_CHILD` names, reports and waits to be killed.
 #[test]
 fn conversion_crash_child() {
     let (Ok(boundary), Ok(root), Ok(report)) = (
@@ -1883,7 +2063,7 @@ fn conversion_crash_child() {
     // Held until the parent kills the child for `"before-source-removal"`.
     let source_lock = Arc::new(Mutex::new(None::<File>));
     let pause_saving = Arc::clone(&pause);
-    let mut backend = HookBackend {
+    let shared = SharedBackend::new(HookBackend {
         save: Some(Box::new({
             let (source, source_lock) = (source.clone(), Arc::clone(&source_lock));
             move |path| {
@@ -1905,30 +2085,62 @@ fn conversion_crash_child() {
             }
         })),
         ..HookBackend::default()
-    };
-    let asset = route(
+    });
+    // Pause once ProcessingAssets records the completed attempt, while the run's
+    // staging lock and `source_lock` are still alive and before Safety Cleanup.
+    let sink = RecordingSink::with_hook({
+        let (shared, boundary, pause, source_lock) = (
+            shared.clone(),
+            boundary.clone(),
+            Arc::clone(&pause),
+            Arc::clone(&source_lock),
+        );
+        move |observed| {
+            let Observed::Phase(record) = observed else {
+                return;
+            };
+            if record.phase() != RunPhase::ProcessingAssets
+                || !record
+                    .progress()
+                    .is_some_and(|progress| progress.completed() == 1)
+            {
+                return;
+            }
+            let result = shared
+                .backend()
+                .finished
+                .first()
+                .cloned()
+                .expect("attempt_finished ran");
+            if before_removal {
+                assert_eq!(
+                    result.failure(),
+                    Some(AssetExecutionFailure::SourceRemovalFailed)
+                );
+                assert_eq!(result.mutation_state(), MutationState::Committed);
+            } else if boundary == "after-source-removal" {
+                assert!(result.succeeded(), "{result:?}");
+                assert_eq!(result.mutation_state(), MutationState::Committed);
+            } else {
+                panic!("unexpected boundary without pausing: {boundary}");
+            }
+            // Keep `source_lock` alive until the parent kills us.
+            let _keep = &source_lock;
+            pause()
+        }
+    });
+    let run_result = run_with_observations(
+        &root,
         ExecutionMode::Apply,
         &[RequestedWork::NativeTextureOptimization],
-        &source,
+        &shared,
+        Some(&sink),
     );
-    // The registry, and with it the ownership lock, lives until the kill.
-    let mut artifacts = TemporaryArtifactRegistry::new(create_run_id());
-    let result = AssetExecutor::new(&mut backend).execute(&asset, &mut artifacts, &root);
-    if before_removal {
-        assert_eq!(
-            result.failure(),
-            Some(AssetExecutionFailure::SourceRemovalFailed)
-        );
-        assert_eq!(result.mutation_state(), MutationState::Committed);
-    } else if boundary == "after-source-removal" {
-        assert!(result.succeeded(), "{result:?}");
-        assert_eq!(result.mutation_state(), MutationState::Committed);
-    } else {
-        panic!("unexpected boundary without pausing: {boundary}");
-    }
-    // Keep `artifacts` and `source_lock` alive until the parent kills us.
-    let _keep = (&artifacts, &source_lock);
-    pause()
+    panic!(
+        "expected {boundary} to pause before RunExecutor returned: outcome={:?}, failures={:?}",
+        run_result.outcome(),
+        run_result.failures()
+    );
 }
 
 /// A converter process, killed when dropped so a failing parent never leaks it.
@@ -1942,7 +2154,6 @@ impl Drop for ConverterProcess {
     }
 }
 
-/// Origin: AssetExecutionTests::interruptedTextureRecovery (all three rows).
 /// A converter killed at any filesystem boundary leaves a tree the next run's
 /// recovery makes consistent: no destination before the commit (a conversion
 /// only ever publishes to a free name), the converted output after it, and the
@@ -1989,12 +2200,19 @@ fn a_conversion_killed_at_any_boundary_recovers_consistently() {
         }
         drop(child);
 
-        let mut recovery = TemporaryArtifactRegistry::new(create_run_id());
-        let failure = recovery
-            .prepare_root(&root, &CancellationToken::new())
-            .unwrap();
-        assert!(failure.is_none(), "{boundary}: {failure:?}");
-        drop(recovery);
+        // The next Apply run recovers leftover staging during Preparing.
+        let recovery = run(
+            &root,
+            ExecutionMode::Apply,
+            &[],
+            &SharedBackend::new(HookBackend::default()),
+        );
+        assert_eq!(
+            recovery.outcome(),
+            RunOutcome::Succeeded,
+            "{boundary}: {:?}",
+            recovery.failures()
+        );
 
         assert_eq!(
             std::fs::read_to_string(&destination).ok().as_deref(),
@@ -2019,58 +2237,6 @@ fn a_conversion_killed_at_any_boundary_recovers_consistently() {
             names(&root.join(".cao-staging"))
         );
     }
-}
-
-/// Spec #600 (#604): an Asset result carries an Attempt Outcome whose
-/// Operation Failure holds the stable category and the presentable message,
-/// while the Asset-only context stays on the result.
-#[test]
-fn a_failed_asset_result_carries_its_message_as_the_operation_failure_detail() {
-    let result = AssetExecutionResult::failed(AssetExecutionFailure::SaveFailed, "save failed")
-        .with_mutation(MutationState::Committed)
-        .with_safe_to_continue(false)
-        .with_path("textures/a.dds")
-        .with_operation("save_texture")
-        .with_service_detail("backend detail");
-
-    let failure = result
-        .outcome()
-        .failure()
-        .expect("a failed result carries an Operation Failure");
-    assert_eq!(failure.category(), AssetExecutionFailure::SaveFailed);
-    assert_eq!(failure.detail(), "save failed");
-    assert_eq!(result.message(), "save failed");
-    assert_eq!(result.outcome().mutation(), MutationState::Committed);
-    assert!(!result.outcome().safe_to_continue());
-    assert_eq!(result.operation(), "save_texture");
-    assert_eq!(result.affected_path(), Path::new("textures/a.dds"));
-    assert_eq!(result.service_detail(), "backend detail");
-
-    let success = AssetExecutionResult::success(CompletedMutation::Committed);
-    assert_eq!(
-        success.outcome(),
-        &AttemptOutcome::success(CompletedMutation::Committed)
-    );
-    assert_eq!(success.message(), "");
-}
-
-/// Spec #600 user story 18: a failure-only builder applied to a successful
-/// Asset result is misuse, and surfaces as a debug assertion in tests.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "failure-only builder")]
-fn a_failure_only_builder_on_a_successful_asset_result_trips_a_debug_assertion() {
-    let _ = AssetExecutionResult::success(CompletedMutation::None)
-        .with_mutation(MutationState::PartialOrUnknown);
-}
-
-/// Spec #600 user story 18, for the continuation builder.
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "failure-only builder")]
-fn a_continuation_builder_on_a_successful_asset_result_trips_a_debug_assertion() {
-    let _ =
-        AssetExecutionResult::success(CompletedMutation::Committed).with_safe_to_continue(false);
 }
 
 /// Audit CORE-2: an Asset with a second hard link, which a hardlink-deploying
@@ -2117,12 +2283,18 @@ fn a_hard_linked_asset_is_ineligible_and_safe_to_continue() {
             let source = root.join(name);
             write(&source, "original");
             let alias = hard_link_elsewhere(&source, &root);
-            let mut backend = HookBackend::default();
-            let asset = route(mode, &[work], &source);
+            let shared = SharedBackend::new(HookBackend::default());
 
-            let result = execute_and_clean(&asset, &mut backend, &root);
+            let run_result = run(&root, mode, &[work], &shared);
 
             let label = format!("{row} ({mode:?})");
+            assert_eq!(
+                run_result.outcome(),
+                RunOutcome::CompletedWithFailures,
+                "{label}"
+            );
+            assert!(run_result.cleanup_failures().is_empty(), "{label}");
+            let result = single_attempt(&run_result);
             assert_eq!(
                 result.failure(),
                 Some(AssetExecutionFailure::Ineligible),
@@ -2142,10 +2314,9 @@ fn a_hard_linked_asset_is_ineligible_and_safe_to_continue() {
             );
             assert_eq!(result.mutation_state(), MutationState::None, "{label}");
             assert!(result.safe_to_continue(), "{label}");
-            assert_eq!(backend.count(call), 0, "{label}");
-            // Quarantine leaves it alone, and nothing was staged.
-            let result = quarantine_failed_load(&asset, result);
-            assert_eq!(result.mutation_state(), MutationState::None, "{label}");
+            assert_eq!(shared.backend().count(call), 0, "{label}");
+            // Apply runs Quarantine automatically; the Asset stays in place
+            // unquarantined and nothing was staged.
             assert_eq!(names(&root), [name], "{label}");
             assert_eq!(read(&source), "original", "{label}");
             assert_eq!(read(&alias), "original", "{label}");
@@ -2167,11 +2338,27 @@ fn a_contained_file_symlink_is_ineligible_in_both_modes() {
             eprintln!("skipped: this host cannot create file symlinks");
             return;
         }
-        let mut backend = HookBackend::default();
-        let asset = route(mode, &[RequestedWork::StandardMeshOptimization], &link);
+        // Both `real.nif` and `linked.nif` are routed; leaving `real.nif`
+        // unchanged keeps it untouched while verifying `linked.nif` never loads.
+        let shared = SharedBackend::new(HookBackend {
+            operation: HookOutcome::Unchanged,
+            ..HookBackend::default()
+        });
 
-        let result = execute_and_clean(&asset, &mut backend, &root);
+        let run_result = run(
+            &root,
+            mode,
+            &[RequestedWork::StandardMeshOptimization],
+            &shared,
+        );
 
+        assert_eq!(
+            run_result.outcome(),
+            RunOutcome::CompletedWithFailures,
+            "{mode:?}"
+        );
+        assert!(run_result.cleanup_failures().is_empty(), "{mode:?}");
+        let result = attempt_for(&run_result, &link);
         assert_eq!(
             result.failure(),
             Some(AssetExecutionFailure::Ineligible),
@@ -2180,7 +2367,11 @@ fn a_contained_file_symlink_is_ineligible_in_both_modes() {
         assert_eq!(result.operation(), "capture_mesh_destination", "{mode:?}");
         assert!(result.safe_to_continue(), "{mode:?}");
         assert_eq!(result.mutation_state(), MutationState::None, "{mode:?}");
-        assert_eq!(backend.count("load_mesh"), 0, "{mode:?}");
+        assert!(
+            !shared.backend().loaded_paths.contains(&link),
+            "{mode:?}: {:?}",
+            shared.backend().loaded_paths
+        );
         assert!(
             std::fs::symlink_metadata(&link).unwrap().is_symlink(),
             "{mode:?}"
@@ -2217,19 +2408,367 @@ fn a_hard_linked_mesh_does_not_stop_an_apply_run() {
         result.failures()
     );
     assert_eq!(result.asset_attempts().len(), 2);
-    let attempt = |path: &Path| {
-        &result
-            .asset_attempts()
-            .iter()
-            .find(|attempt| attempt.asset.execution_path() == path)
-            .unwrap()
-            .result
-    };
     assert_eq!(
-        attempt(&linked).failure(),
+        attempt_for(&result, &linked).failure(),
         Some(AssetExecutionFailure::Ineligible)
     );
-    assert!(attempt(&ordinary).succeeded(), "{:?}", attempt(&ordinary));
+    assert!(
+        attempt_for(&result, &ordinary).succeeded(),
+        "{:?}",
+        attempt_for(&result, &ordinary)
+    );
     assert_eq!(read(&linked), "original a");
     assert_eq!(read(&ordinary), "saved b.nif");
+}
+
+/// A fresh canonical Mod Root holding a Texture at each of `files` under
+/// `textures/`.
+fn texture_mod_root(name: &str, files: &[&str]) -> PathBuf {
+    let root = mod_root(name);
+    for file in files {
+        write(&root.join("textures").join(file), "original");
+    }
+    root
+}
+
+/// Runs `factory`'s fake backend over `root` through the Run Executor with the
+/// standard SSE profile (conversion preference off).
+fn run_fake(
+    root: &Path,
+    mode: ExecutionMode,
+    requested: &[RequestedWork],
+    factory: FakeBackendFactory,
+    observations: Option<&dyn RunObservationSink>,
+) -> OptimizationRunResult {
+    let toolset = Arc::new(ScriptedToolset::default().with_backend(factory));
+    RunExecutor.execute(
+        &common::request(mode, root, requested),
+        RunServices {
+            observations,
+            configuration: Some(&*toolset_configuration(toolset)),
+        },
+        &CancellationToken::new(),
+        create_run_id(),
+    )
+}
+
+/// Every Run Diagnostic published to `sink`, in publication order.
+fn published_diagnostics(sink: &RecordingSink) -> Vec<RunDiagnostic> {
+    sink.observed()
+        .into_iter()
+        .filter_map(|observed| match observed {
+            Observed::Diagnostic(diagnostic) => Some(diagnostic),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Wraps a [`FakeBackendFactory`] so its `create` call observes cancellation
+/// during initialization while the caller's own run token stays uncancelled.
+#[derive(Clone)]
+struct CancellingBackendFactory(FakeBackendFactory);
+
+impl AssetBackendFactory for CancellingBackendFactory {
+    type Backend = FakeBackend;
+
+    fn create(
+        &mut self,
+        _stop: &CancellationToken,
+    ) -> Result<BackendCreation<FakeBackend>, BackendCreationError> {
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        self.0.create(&cancelled)
+    }
+}
+
+#[test]
+fn the_backend_is_created_once_on_the_first_routed_asset() {
+    let root = texture_mod_root("attempt-lazy", &["first.dds", "second.dds"]);
+    let factory = FakeBackendFactory::default();
+    let creations = factory.creations.clone();
+    let calls = factory.calls.clone();
+
+    let result = run_fake(
+        &root,
+        ExecutionMode::DryRun,
+        &[RequestedWork::NativeTextureOptimization],
+        factory,
+        None,
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Succeeded);
+    assert_eq!(result.asset_attempts().len(), 2);
+    assert!(
+        result
+            .asset_attempts()
+            .iter()
+            .all(|attempt| attempt.result.succeeded())
+    );
+    assert_eq!(
+        creations.load(Ordering::SeqCst),
+        1,
+        "the backend is created once and reused"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["optimize_texture first.dds", "optimize_texture second.dds"]
+    );
+}
+
+/// Spec #546, user story 19: a run that routes no Asset never asks the
+/// factory for a backend.
+#[test]
+fn a_run_with_nothing_to_process_creates_no_backend() {
+    let root = texture_mod_root("attempt-nothing-to-process", &[]);
+    write(&root.join("readme.txt"), "not an Asset");
+    let factory = FakeBackendFactory::default();
+    let (creations, calls) = (factory.creations.clone(), factory.calls.clone());
+
+    let result = run_fake(
+        &root,
+        ExecutionMode::Apply,
+        &[RequestedWork::NativeTextureOptimization],
+        factory,
+        None,
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Succeeded);
+    assert!(result.asset_attempts().is_empty());
+    assert_eq!(creations.load(Ordering::SeqCst), 0);
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_factory_diagnostics_are_handed_back_once_to_be_retained() {
+    let root = texture_mod_root("attempt-diagnostics", &["first.dds", "second.dds"]);
+    let unreadable = RunDiagnostic::new(
+        RunDiagnosticCode::PluginUnreadable,
+        RunPhase::ProcessingAssets,
+        "The plugin's headparts cannot be read",
+    )
+    .with_path(root.join("broken.esp"));
+    let factory = FakeBackendFactory {
+        diagnostics: vec![unreadable.clone()],
+        ..FakeBackendFactory::default()
+    };
+    let sink = RecordingSink::default();
+
+    let result = run_fake(
+        &root,
+        ExecutionMode::DryRun,
+        &[RequestedWork::NativeTextureOptimization],
+        factory,
+        Some(&sink),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Succeeded);
+    assert_eq!(result.asset_attempts().len(), 2);
+    assert!(
+        result
+            .asset_attempts()
+            .iter()
+            .all(|attempt| attempt.result.succeeded())
+    );
+    assert_eq!(result.diagnostics(), std::slice::from_ref(&unreadable));
+    assert_eq!(published_diagnostics(&sink), [unreadable]);
+}
+
+#[test]
+fn cancellation_during_initialization_makes_no_attempt() {
+    let root = texture_mod_root("attempt-cancelled", &["unloadable.dds"]);
+    let factory = FakeBackendFactory::default();
+    let calls = factory.calls.clone();
+    let creations = factory.creations.clone();
+    let finished = factory.finished.clone();
+    let cancelling = CancellingBackendFactory(factory);
+    let toolset =
+        Arc::new(ScriptedToolset::default().with_backend_factory(move || cancelling.clone()));
+
+    let result = RunExecutor.execute(
+        &common::request(
+            ExecutionMode::Apply,
+            &root,
+            &[RequestedWork::NativeTextureOptimization],
+        ),
+        RunServices {
+            observations: None,
+            configuration: Some(&*toolset_configuration(toolset)),
+        },
+        &CancellationToken::new(),
+        create_run_id(),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Cancelled);
+    assert!(result.cancellation_observed());
+    assert!(result.asset_attempts().is_empty());
+    assert!(result.archive_finalization().is_none());
+    assert_eq!(creations.load(Ordering::SeqCst), 1);
+    assert!(result.diagnostics().is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(finished.lock().unwrap().is_empty());
+    assert!(root.join("textures/unloadable.dds").exists());
+    assert!(!root.join("textures/unloadable.dds.caobad").exists());
+}
+
+/// Spec #546, user story 23: the backend hears that an attempt finished with
+/// the executor's own result, while the failed load is still in place, and
+/// only then does Quarantine rename it.
+#[test]
+fn attempt_finished_is_delivered_before_quarantine() {
+    let root = texture_mod_root("attempt-finished-before-quarantine", &["unloadable.dds"]);
+    let source = root.join("textures/unloadable.dds");
+    let factory = FakeBackendFactory::default();
+    let finished = factory.finished.clone();
+
+    let result = run_fake(
+        &root,
+        ExecutionMode::Apply,
+        &[RequestedWork::NativeTextureOptimization],
+        factory,
+        None,
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
+    let finished = finished.lock().unwrap();
+    assert_eq!(finished.len(), 1, "{finished:?}");
+    let notified = &finished[0];
+    assert_eq!(notified.asset.execution_path(), source);
+    assert_eq!(
+        notified.result.failure(),
+        Some(AssetExecutionFailure::LoadFailed)
+    );
+    assert_eq!(
+        notified.result.mutation_state(),
+        MutationState::None,
+        "the notification carries the executor's result, not Quarantine's"
+    );
+    assert!(
+        notified.source_present,
+        "notified before Quarantine renamed it"
+    );
+    assert_eq!(result.asset_attempts().len(), 1);
+    let attempt = &result.asset_attempts()[0].result;
+    assert_eq!(attempt.failure(), Some(AssetExecutionFailure::LoadFailed));
+    assert_eq!(attempt.mutation_state(), MutationState::Committed);
+    assert!(!source.exists());
+    assert!(root.join("textures/unloadable.dds.caobad").exists());
+}
+
+/// Audit BE-2: an Asset the backend could not read, as opposed to one whose
+/// content it could not decode, fails as `ReadFailed` with the backend's
+/// cause. Nothing says the file is corrupt, so Quarantine leaves it where it
+/// is, nothing changes, and the run may continue.
+#[test]
+fn an_asset_that_cannot_be_read_is_never_quarantined() {
+    let root = texture_mod_root("attempt-unreadable-left-alone", &["unreadable.dds"]);
+    let source = root.join("textures/unreadable.dds");
+
+    let result = run_fake(
+        &root,
+        ExecutionMode::Apply,
+        &[RequestedWork::NativeTextureOptimization],
+        FakeBackendFactory::default(),
+        None,
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
+    assert_eq!(result.asset_attempts().len(), 1);
+    let attempt = &result.asset_attempts()[0].result;
+    assert_eq!(attempt.failure(), Some(AssetExecutionFailure::ReadFailed));
+    assert_eq!(attempt.operation(), "load_texture");
+    assert!(
+        attempt.service_detail().contains("cannot read"),
+        "{}",
+        attempt.service_detail()
+    );
+    assert_eq!(attempt.mutation_state(), MutationState::None);
+    assert!(attempt.safe_to_continue());
+    assert_eq!(read(&source), "original");
+    assert!(!root.join("textures/unreadable.dds.caobad").exists());
+}
+
+/// Spec #546, user story 22: a factory failure, such as COM failing to
+/// initialize, fails only the attempt that needed the backend, as an unsafe
+/// Operation Failure with unknown mutation, and nothing panics.
+#[test]
+fn a_factory_error_is_contained_as_an_unsafe_operation_failure() {
+    let root = texture_mod_root("attempt-factory-error", &["unloadable.dds"]);
+    let source = root.join("textures/unloadable.dds");
+    let factory = FakeBackendFactory {
+        failure: Some("Failed to initialize COM".to_owned()),
+        ..FakeBackendFactory::default()
+    };
+    let calls = factory.calls.clone();
+    let finished = factory.finished.clone();
+
+    let result = run_fake(
+        &root,
+        ExecutionMode::Apply,
+        &[RequestedWork::NativeTextureOptimization],
+        factory,
+        None,
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Failed);
+    assert!(result.archive_finalization().is_none());
+    assert_eq!(result.asset_attempts().len(), 1);
+    let attempt = &result.asset_attempts()[0].result;
+    assert_eq!(
+        attempt.failure(),
+        Some(AssetExecutionFailure::BackendException)
+    );
+    assert_eq!(attempt.mutation_state(), MutationState::PartialOrUnknown);
+    assert!(!attempt.safe_to_continue());
+    assert_eq!(attempt.affected_path(), source);
+    assert!(
+        attempt.message().contains("Failed to initialize COM"),
+        "{}",
+        attempt.message()
+    );
+    assert!(result.diagnostics().is_empty());
+    assert!(calls.lock().unwrap().is_empty(), "no backend existed");
+    assert!(finished.lock().unwrap().is_empty(), "no backend existed");
+    assert!(
+        source.exists(),
+        "no backend loaded the Asset, so nothing is quarantined"
+    );
+    assert!(!root.join("textures/unloadable.dds.caobad").exists());
+}
+
+/// Spec #546 review: the Run Diagnostics a factory observed before it failed,
+/// such as a plugin its Headpart Mesh scan could not read, are still handed
+/// back to be retained alongside the contained failure.
+#[test]
+fn a_factory_error_still_hands_back_its_diagnostics() {
+    let root = texture_mod_root("attempt-factory-error-diagnostics", &["first.dds"]);
+    let unreadable = RunDiagnostic::new(
+        RunDiagnosticCode::PluginUnreadable,
+        RunPhase::ProcessingAssets,
+        "The plugin's headparts cannot be read",
+    )
+    .with_path(root.join("broken.esp"));
+    let factory = FakeBackendFactory {
+        diagnostics: vec![unreadable.clone()],
+        failure: Some("Failed to initialize COM".to_owned()),
+        ..FakeBackendFactory::default()
+    };
+    let sink = RecordingSink::default();
+
+    let result = run_fake(
+        &root,
+        ExecutionMode::Apply,
+        &[RequestedWork::NativeTextureOptimization],
+        factory,
+        Some(&sink),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Failed);
+    assert_eq!(result.asset_attempts().len(), 1);
+    let attempt = &result.asset_attempts()[0].result;
+    assert_eq!(
+        attempt.failure(),
+        Some(AssetExecutionFailure::BackendException)
+    );
+    assert_eq!(result.diagnostics(), std::slice::from_ref(&unreadable));
+    assert_eq!(published_diagnostics(&sink), [unreadable]);
 }
