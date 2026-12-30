@@ -11,10 +11,11 @@ mod common;
 use std::path::Path;
 use std::rc::Rc;
 
-use cao_gui::App;
 use cao_gui::ui::{LogRow, LogSeverity, LogTab};
+use cao_gui::{App, ApplicationLog};
 use common::*;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use log::LevelFilter;
 use slint::{ComponentHandle, Model};
 
 /// Runs the event loop until everything queued so far, such as the Log tab's
@@ -52,6 +53,7 @@ fn the_log_tab_mirrors_the_application_log() {
     edit_ini(&app_dir, "TES5/settings.ini", "bDebugLog", "true");
 
     let log = cao_gui::bootstrap_log(&app_dir).unwrap();
+    assert_eq!(log::max_level(), LevelFilter::Trace);
     log::warn!("logged before the window existed");
     let (app, desktop) = open(&app_dir);
     app.attach_log(log);
@@ -122,7 +124,7 @@ fn records_from_other_threads_show_in_order(app: &App) {
 fn open_log_file_opens_the_current_file(
     app: &App,
     desktop: &Rc<FakeDesktop>,
-    log: &'static cao_optimizers::application_log::ApplicationLog,
+    log: &'static ApplicationLog,
 ) {
     log::info!("logged just before the click");
     click_menu(app.window(), "Tools");
@@ -143,31 +145,55 @@ fn open_log_file_opens_the_current_file(
     assert!(read(&log.path()).contains("logged just before the click"));
 }
 
-fn toggling_debug_logging_keeps_logging(
-    app: &App,
-    log: &'static cao_optimizers::application_log::ApplicationLog,
-) {
+fn toggling_debug_logging_keeps_logging(app: &App, log: &'static ApplicationLog) {
     let path = log.path();
 
-    // Off: verbose records stop, and info records keep coming (deviation 23).
+    // Off: debug and verbose records stop, the installed max level drops to
+    // Info, and info records keep going into the same file.
     click_menu(app.window(), "Tools");
     click_menu(app.window(), "Enable debug log");
     assert!(!app.window().get_debug_log());
+    assert_eq!(log::max_level(), LevelFilter::Info);
+    log::debug!("debug while debug logging is off");
     log::trace!("verbose while debug logging is off");
     log::info!("info while debug logging is off");
 
-    // On again: verbose records come back, into the same file.
+    // On again: the installed max level rises to Trace and debug/verbose
+    // records come back into the same file with their module path and line.
     click_menu(app.window(), "Tools");
     click_menu(app.window(), "Enable debug log");
     assert!(app.window().get_debug_log());
+    assert_eq!(log::max_level(), LevelFilter::Trace);
+    log::debug!("debug after debug logging is back on");
     log::trace!("verbose after debug logging is back on");
     pump();
 
     assert_eq!(log.path(), path);
     let file = read(&path);
-    assert!(!file.contains("verbose while debug logging is off"));
-    assert!(file.contains("info while debug logging is off"));
-    assert!(file.contains("verbose after debug logging is back on"));
+    let module = module_path!();
+    assert!(!file.contains("debug while debug logging is off"), "{file}");
+    assert!(
+        !file.contains("verbose while debug logging is off"),
+        "{file}"
+    );
+    assert!(
+        file.contains("[INFO] info while debug logging is off"),
+        "{file}"
+    );
+    assert!(
+        file.lines().any(|line| {
+            line.contains(&format!(" DEBUG{{{module}@"))
+                && line.contains("} debug after debug logging is back on")
+        }),
+        "{file}"
+    );
+    assert!(
+        file.lines().any(|line| {
+            line.contains(&format!(" VERB {{{module}@"))
+                && line.contains("} verbose after debug logging is back on")
+        }),
+        "{file}"
+    );
     let shown: Vec<String> = rows(app)
         .into_iter()
         .map(|row| row.text.to_string())
@@ -180,7 +206,17 @@ fn toggling_debug_logging_keeps_logging(
     assert!(
         shown
             .iter()
+            .any(|text| text.ends_with("debug after debug logging is back on"))
+    );
+    assert!(
+        shown
+            .iter()
             .any(|text| text.ends_with("verbose after debug logging is back on"))
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|text| text.ends_with("debug while debug logging is off"))
     );
     assert!(
         !shown
@@ -189,11 +225,7 @@ fn toggling_debug_logging_keeps_logging(
     );
 }
 
-fn selecting_a_profile_stamps_a_new_log(
-    app: &App,
-    app_dir: &Path,
-    log: &'static cao_optimizers::application_log::ApplicationLog,
-) {
+fn selecting_a_profile_stamps_a_new_log(app: &App, app_dir: &Path, log: &'static ApplicationLog) {
     let ui = app.window();
     let index = ui
         .get_profiles()
@@ -218,7 +250,9 @@ fn selecting_a_profile_stamps_a_new_log(
 
     // The tab mirrors the new file, which starts empty. SSE logs at the info
     // level, as its `settings.ini` says.
+    assert_eq!(log::max_level(), LevelFilter::Info);
     assert_eq!(rows(app), Vec::<LogRow>::new());
+    log::debug!("debug under SSE");
     log::trace!("verbose under SSE");
     log::info!("info under SSE");
     pump();
@@ -228,5 +262,8 @@ fn selecting_a_profile_stamps_a_new_log(
         .collect();
     assert_eq!(shown.len(), 1, "{shown:?}");
     assert!(shown[0].ends_with("info under SSE"));
-    assert!(read(&path).contains("info under SSE"));
+    let file = read(&path);
+    assert!(file.contains("[INFO] info under SSE"), "{file}");
+    assert!(!file.contains("debug under SSE"), "{file}");
+    assert!(!file.contains("verbose under SSE"), "{file}");
 }

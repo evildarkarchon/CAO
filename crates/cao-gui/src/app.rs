@@ -15,13 +15,13 @@ use cao_core::run::OptimizationRunService;
 use cao_gui_ui::{
     AboutSlintDialog, ChoiceDialog, FormatItem, FormatsDialog, MainWindow, TextInputDialog,
 };
-use cao_optimizers::application_log::ApplicationLog;
 use cao_profiles::{ClosedSet, OptimizationMode, ProfileError, UnwantedFormat};
 use slint::{
     CloseRequestResponse, ComponentHandle, FilterModel, Model, ModelRc, SharedString, VecModel,
 };
 
 use self::profile_form::{ProfileForm, SaveScope};
+use crate::application_log::ApplicationLog;
 use crate::desktop::{Desktop, MessageLevel};
 use crate::log_tab::AttachedLog;
 use crate::modal::ModalSlot;

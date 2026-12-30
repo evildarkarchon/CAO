@@ -7,8 +7,7 @@
 
 mod common;
 
-use cao_gui::MessageLevel;
-use cao_optimizers::application_log::ApplicationLog;
+use cao_gui::{ApplicationLog, MessageLevel};
 use common::*;
 
 /// The messages shown so far, as (level, title, text).

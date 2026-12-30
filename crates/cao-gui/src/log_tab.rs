@@ -1,24 +1,24 @@
-//! The Log tab over the process's Application Log (#511).
+//! The Log tab over the process's Application Log.
 //!
 //! The sink's [`LogFeed`] queues plain rows from whichever thread logged and
 //! wakes the tab once each time its queue goes from empty to non-empty; the
 //! wake schedules one drain on the event loop, which moves the rows into the
 //! `LogTab.rows` model. Attaching replays the session's rows from bootstrap
-//! onward, so the tab shows startup records before any run and is never cut to
-//! the current rotation chunk (deviation 24).
+//! onward, so the tab shows startup records before any run and is not truncated
+//! when the live log file rotates.
 //!
-//! The model holds the log's rows (at most [`MAX_FEED_ROWS`], newest kept),
-//! then the run-detail rows (#510), which are GUI-only and never dropped.
+//! The model holds the log's rows (at most [`ApplicationLog::MAX_FEED_ROWS`],
+//! newest kept), then the Run Evidence rows, which are GUI-only and never
+//! dropped.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
 use cao_gui_ui::{LogRow, LogSeverity, LogTab, MainWindow};
-use cao_optimizers::application_log::{
-    self, ApplicationLog, FeedUpdate, LogError, LogFeed, LogLine, MAX_FEED_ROWS,
-};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+use crate::application_log::{self, ApplicationLog, FeedUpdate, LogError, LogFeed, LogLine};
 
 /// The window's end of the Application Log: the sink, the install it stamps
 /// paths under, and the feed the Log tab drains.
@@ -117,7 +117,7 @@ impl AttachedLog {
     }
 
     /// Switches debug logging on or off in the current file: the level and
-    /// layout change, the file and the tab's rows stay (deviation 23).
+    /// layout change while the file and the tab's rows stay.
     ///
     /// # Errors
     /// None in practice: the file is not reopened.
@@ -161,14 +161,14 @@ fn with_rows<R>(window: &MainWindow, action: impl FnOnce(&VecModel<LogRow>) -> R
 }
 
 /// Applies one drain: a reset drops the log's rows first; the new rows go after
-/// the log's rows and before the run-detail rows; then the oldest log rows go
-/// beyond [`MAX_FEED_ROWS`].
+/// the log's rows and before the Run Evidence rows; then the oldest log rows go
+/// beyond [`ApplicationLog::MAX_FEED_ROWS`].
 fn apply(rows: &VecModel<LogRow>, update: FeedUpdate) {
     let total = rows.row_count();
     let logged = total - trailing_details(rows);
     let new: Vec<LogRow> = update.lines.into_iter().map(row).collect();
 
-    if !update.reset && logged + new.len() <= MAX_FEED_ROWS {
+    if !update.reset && logged + new.len() <= ApplicationLog::MAX_FEED_ROWS {
         for (offset, line) in new.into_iter().enumerate() {
             rows.insert(logged + offset, line);
         }
@@ -177,11 +177,11 @@ fn apply(rows: &VecModel<LogRow>, update: FeedUpdate) {
 
     // A reset, or past the cap: rebuild once rather than shift up to 10,000
     // rows out of the front of the model one at a time.
-    let new = &new[new.len().saturating_sub(MAX_FEED_ROWS)..];
+    let new = &new[new.len().saturating_sub(ApplicationLog::MAX_FEED_ROWS)..];
     let kept = if update.reset {
         0
     } else {
-        logged.min(MAX_FEED_ROWS - new.len())
+        logged.min(ApplicationLog::MAX_FEED_ROWS - new.len())
     };
     let mut all: Vec<LogRow> = (logged - kept..logged)
         .filter_map(|row| rows.row_data(row))

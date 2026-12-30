@@ -1,13 +1,12 @@
 //! What `main` does before the window exists: deriving the app directory,
-//! bootstrapping the Application Log, and reporting a startup failure (C++
-//! `main`, #511).
+//! bootstrapping the Application Log, and reporting a startup failure.
 
 use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cao_optimizers::application_log::{self, ApplicationLog, LogError};
+use crate::application_log::{self, ApplicationLog, LogError};
 use cao_profiles::{Options, ProfileError, Profiles};
 
 /// Why the Application Log could not be bootstrapped.
@@ -26,9 +25,9 @@ pub enum BootstrapError {
 }
 
 /// The app directory `main` hands everything else: the running exe's
-/// directory, never the working directory (deviation 1). C++ CAO opened
-/// `profiles/` relative to the working directory, so a shortcut with another
-/// start-in folder lost them. Derive it once, in `main`.
+/// directory, never the working directory, so launching CAO from a shortcut
+/// with another start-in folder still finds `profiles/`. Derive it once, in
+/// `main`.
 ///
 /// # Errors
 /// The exe's path could not be found or has no parent (see
@@ -38,11 +37,11 @@ pub fn app_directory() -> io::Result<PathBuf> {
 }
 
 /// Opens and installs the process's Application Log for the CAO install in
-/// `app_dir`, as C++ `main` called `configureLogging` before the window: the
-/// file is stamped `logs/<profile>/yy.MM.dd.hh.mm.html` for the startup profile
-/// (the one `common.ini` remembers, or SSE), at that profile's debug-logging
-/// choice. Every record from here on is kept for the Log tab, which replays
-/// them when [`App::attach_log`](crate::App::attach_log) subscribes.
+/// `app_dir` before the window exists: the file is stamped
+/// `logs/<profile>/yy.MM.dd.hh.mm.html` for the startup Profile (the one
+/// `common.ini` remembers, or SSE), at that Profile's debug-logging choice.
+/// Every record from here on is kept for the Log tab, which replays them when
+/// [`App::attach_log`](crate::App::attach_log) subscribes.
 ///
 /// Call it once per process: the sink is the `log` facade's for good.
 ///
@@ -62,16 +61,15 @@ pub fn bootstrap_log(app_dir: &Path) -> Result<&'static ApplicationLog, Bootstra
         .unwrap_or_default();
     let path = application_log::stamp_log_path(app_dir, &profile);
     let log = ApplicationLog::open(&path, debug)?.install()?;
-    // C++ `Profiles::findProfiles` logged the profiles it found at startup.
+    // Record the discovered Profiles at startup for troubleshooting.
     log::trace!("Profiles found: {}", profiles.list().join("\n"));
     Ok(log)
 }
 
-/// Reports a failure before or while starting the window, as C++ `main`'s
-/// `displayError` did: `critical` is asked to show one critical box, titled
-/// with the app's name and holding `error` (with its causes, for an
-/// `anyhow::Error`), and must return only once it has closed. Returns exit
-/// code 1, which `main` returns.
+/// Reports a failure before or while starting the window: `critical` is asked
+/// to show one critical box, titled with the app's name and holding `error`
+/// (with its causes, for an `anyhow::Error`), and must return only once it has
+/// closed. Returns exit code 1, which `main` returns.
 pub fn fail_startup(error: &dyn Display, critical: impl FnOnce(&str, &str)) -> ExitCode {
     critical("Cathedral Assets Optimizer", &format!("{error:#}"));
     ExitCode::from(1)
