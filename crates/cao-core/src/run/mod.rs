@@ -25,11 +25,10 @@ pub(crate) use archives::ArchiveExtractionPlan;
 pub use archives::{
     ArchiveCollision, ArchiveExtractionFailure, ArchiveExtractionResult, SourceCleanup,
 };
-pub use artifacts::{
+pub(crate) use artifacts::{
     PublicationPolicy, PublicationReceipt, PublicationResult, PublicationState, PublicationTarget,
-    TemporaryArtifactRegistry,
+    TemporaryArtifactRegistry, fingerprint, ineligibility, probe_ineligibility,
 };
-pub(crate) use artifacts::{fingerprint, ineligibility, probe_ineligibility};
 pub use byte_size::ByteSize;
 pub use capacity::CapacityShortage;
 pub use evidence::{
@@ -57,7 +56,8 @@ pub use scheduler::{
 };
 pub use service::{OptimizationRunService, RunEventDispatcher, RunHandle, StartError};
 pub use source_pin::{LoadingPluginPin, SourceDirectoryPins, SourceFilePin, SourcePinError};
-pub use staging::{StagingError, is_staging_name};
+pub(crate) use staging::StagingError;
+pub use staging::is_staging_name;
 pub(crate) use toolset::BoundToolset;
 pub use toolset::{
     ArchiveSeams, AssetBackendFactory, BackendCreation, BackendCreationError, RunToolset,

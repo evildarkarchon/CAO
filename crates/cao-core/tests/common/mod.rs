@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use cao_core::routing::{ExecutionMode, ProfileCapabilities, RequestedWork};
 use cao_core::run::{
     InlineRunScheduler, ModSelection, OptimizationRunResult, OptimizationRunService, RunHandle,
-    RunRequest, SelectedProfile, TemporaryArtifactRegistry,
+    RunRequest, SelectedProfile,
 };
 use cao_core::test_support::{
     EventLog, FakeBackendFactory, ScriptedToolset, ToolsetConfiguration, sse_profile,
@@ -256,17 +256,79 @@ pub fn relative_to_working_directory(target: &Path) -> PathBuf {
     relative
 }
 
-/// Leaves the staging of a run that crashed while staging `destination`, a
-/// partial sibling its manifest still owns, and returns the sibling.
+/// Leaves the staging of a run that crashed while staging `destination`: a
+/// valid `CAO-STAGING 3` area (`.cao-staging`, empty `owner.lock`, run child
+/// directory, `ownership.manifest`) and a partial sibling beside `destination`
+/// that the manifest owns. Returns the sibling path.
 pub fn crashed_run_leftover(root: &Path, destination: &str) -> PathBuf {
-    let mut crashed = TemporaryArtifactRegistry::new(cao_core::run::create_run_id());
-    let receipt = crashed
-        .capture_and_stage_file(root, &root.join(destination))
-        .unwrap();
-    let path = receipt.path().unwrap().to_path_buf();
-    std::fs::write(&path, "partial output").unwrap();
-    // Dropping the receipt and registry without Safety Cleanup is what a crash leaves.
-    path
+    const CHILD_NONCE: &str = "0123456789abcdef0123456789abcdef";
+    const SIBLING_NONCE: &str = "fedcba9876543210fedcba9876543210";
+
+    let root = canonical(root);
+    let run_id = cao_core::run::create_run_id();
+    let child = format!("run-{run_id}-{CHILD_NONCE}");
+    let staging = root.join(".cao-staging");
+    std::fs::create_dir_all(staging.join(&child)).unwrap();
+    std::fs::write(staging.join("owner.lock"), b"").unwrap();
+
+    let destination = Path::new(destination);
+    let extension = destination
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| {
+            panic!(
+                "destination `{}` has no UTF-8 extension",
+                destination.display()
+            )
+        });
+    let prefix = match extension.as_str() {
+        "dds" => ".cao-staging-texture-",
+        "hkx" => ".cao-staging-animation-",
+        "nif" | "btr" | "bto" => ".cao-staging-mesh-",
+        other => panic!("unsupported crashed-run destination extension `.{other}`"),
+    };
+    let sibling_name = format!("{prefix}{run_id}-{SIBLING_NONCE}.{extension}");
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let (sibling_path, sibling_record) = match parent {
+        Some(parent) => {
+            let parent_generic = cao_winfs::generic_utf8(parent).unwrap();
+            (
+                root.join(parent).join(&sibling_name),
+                format!("{parent_generic}/{sibling_name}"),
+            )
+        }
+        None => (root.join(&sibling_name), sibling_name),
+    };
+    let quote = |text: &str| {
+        let mut quoted = String::with_capacity(text.len() + 2);
+        quoted.push('"');
+        for character in text.chars() {
+            if character == '"' || character == '\\' {
+                quoted.push('\\');
+            }
+            quoted.push(character);
+        }
+        quoted.push('"');
+        quoted
+    };
+    let root_generic = cao_winfs::generic_utf8(&root).unwrap();
+    let manifest = format!(
+        "CAO-STAGING 3\n{}\n{} {}\n2\nD {}\nS {}\n",
+        quote(&root_generic),
+        quote(&run_id),
+        quote(&child),
+        quote(&child),
+        quote(&sibling_record),
+    );
+    std::fs::write(staging.join("ownership.manifest"), manifest).unwrap();
+    if let Some(dir) = sibling_path.parent() {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&sibling_path, "partial output").unwrap();
+    sibling_path
 }
 
 /// The Archives directly in `root`, by the fake game's two extensions.

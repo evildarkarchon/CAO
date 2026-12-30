@@ -21,6 +21,13 @@
 //! This scope belongs to one run on its Run Worker. Dropping it releases its
 //! pins and the ownership lock without deleting either control file.
 
+#[cfg(test)]
+mod durable_tests;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod test_support;
+
 mod recovery;
 
 use std::collections::BTreeMap;
@@ -54,7 +61,7 @@ const REGISTRATION_LIMIT: usize = 100_000;
 /// carries a staging Run Failure code, because it describes a Mod Root's
 /// reserved namespace rather than one attempt.
 #[derive(Debug, thiserror::Error)]
-pub enum StagingError {
+pub(crate) enum StagingError {
     /// The reserved namespace is active, unverifiable or could not be
     /// recovered. `path` is the affected entry.
     #[error("{detail}")]
@@ -100,7 +107,7 @@ impl StagingError {
     /// Whether this is a [`Self::Lookup`] failure, which comes before any
     /// change to the ownership manifest: the one failure from staging onward
     /// that producers treat as safe to continue.
-    pub fn is_lookup(&self) -> bool {
+    pub(crate) fn is_lookup(&self) -> bool {
         matches!(self, Self::Lookup { .. })
     }
 
@@ -1052,30 +1059,9 @@ fn pin_parent_directories(
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::ScratchRoot;
     use super::*;
     use crate::run::create_run_id;
-
-    /// A fresh canonical Mod Root under the system temporary directory,
-    /// removed again when dropped. `CARGO_TARGET_TMPDIR` exists only for
-    /// integration tests.
-    struct ScratchRoot(PathBuf);
-
-    impl ScratchRoot {
-        fn new(name: &str) -> Self {
-            let directory = std::env::temp_dir().join("cao-core-unit").join(name);
-            // A missing directory is the expected case; anything else surfaces in create_dir_all.
-            let _ = std::fs::remove_dir_all(&directory);
-            std::fs::create_dir_all(&directory).unwrap();
-            Self(canonical(&directory).unwrap())
-        }
-    }
-
-    impl Drop for ScratchRoot {
-        fn drop(&mut self) {
-            // Best effort: a leftover is removed by the next run's `new`.
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// The snapshots this thread has published so far.
     fn published() -> usize {
@@ -1093,24 +1079,24 @@ mod tests {
         let root = ScratchRoot::new("staging-batch-snapshots");
         let mut scope = StagingScope::new(create_run_id());
         // Claims the area, whose bootstrap publishes snapshots of its own.
-        let earlier = scope.stage_archive_file(&root.0).unwrap();
+        let earlier = scope.stage_archive_file(&root).unwrap();
 
         let before = published();
-        let files = scope.stage_archive_files(&root.0, ENTRIES).unwrap();
+        let files = scope.stage_archive_files(&root, ENTRIES).unwrap();
         assert_eq!(published() - before, 1);
         assert_eq!(files.len(), ENTRIES);
         assert!(files.iter().all(|file| file.is_file()));
 
         // Publication moves each staged file to its destination.
         for (index, file) in files.iter().enumerate() {
-            std::fs::rename(file, root.0.join(format!("entry-{index}"))).unwrap();
+            std::fs::rename(file, root.join(format!("entry-{index}"))).unwrap();
         }
         let before = published();
         scope.release_files(&files).unwrap();
         assert_eq!(published() - before, 1);
 
         // Only the run child and the file staged earlier are still owned.
-        let area = &scope.areas[&root.0];
+        let area = &scope.areas[root.path()];
         assert_eq!(area.artifacts.len(), 2);
         assert!(earlier.is_file());
         assert!(scope.cleanup_artifacts().is_empty());
@@ -1124,8 +1110,8 @@ mod tests {
     fn a_batch_release_refuses_an_unmoved_or_unregistered_name() {
         let root = ScratchRoot::new("staging-batch-refusals");
         let mut scope = StagingScope::new(create_run_id());
-        let files = scope.stage_archive_files(&root.0, 2).unwrap();
-        std::fs::rename(&files[0], root.0.join("entry-0")).unwrap();
+        let files = scope.stage_archive_files(&root, 2).unwrap();
+        std::fs::rename(&files[0], root.join("entry-0")).unwrap();
 
         let before = published();
         // The second file was never moved.
@@ -1133,7 +1119,7 @@ mod tests {
             scope.release_files(&files),
             Err(StagingError::Invalid(_))
         ));
-        let stranger = root.0.join(STAGING_DIRECTORY).join("never-registered");
+        let stranger = root.join(STAGING_DIRECTORY).join("never-registered");
         assert!(matches!(
             scope.release_files(&[files[0].clone(), stranger]),
             Err(StagingError::Invalid(_))
@@ -1142,7 +1128,7 @@ mod tests {
         // Neither refusal published a snapshot: the run child and both files
         // are still registered, the moved one included.
         assert_eq!(published() - before, 0);
-        assert_eq!(scope.areas[&root.0].artifacts.len(), 3);
+        assert_eq!(scope.areas[root.path()].artifacts.len(), 3);
         assert!(scope.cleanup_artifacts().is_empty());
         assert!(!files[1].exists());
     }

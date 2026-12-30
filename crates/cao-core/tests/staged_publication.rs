@@ -18,7 +18,6 @@ use cao_core::execution::{AssetExecutionFailure, MutationState};
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{
     MutationKind, OptimizationRunResult, RunFailureCode, RunOutcome, RunPhase, RunRequest,
-    TemporaryArtifactRegistry, create_run_id,
 };
 use cao_core::test_support::FakeBackendFactory;
 use cao_winfs::OwnerLock;
@@ -389,25 +388,12 @@ fn apply_preparing_fails_on_active_staging() {
     assert_eq!(snapshot_tree(&root), before);
 }
 
-/// Leaves the staging of a run that crashed while staging `destination`: a
-/// partial sibling that the manifest still owns. Returns the sibling.
-fn crashed_run_leftover(root: &Path, destination: &str) -> PathBuf {
-    let mut crashed = TemporaryArtifactRegistry::new(create_run_id());
-    let receipt = crashed
-        .capture_and_stage_file(root, &root.join(destination))
-        .unwrap();
-    let path = receipt.path().unwrap().to_path_buf();
-    std::fs::write(&path, "partial output").unwrap();
-    // Dropping the receipt and registry without Safety Cleanup is what a crash leaves.
-    path
-}
-
 /// Spec (#492): Apply Preparing recovers a crashed run's leftover staging
 /// before any work, then stages this run's output in the same area.
 #[test]
 fn apply_recovers_leftover_staging_before_any_work() {
     let root = mod_root("leftover-recovered", &["textures/a_changes.dds"]);
-    let abandoned = crashed_run_leftover(&root, "textures/a_changes.dds");
+    let abandoned = common::crashed_run_leftover(&root, "textures/a_changes.dds");
 
     let result = run(apply(&root, &[RequestedWork::NativeTextureOptimization]));
 
@@ -435,7 +421,7 @@ fn apply_recovers_leftover_staging_before_any_work() {
 #[test]
 fn a_dry_run_never_recovers_leftover_staging() {
     let root = mod_root("dry-run-leftover", &["textures/a_changes.dds"]);
-    let abandoned = crashed_run_leftover(&root, "textures/a_changes.dds");
+    let abandoned = common::crashed_run_leftover(&root, "textures/a_changes.dds");
     let before = snapshot_tree(&root);
 
     let result = run(common::request(

@@ -28,7 +28,7 @@ use crate::run::{CancellationToken, RunFailure, RunId};
 
 /// The native rule for an occupied destination leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PublicationPolicy {
+pub(crate) enum PublicationPolicy {
     /// Replace an existing destination file: Texture, Mesh and Animation
     /// output written back over the Asset it was made from.
     Replace,
@@ -40,7 +40,7 @@ pub enum PublicationPolicy {
 
 /// How far one publication got. The states also describe its crash windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PublicationState {
+pub(crate) enum PublicationState {
     /// No destination mutation happened. Cleanup or a later recovery removes
     /// only the registered temporary path.
     NotPublished,
@@ -53,16 +53,16 @@ pub enum PublicationState {
 
 /// The outcome of one publication: its state and, unless it completed, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicationResult {
-    pub state: PublicationState,
+pub(crate) struct PublicationResult {
+    pub(crate) state: PublicationState,
     /// Empty after a completed publication.
-    pub error_detail: String,
+    pub(crate) error_detail: String,
 }
 
 impl PublicationResult {
     /// The destination's mutation fact: None when nothing was published, and
     /// Committed for both published states, even when the release failed.
-    pub fn mutation(&self) -> MutationState {
+    pub(crate) fn mutation(&self) -> MutationState {
         match self.state {
             PublicationState::NotPublished => MutationState::None,
             _ => MutationState::Committed,
@@ -75,7 +75,7 @@ impl PublicationResult {
     /// Ownership scope, not the output, and the next staging operation would
     /// go through the same snapshot path that just failed. A phase may be
     /// stricter than this verdict, never looser.
-    pub fn safe_to_continue(&self) -> bool {
+    pub(crate) fn safe_to_continue(&self) -> bool {
         self.state != PublicationState::PublishedStillOwned
     }
 }
@@ -104,7 +104,7 @@ enum Release {
 /// original bytes. Staging and publication reject a changed parent or leaf.
 #[derive(Debug)]
 #[must_use]
-pub struct PublicationTarget {
+pub(crate) struct PublicationTarget {
     root: PathBuf,
     destination: PathBuf,
     parent: FileIdentity,
@@ -118,7 +118,7 @@ impl PublicationTarget {
     /// Texture conversion, asks this before loading anything: publishing would
     /// replace a file the producer never read. A directory at the destination
     /// does not count; the capture leaves it for the native rename to refuse.
-    pub fn is_occupied(&self) -> bool {
+    pub(crate) fn is_occupied(&self) -> bool {
         self.leaf.is_some()
     }
 }
@@ -131,7 +131,7 @@ impl PublicationTarget {
 /// temporary path owned, so Safety Cleanup or a later recovery removes it.
 #[derive(Debug)]
 #[must_use = "an unpublished staged file is removed by Safety Cleanup"]
-pub struct PublicationReceipt {
+pub(crate) struct PublicationReceipt {
     owner: Weak<Mutex<Inner>>,
     root: PathBuf,
     temporary: PathBuf,
@@ -155,7 +155,7 @@ impl PublicationReceipt {
     ///
     /// # Errors
     /// [`StagingError::Invalid`] after the registry has been dropped.
-    pub fn path(&self) -> Result<&Path, StagingError> {
+    pub(crate) fn path(&self) -> Result<&Path, StagingError> {
         if self.owner.strong_count() == 0 {
             return Err(StagingError::Invalid(
                 "The publication receipt is no longer owned.".to_owned(),
@@ -248,7 +248,11 @@ impl PublicationReceipt {
     /// before it, so a Committed Mutation is never hidden. A dropped registry
     /// returns `NotPublished`. A `NotPublished` failure abandons the staged
     /// file, as [`Self::abandon`] does, since nothing can publish it later.
-    pub fn publish(self, destination: &Path, policy: PublicationPolicy) -> PublicationResult {
+    pub(crate) fn publish(
+        self,
+        destination: &Path,
+        policy: PublicationPolicy,
+    ) -> PublicationResult {
         let Some(owner) = self.owner.upgrade() else {
             return PublicationResult {
                 state: PublicationState::NotPublished,
@@ -293,7 +297,7 @@ impl PublicationReceipt {
     /// Nothing was published: every failure here precedes the destination
     /// mutation, because no release follows it. The staged file is then
     /// abandoned, as [`Self::abandon`] does.
-    pub fn publish_deferring_release(
+    pub(crate) fn publish_deferring_release(
         self,
         destination: &Path,
         policy: PublicationPolicy,
@@ -327,7 +331,7 @@ impl PublicationReceipt {
     /// The registry was dropped or closed, or the deletion or release
     /// failed. Whatever remains stays owned, so Safety Cleanup or a later
     /// recovery removes it; the caller need not stop for it.
-    pub fn abandon(self) -> Result<(), StagingError> {
+    pub(crate) fn abandon(self) -> Result<(), StagingError> {
         let Some(owner) = self.owner.upgrade() else {
             return Err(StagingError::Invalid(
                 "The Temporary Ownership scope ended.".to_owned(),
@@ -431,13 +435,13 @@ fn rename_into_place(
 /// registry releases its OS handles without cleaning up: callers must perform
 /// Safety Cleanup explicitly.
 #[derive(Debug)]
-pub struct TemporaryArtifactRegistry {
+pub(crate) struct TemporaryArtifactRegistry {
     inner: Arc<Mutex<Inner>>,
 }
 
 impl TemporaryArtifactRegistry {
     /// An empty registry whose staging names derive from `run_id`.
-    pub fn new(run_id: RunId) -> Self {
+    pub(crate) fn new(run_id: RunId) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 cleaned: false,
@@ -461,7 +465,7 @@ impl TemporaryArtifactRegistry {
     ///
     /// # Errors
     /// [`StagingError::Invalid`] after Safety Cleanup closed registration.
-    pub fn prepare_root(
+    pub(crate) fn prepare_root(
         &mut self,
         mod_root: &Path,
         stop: &CancellationToken,
@@ -477,7 +481,7 @@ impl TemporaryArtifactRegistry {
     /// # Errors
     /// Invalid confinement, a linked or ambiguous path, an identity lookup
     /// failure, or closed registration.
-    pub fn capture_publication_target(
+    pub(crate) fn capture_publication_target(
         &self,
         mod_root: &Path,
         destination: &Path,
@@ -503,7 +507,7 @@ impl TemporaryArtifactRegistry {
     /// # Errors
     /// The destination's parent or leaf changed since capture, staging
     /// ownership cannot be established, or registration is closed.
-    pub fn stage_file_for_publication(
+    pub(crate) fn stage_file_for_publication(
         &mut self,
         target: PublicationTarget,
     ) -> Result<PublicationReceipt, StagingError> {
@@ -547,7 +551,8 @@ impl TemporaryArtifactRegistry {
     /// # Errors
     /// As for [`Self::capture_publication_target`] and
     /// [`Self::stage_file_for_publication`].
-    pub fn capture_and_stage_file(
+    #[cfg(test)]
+    pub(crate) fn capture_and_stage_file(
         &mut self,
         mod_root: &Path,
         destination: &Path,
@@ -562,7 +567,7 @@ impl TemporaryArtifactRegistry {
     /// # Errors
     /// Invalid ownership or confinement, an unavailable lock, an I/O failure,
     /// or closed registration.
-    pub fn stage_archive_file_for_publication(
+    pub(crate) fn stage_archive_file_for_publication(
         &mut self,
         mod_root: &Path,
     ) -> Result<PublicationReceipt, StagingError> {
@@ -597,7 +602,7 @@ impl TemporaryArtifactRegistry {
     /// As for [`Self::stage_archive_file_for_publication`]; the manifest's
     /// format limit is checked before any file is created. Files created before
     /// a failure stay owned, for Safety Cleanup.
-    pub fn stage_archive_files_for_publication(
+    pub(crate) fn stage_archive_files_for_publication(
         &mut self,
         mod_root: &Path,
         count: usize,
@@ -638,7 +643,7 @@ impl TemporaryArtifactRegistry {
     /// through the same snapshot path that just failed, so the caller must
     /// treat it as unsafe to continue. Also an error once Safety Cleanup has
     /// closed registration.
-    pub fn release_published(&mut self) -> Result<(), StagingError> {
+    pub(crate) fn release_published(&mut self) -> Result<(), StagingError> {
         let mut inner = self.open()?;
         if inner.unreleased.is_empty() {
             return Ok(());
@@ -653,7 +658,7 @@ impl TemporaryArtifactRegistry {
 
     /// Removes the remaining durable staged paths once, collecting every
     /// failure. Later calls return none.
-    pub fn cleanup(&mut self) -> Vec<RunFailure> {
+    pub(crate) fn cleanup(&mut self) -> Vec<RunFailure> {
         let mut inner = lock(&self.inner);
         if inner.cleaned {
             return Vec::new();

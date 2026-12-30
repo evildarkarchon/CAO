@@ -1,25 +1,23 @@
 //! Recovery of leftover `CAO-STAGING` v1–v3 staging (#492), through
 //! [`TemporaryArtifactRegistry::prepare_root`] over real directories.
 //!
-//! The manifests under `tests/fixtures/staging/` are reused byte for byte,
-//! except for the Mod Root line, which must name the scratch Mod Root (see the
-//! README there).
+//! The manifests under `fixtures/` beside this module are reused byte for byte,
+//! except for the Mod Root line, which must name the scratch Mod Root (see
+//! `fixtures/README.md`).
 //!
-//! `durable_staging.rs` ports the recovery scenarios of C++
-//! `DurableStagingTests`; this file covers the format and its failure codes.
-
-mod common;
+//! `durable_tests.rs` covers producer protocol and crash-recovery scenarios;
+//! this module covers the manifest format bounds and failure codes.
 
 use std::path::{Path, PathBuf};
 
-use cao_core::run::{
+use super::test_support::{ScratchRoot, junction, snapshot_tree};
+use crate::run::{
     CancellationToken, RunFailure, RunFailureCode, RunPhase, TemporaryArtifactRegistry,
     create_run_id,
 };
-use common::{canonical, scratch_dir, snapshot_tree};
 
-const V1: &[u8] = include_bytes!("fixtures/staging/v1.manifest");
-const V2: &[u8] = include_bytes!("fixtures/staging/v2.manifest");
+const V1: &[u8] = include_bytes!("fixtures/v1.manifest");
+const V2: &[u8] = include_bytes!("fixtures/v2.manifest");
 
 /// The run child every v2 fixture record lives under.
 const V2_CHILD: &str = "run-4f1c2a9e-0123456789abcdef0123456789abcdef";
@@ -29,9 +27,9 @@ const V2_NESTED: &str = "extracted/archive-entry-ffeeddccbbaa9988776655443322110
 const INSPECT: &str = "Leave the contents in place. Inspect ownership.manifest and move unrecognized material \
      outside .cao-staging before retrying.";
 
-/// A fresh, canonical Mod Root.
-fn mod_root(name: &str) -> PathBuf {
-    canonical(&scratch_dir(&format!("staging-recovery/{name}")))
+/// A fresh, canonical Mod Root removed when dropped.
+fn mod_root(name: &str) -> ScratchRoot {
+    ScratchRoot::new(&format!("staging-recovery-{name}"))
 }
 
 fn staging(root: &Path) -> PathBuf {
@@ -63,7 +61,7 @@ fn write_controls(root: &Path, manifest: &[u8]) {
 
 /// A v2 leftover: the fixture's manifest, its run child and every entry it
 /// registers, each holding bytes.
-fn v2_leftover(name: &str) -> PathBuf {
+fn v2_leftover(name: &str) -> ScratchRoot {
     let root = mod_root(name);
     write_controls(&root, &rehome(V2, &root));
     let child = staging(&root).join(V2_CHILD);
@@ -152,25 +150,29 @@ fn a_literal_v1_manifest_is_recovered_but_cannot_own_scratch() {
         root
     };
 
-    let root = leftover("v1");
-    let (_registry, failure) = recover(&root);
-    assert!(failure.is_none(), "{failure:?}");
-    assert_eq!(names(&staging(&root)), ["owner.lock", "ownership.manifest"]);
+    {
+        let root = leftover("v1");
+        let (_registry, failure) = recover(&root);
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(names(&staging(&root)), ["owner.lock", "ownership.manifest"]);
+    }
 
-    let root = leftover("v1-scratch");
-    let scratch = staging(&root).join("ownership.manifest.next");
-    std::fs::write(&scratch, "partial").unwrap();
-    let before = snapshot_tree(&root);
-    let (_registry, failure) = recover(&root);
-    let failure = assert_unverified(failure, &scratch);
-    assert!(
-        failure
-            .detail
-            .starts_with("Staging contains an unregistered entry."),
-        "{}",
-        failure.detail
-    );
-    assert_eq!(snapshot_tree(&root), before);
+    {
+        let root = leftover("v1-scratch");
+        let scratch = staging(&root).join("ownership.manifest.next");
+        std::fs::write(&scratch, "partial").unwrap();
+        let before = snapshot_tree(&root);
+        let (_registry, failure) = recover(&root);
+        let failure = assert_unverified(failure, &scratch);
+        assert!(
+            failure
+                .detail
+                .starts_with("Staging contains an unregistered entry."),
+            "{}",
+            failure.detail
+        );
+        assert_eq!(snapshot_tree(&root), before);
+    }
 }
 
 /// `S` records belong to v3; a v2 manifest naming a sibling is unverified.
@@ -197,8 +199,8 @@ fn a_sibling_record_needs_version_3() {
 }
 
 /// Spec (#492): a manifest of exactly 8 MiB is read, and one byte more is
-/// not trusted. Like C++, an untrusted manifest is `StagingOwnershipUnverified`
-/// naming the manifest, and nothing is deleted.
+/// not trusted. An untrusted manifest is `StagingOwnershipUnverified` naming
+/// the manifest, and nothing is deleted.
 #[test]
 fn the_manifest_size_bound_is_8_mib() {
     for (name, size, recovered) in [
@@ -298,7 +300,7 @@ fn unverifiable_ownership_names_the_path_and_deletes_nothing() {
                 root.file_name().unwrap().to_string_lossy()
             ));
             std::fs::create_dir_all(&outside).unwrap();
-            common::junction(&path, &outside);
+            junction(&path, &outside);
             path
         }),
         ("other-root", |root| {
@@ -336,8 +338,8 @@ fn unverifiable_ownership_names_the_path_and_deletes_nothing() {
 }
 
 /// An owned entry that recovery cannot open, here because another process
-/// holds it without sharing, is unverified ownership of that entry, as in
-/// C++: the failure names the entry to inspect, and nothing is deleted.
+/// holds it without sharing, is unverified ownership of that entry: the
+/// failure names the entry to inspect, and nothing is deleted.
 #[test]
 fn an_entry_recovery_cannot_open_is_named() {
     let root = v2_leftover("held-entry");
@@ -402,8 +404,9 @@ fn a_failed_removal_is_staging_recovery_failed() {
     assert!(!child.exists());
 }
 
-/// The quoting grammar is C++ `std::quoted` over whitespace-separated fields:
-/// any whitespace separates them, and a backslash escapes the next character.
+/// Manifest string fields are double-quoted over whitespace-separated fields:
+/// any ASCII whitespace separates them, and a backslash escapes the next
+/// character.
 #[test]
 fn quoted_fields_and_any_whitespace_are_accepted() {
     let root = mod_root("grammar");
