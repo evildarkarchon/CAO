@@ -1,7 +1,7 @@
 //! The composition root: runs started from Run Requests built from the
 //! options form, the profile-backed Run Configuration Provider, and a Dry Run
 //! over loose Textures through the production wiring. The pure
-//! options-to-request mapping is tested in `run_request.rs`; these tests need
+//! options-to-request mapping is tested in `cao-profiles`; these tests need
 //! an installed app directory.
 
 mod common;
@@ -17,7 +17,7 @@ use cao_core::routing::{
 use cao_core::run::{
     OptimizationRunResult, RunDiagnosticCode, RunFailureCode, RunOutcome, RunPhase,
 };
-use cao_optimizers::{profile_capabilities, run_request, run_service};
+use cao_optimizers::run_service;
 use cao_profiles::{OptimizationMode, Options, Profiles};
 use common::{
     app_dir, canonical, dry_run_textures, edit_profile, profile_options, serial, snapshot_tree,
@@ -28,15 +28,13 @@ use directxtex::{
     ScratchImage, TGA_FLAGS_NONE, TexMetadata,
 };
 
-/// Origin: ApplicationRunSetupTests::archiveCreationRequiresProfileArchiveSupport
-/// and the FO4 Profile Capabilities. A request the selected profile cannot
-/// honour is not a Start Error: building it reads no profile, so setup
-/// accepts it, and the run fails Preparing with a Policy Conflict Run
-/// Failure.
+/// A request the selected profile cannot honour is not a Start Error:
+/// building it reads no profile, so setup accepts it, and the run fails
+/// Preparing with a Policy Conflict Run Failure.
 ///
-/// A Dry Run is no exception (#570): its request keeps the Archive creation
-/// the user chose, so a Dry Run with Create BSA under a profile without
-/// Archive support fails Preparing too, though it would never pack.
+/// A Dry Run is no exception: its request keeps the Archive creation the user
+/// chose, so a Dry Run with Create BSA under a profile without Archive
+/// support fails Preparing too, though it would never pack.
 #[test]
 fn a_request_contradicting_the_profile_capabilities_fails_preparing() {
     let _serial = serial();
@@ -45,7 +43,7 @@ fn a_request_contradicting_the_profile_capabilities_fails_preparing() {
     // FO4 has no Mesh support: any Mesh work contradicts it. Built without
     // Profile Capabilities, the request holds none of it back.
     let options = fo4_mesh_options(&app);
-    let request = run_request("FO4", &options, None).unwrap();
+    let request = options.run_request("FO4", None).unwrap();
     assert!(request.requests(RequestedWork::StandardMeshOptimization));
     let result = run_service(&app).start(request, None).unwrap().wait();
     assert_eq!(result.outcome(), RunOutcome::Failed);
@@ -70,7 +68,7 @@ fn a_request_contradicting_the_profile_capabilities_fails_preparing() {
     // A profile with no Archive support cannot create Archives, even in a
     // Dry Run that would never pack them.
     let options = dry_run_create_without_archive_support(&app);
-    let request = run_request("SSE", &options, None).unwrap();
+    let request = options.run_request("SSE", None).unwrap();
     assert!(request.requests(RequestedWork::ArchiveCreation));
     let result = run_service(&app).start(request, None).unwrap().wait();
     assert_eq!(result.outcome(), RunOutcome::Failed);
@@ -100,9 +98,9 @@ fn a_dry_run_built_with_capabilities_lacking_archive_support_holds_back_archive_
     let app = app_dir("capability-admission-archives");
     let options = dry_run_create_without_archive_support(&app);
     let settings = Profiles::new(&app).open("SSE").load_settings().unwrap();
-    let capabilities = profile_capabilities(&settings);
+    let capabilities = settings.capabilities();
 
-    let request = run_request("SSE", &options, Some(&capabilities)).unwrap();
+    let request = options.run_request("SSE", Some(&capabilities)).unwrap();
 
     assert!(!request.requests(RequestedWork::ArchiveCreation));
     assert!(request.requests(RequestedWork::NativeTextureOptimization));
@@ -122,7 +120,8 @@ fn a_dry_run_built_with_capabilities_lacking_archive_support_holds_back_archive_
 /// Dry Run case of
 /// [`a_request_contradicting_the_profile_capabilities_fails_preparing`] and
 /// [`a_dry_run_built_with_capabilities_lacking_archive_support_holds_back_archive_creation`]
-/// so the pair differ only in the capabilities `run_request` is given.
+/// so the pair differ only in the capabilities `Options::run_request` is
+/// given.
 fn dry_run_create_without_archive_support(app: &Path) -> Options {
     let mod_root = app.join("mods").join("Mod");
     std::fs::create_dir_all(&mod_root).unwrap();
@@ -143,9 +142,9 @@ fn a_request_built_with_the_profile_capabilities_holds_back_unsupported_work() {
     let app = app_dir("capability-admission");
     let options = fo4_mesh_options(&app);
     let settings = Profiles::new(&app).open("FO4").load_settings().unwrap();
-    let capabilities = profile_capabilities(&settings);
+    let capabilities = settings.capabilities();
 
-    let request = run_request("FO4", &options, Some(&capabilities)).unwrap();
+    let request = options.run_request("FO4", Some(&capabilities)).unwrap();
 
     for mesh_work in [
         RequestedWork::StandardMeshOptimization,
@@ -169,9 +168,9 @@ fn a_request_built_with_the_profile_capabilities_holds_back_unsupported_work() {
 /// The Mesh options FO4 cannot honour, shared by
 /// [`a_request_contradicting_the_profile_capabilities_fails_preparing`] and
 /// [`a_request_built_with_the_profile_capabilities_holds_back_unsupported_work`]
-/// so the pair differ only in the capabilities `run_request` is given (#636):
-/// a Dry Run over `app/mods/Mod`, which holds one plain DDS, with Full Mesh
-/// optimization and resaving on.
+/// so the pair differ only in the capabilities `Options::run_request` is
+/// given: a Dry Run over `app/mods/Mod`, which holds one plain DDS, with Full
+/// Mesh optimization and resaving on.
 fn fo4_mesh_options(app: &Path) -> Options {
     let mod_root = app.join("mods").join("Mod");
     write_dds(
@@ -185,7 +184,6 @@ fn fo4_mesh_options(app: &Path) -> Options {
     options
 }
 
-/// Origin: ApplicationRunSetupTests::fo4ConversionCompilesWithoutMeshOptimization.
 /// TGA conversion derives Mesh Reference Maintenance, which FO4 supports
 /// through its Texture capability even though it has no Mesh optimization, so
 /// a run under FO4's Conversion Preference prepares and converts.
@@ -197,7 +195,8 @@ fn fo4_texture_conversion_needs_no_mesh_optimization_capability() {
     write(&mod_root, "textures/armor.tga", &tga_bytes());
     let options = dry_run_textures(&app, &mod_root);
     assert!(
-        !run_request("FO4", &options, None)
+        !options
+            .run_request("FO4", None)
             .unwrap()
             .requests(RequestedWork::StandardMeshOptimization)
     );
@@ -291,7 +290,7 @@ fn a_dry_run_over_loose_textures_evaluates_them_and_changes_nothing() {
     );
     write(&mod_root, "textures/broken.dds", b"not a texture");
     // SSE converts TGAs, so every Mesh is routed for Mesh Reference
-    // Maintenance; this one fails to load, as it does in C++.
+    // Maintenance; this broken one fails to load.
     write(&mod_root, "meshes/thing.nif", b"not a mesh");
     write(&mod_root, "meshes/idle.hkx", b"not requested");
     let before = snapshot_tree(&app);
@@ -340,7 +339,9 @@ fn a_change_to_profile_ini_between_two_runs_is_picked_up_at_preparing() {
         16,
     );
     let service = run_service(&app);
-    let request = run_request("SSE", &dry_run_textures(&app, &mod_root), None).unwrap();
+    let request = dry_run_textures(&app, &mod_root)
+        .run_request("SSE", None)
+        .unwrap();
 
     let first = service.start(request.clone(), None).unwrap().wait();
     assert_eq!(first.outcome(), RunOutcome::Succeeded);

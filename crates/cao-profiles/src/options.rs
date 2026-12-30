@@ -1,10 +1,9 @@
-//! The options model of a profile's `settings.ini`: the user's choices for a run,
-//! as C++ held them in `OptionsCAO`.
+//! The options model of a profile's `settings.ini`: the user's choices for a
+//! run.
 
 use crate::ini::{IniFile, Value};
 
-/// How the selected folder becomes the Mod Selection (`mode`). The name is C++'s
-/// `OptionsCAO::OptimizationMode`, kept so the INI key and the code line up.
+/// How the selected folder becomes the Mod Selection (`mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptimizationMode {
     /// The folder is one mod, `mode=0`.
@@ -12,9 +11,9 @@ pub enum OptimizationMode {
     SingleMod,
     /// Each child of the folder is a mod (Several Mods), `mode=1`.
     SeveralMods,
-    /// Any other number, from a hand-edited file. It is kept so a save writes it
-    /// back unchanged; C++ rejected it only when a run started ("This mode does not
-    /// exist").
+    /// Any other number, from a hand-edited file. It is kept so a save writes
+    /// it back unchanged and rejected by [`Options::run_request`] with
+    /// [`crate::RunRequestError::UnsupportedMode`] when starting a run.
     Unsupported(i32),
 }
 
@@ -38,18 +37,18 @@ impl OptimizationMode {
     }
 }
 
-/// A profile's `settings.ini`: the options C++ held in `OptionsCAO`.
+/// A profile's `settings.ini`: the user's persisted options for a run.
 ///
-/// [`Options::default`] is C++'s member defaults, which apply only when the first
-/// profile loaded has no file. Otherwise every field reads with `QVariant`'s conversions, so a missing
-/// key is `false` or `0`: the shipped files have no `bBsaMergeIncomp`, so it loads as
-/// `false`. The one exception is `bBsaCreateDummies`, which a missing key leaves on:
-/// with it off, Archive creation skips any Archive no plugin loads. Keys this model does not hold, such as the dead `[BSA] bBsaLeastBSA`
-/// (deviation 10), are never read and survive a save.
+/// [`Options::default`] applies only when the first profile loaded has no
+/// `settings.ini`. Otherwise every field reads with QSettings-compatible
+/// conversions, so a missing key is `false` or `0`: the shipped files have no
+/// `bBsaMergeIncomp`, so it loads as `false`. The one exception is
+/// `bBsaCreateDummies`, which a missing key leaves on: with it off, Archive
+/// creation skips any Archive no plugin loads. Keys this model does not hold
+/// are never read and survive a save.
 ///
-/// The model holds what the file holds; whether the values make a valid run is
-/// decided when a run starts, not here. It is not a Run Request: the composition root
-/// builds one from it.
+/// The model holds what the file holds; [`Options::run_request`] validates the
+/// values and projects them into a Run Request when starting a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Dry Run (`bDryRun`).
@@ -101,8 +100,8 @@ pub struct Options {
     /// `[Textures] iTexturesTargetHeightRatio`.
     pub textures_target_height_ratio: u32,
 
-    /// `[Meshes] iMeshesOptimizationLevel`: 0 (off) to 3 (full). Other numbers are
-    /// kept and rejected when a run starts, as in C++.
+    /// `[Meshes] iMeshesOptimizationLevel`: 0 (off) to 3 (full). Other numbers
+    /// are kept as read and rejected by [`Options::run_request`].
     pub meshes_optimization_level: i32,
     /// `[Meshes] bMeshesHeadparts`.
     pub meshes_headparts: bool,
@@ -114,8 +113,7 @@ pub struct Options {
 }
 
 impl Default for Options {
-    /// C++'s `OptionsCAO` member defaults. C++ left `mode` uninitialized; here it is
-    /// Single Mod.
+    /// Default options used when the first profile loaded has no `settings.ini`.
     fn default() -> Self {
         Self {
             dry_run: false,
@@ -149,14 +147,13 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Reads the model from an existing `settings.ini` over `current`, as C++'s
-    /// `OptionsCAO::readFromIni` reads into the GUI's one live `OptionsCAO`.
+    /// Reads the model from an existing `settings.ini` over `current`.
     ///
-    /// Every key is read and replaces `current`'s value, except an empty `userPath`,
-    /// which keeps `current.user_path`. That is how the selected folder follows the
-    /// user between profiles: every shipped `settings.ini` has `userPath=`. When the
-    /// file does not exist, C++ keeps all of `current` instead; see
-    /// [`crate::Profile::load_options`].
+    /// Every key is read and replaces `current`'s value, except an empty
+    /// `userPath`, which keeps `current.user_path`. That is how the selected
+    /// folder follows the user between profiles: every shipped `settings.ini`
+    /// has `userPath=`. When the file does not exist, all of `current` is
+    /// kept instead; see [`crate::Profile::load_options`].
     pub fn read(ini: &IniFile, current: &Self) -> Self {
         let flag = |key| ini.value(key).to_bool();
         let number = |key| ini.value(key).to_u32();
@@ -198,9 +195,8 @@ impl Options {
         }
     }
 
-    /// Writes the model into `settings.ini` as C++'s `OptionsCAO::saveToIni` does.
-    /// Keys already in `ini` keep their place; the order of the calls below is the
-    /// order Qt appends missing keys in, the order C++ wrote. Keys the model
+    /// Writes the model into `settings.ini`. Keys already in `ini` keep their
+    /// place; missing keys are appended in the order below. Keys the model
     /// does not hold are left alone.
     pub fn write(&self, ini: &mut IniFile) {
         ini.set("bDryRun", self.dry_run);
@@ -228,7 +224,7 @@ impl Options {
             self.textures_target_height,
         );
         ini.set("Textures/bTexturesResizeRatio", self.textures_resize_ratio);
-        // Height before width, as C++ writes them.
+        // Write height ratio before width ratio to preserve the canonical key order.
         ini.set(
             "Textures/iTexturesTargetHeightRatio",
             self.textures_target_height_ratio,

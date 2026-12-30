@@ -9,12 +9,15 @@
 //!   [`ProfileSettings`] (its `profile.ini`). The auxiliary text files fall back to
 //!   `profiles/SSE` per file.
 //!
-//! Its only workspace dependency is pure-Rust `cao-archive-rules`, for
-//! [`cao_archive_rules::Game`], the one name a game has: `bsaGame` reads straight into
-//! it without pulling in `ba2` or C++ dependencies. It holds no Archive-table logic
-//! and no notion of a Run Request; the composition root turns these models into one,
-//! and builds a Profile's Archive Rules from `cao-archive-rules`. Every path resolves
-//! against the app directory the caller passes to [`Profiles::new`], never against the
+//! Its workspace dependencies are pure-Rust `cao-archive-rules` and `cao-core`
+//! (with no `ba2` or C++ dependencies, ADR-0004): `bsaGame` reads straight into
+//! [`cao_archive_rules::Game`], [`ProfileSettings`] derives the Profile's
+//! Archive Rules and Profile Capabilities, [`Profile::load_for_run`] assembles
+//! one run's [`PreparedProfile`] from a single Preparing read,
+//! [`OptimizationMode::admission`] and [`WorkGroup`] derive Admission Rules,
+//! and [`Options::run_request`] builds a validated Run Request (returning
+//! [`RunRequestError`] on invalid options). Every path resolves against the
+//! app directory the caller passes to [`Profiles::new`], never against the
 //! working directory.
 
 mod archive_size;
@@ -26,6 +29,7 @@ pub mod ini;
 mod mesh;
 mod options;
 mod profiles;
+mod run_request;
 mod settings;
 mod texture;
 
@@ -36,6 +40,7 @@ pub use error::ProfileError;
 pub use ini::{FormatError, FormatErrorKind, IniError, IniFile, Value};
 pub use mesh::{MeshFileVersion, MeshStreamVersion, MeshUserVersion};
 pub use options::{OptimizationMode, Options};
-pub use profiles::{DEFAULT_PROFILE, Profile, Profiles};
+pub use profiles::{DEFAULT_PROFILE, PreparedProfile, Profile, Profiles};
+pub use run_request::{RunRequestError, WorkGroup};
 pub use settings::ProfileSettings;
 pub use texture::{TextureFormat, UnwantedFormat};

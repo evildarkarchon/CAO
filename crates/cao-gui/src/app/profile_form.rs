@@ -16,11 +16,10 @@ use cao_core::admission::Admission;
 use cao_core::routing::ProfileCapabilities;
 use cao_core::run::MeshLevel;
 use cao_gui_ui::{AnimationsTab, BsaTab, MainWindow, MeshesTab, RuleDisplay, TabInfo, TexturesTab};
-use cao_optimizers::{WorkGroup, profile_capabilities};
 use cao_profiles::{
     ArchiveSize, ClosedSet, CommonSettings, MeshFileVersion, MeshStreamVersion, MeshUserVersion,
     OptimizationMode, Options, Profile, ProfileError, ProfileSettings, Profiles, TextureFormat,
-    UnwantedFormat,
+    UnwantedFormat, WorkGroup,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -162,7 +161,7 @@ impl FormState {
     fn capabilities(&self) -> Option<ProfileCapabilities> {
         self.settings
             .as_ref()
-            .map(|loaded| profile_capabilities(&loaded.settings))
+            .map(|loaded| loaded.settings.capabilities())
     }
 
     /// Whether the Maximum size spin box tracks the Game combo's default
@@ -635,7 +634,7 @@ impl Tab {
 /// in `BsaTab` or `MeshesTab`, so previewing FO4 or choosing Several Mods
 /// leaves saved choices intact and restores them once the rule lifts.
 ///
-/// - **Admission Rules** (derived via [`cao_optimizers::admission`], the same
+/// - **Admission Rules** (derived via [`OptimizationMode::admission`], the same
 ///   builder a Run Request uses):
 ///   - Several Mods caps the Mesh level at Necessary, forcing the level radios
 ///     to Necessary with Medium and Full disabled while keeping "Process meshes"
@@ -657,7 +656,7 @@ fn apply_rules(
     capabilities: Option<&ProfileCapabilities>,
     follow_game_default: bool,
 ) -> Admission {
-    let admission = cao_optimizers::admission(chosen_mode(ui), capabilities);
+    let admission = chosen_mode(ui).admission(capabilities);
     let bsa = ui.global::<BsaTab>();
     let archive_rules = game_default_rules(bsa.get_game_index());
 

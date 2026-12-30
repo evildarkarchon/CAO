@@ -21,7 +21,6 @@ use cao_core::run::{
     RunOutcome, RunProgress, RunRequest, StartError,
 };
 use cao_gui_ui::MainWindow;
-use cao_optimizers::run_request;
 use slint::{ComponentHandle, SharedString};
 
 use super::App;
@@ -570,11 +569,10 @@ impl App {
             return;
         }
 
-        let request = match run_request(
-            &snapshot.profile,
-            &snapshot.options,
-            snapshot.capabilities.as_ref(),
-        ) {
+        let request = match snapshot
+            .options
+            .run_request(&snapshot.profile, snapshot.capabilities.as_ref())
+        {
             Ok(request) => request,
             Err(error) => {
                 self.error("Start Error", &error.to_string());

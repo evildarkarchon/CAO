@@ -760,6 +760,7 @@ name = "cao-profiles"
 version = "0.1.0"
 dependencies = [
  "cao-archive-rules",
+ "cao-core",
  "thiserror 2.0.21",
 ]
 

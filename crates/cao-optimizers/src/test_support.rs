@@ -12,8 +12,6 @@ use cao_core::run::{OptimizationRunResult, OptimizationRunService};
 use cao_profiles::{Options, Profiles};
 use directxtex::{CP_FLAGS_NONE, DDS_FLAGS_NONE, DXGI_FORMAT, ScratchImage};
 
-use crate::run_request::run_request;
-
 /// Serializes unit tests that start runs through `OptimizationRunService`:
 /// one run may be active per process, and libtest runs tests concurrently.
 pub(crate) fn serial() -> MutexGuard<'static, ()> {
@@ -29,7 +27,7 @@ pub(crate) fn start_and_wait(
     profile: &str,
     options: &Options,
 ) -> Arc<OptimizationRunResult> {
-    let request = run_request(profile, options, None).unwrap();
+    let request = options.run_request(profile, None).unwrap();
     service.start(request, None).unwrap().wait()
 }
 
@@ -62,25 +60,6 @@ fn copy_tree(from: &Path, to: &Path) {
             std::fs::copy(entry.path(), &target).unwrap();
         }
     }
-}
-
-/// Replaces one `key=value` line of a profile's `profile.ini`.
-pub(crate) fn edit_profile(app: &Path, profile: &str, key: &str, value: &str) {
-    let path = app.join("profiles").join(profile).join("profile.ini");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let prefix = format!("{key}=");
-    assert!(text.lines().any(|line| line.starts_with(&prefix)), "{key}");
-    let edited: Vec<String> = text
-        .lines()
-        .map(|line| {
-            if line.starts_with(&prefix) {
-                format!("{prefix}{value}")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect();
-    std::fs::write(&path, edited.join("\r\n")).unwrap();
 }
 
 /// The options a profile's `settings.ini` holds, as the GUI loads them.
