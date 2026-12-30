@@ -42,7 +42,7 @@ pub use archives::{
     AfterWrite, BeforeSourceRead, ExtractHook, FakeArchiveReader, FakeArchiveWriter, FakeEntry,
     FakeVolumeProbe, FakeWrite, RootProbe, entry, write_archive,
 };
-pub use backend::{FakeBackend, FakeBackendFactory, FinishedAttempt};
+pub use backend::{FakeBackend, FakeBackendFactory, FinishedAttempt, LockedStagedFile};
 pub use configuration::{
     CallbackConfiguration, FixedConfiguration, Loader, sse_capabilities, sse_profile,
 };
@@ -51,6 +51,6 @@ pub use scheduling::{
     CountingInlineScheduler, DeferredScheduler, ExhaustedScheduler, GatedScheduler, WorkerHook,
 };
 pub use toolset::{
-    AssetAttempts, AssetFactoryMaker, ProviderLoads, ScriptedToolset, SeamsBuilder,
+    AssetBackend, AssetFactoryMaker, ProviderLoads, ScriptedToolset, SeamsBuilder,
     SeamsConfiguration, ToolsetConfiguration, execute_run,
 };

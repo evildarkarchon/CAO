@@ -62,8 +62,8 @@ use cao_core::run::{
     RunOutcome, RunPhase, RunPhaseRecord, RunProgress,
 };
 use cao_core::test_support::{
-    ArchiveRunRequest, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, Observed,
-    RecordingSink, ScriptedToolset,
+    ArchiveRunRequest, FakeArchiveReader, FakeArchiveWriter, FakeVolumeProbe, LockedStagedFile,
+    Observed, RecordingSink, ScriptedToolset,
 };
 use common::{archives_in, canonical, junction, scratch_dir};
 
@@ -158,8 +158,8 @@ struct Finalizer {
     no_archive_creation: bool,
     /// The Selected Profile's Packing Exclusions, as the profile writes them.
     files_to_not_pack: Vec<String>,
-    /// Asset attempts, for a scenario that requests Texture work and acts
-    /// from them; by default they succeed with no mutation.
+    /// Asset backend configuration, for a scenario that requests Texture work
+    /// and acts from it; by default it runs through a no-op backend.
     assets: ScriptedToolset,
     /// The run's cancellation token; a fake the phase calls may cancel a
     /// clone of it mid-phase.
@@ -1517,30 +1517,20 @@ fn staging_files_are_never_packed() {
     write_file(&root.join("textures/complete.dds"), b"committed bytes");
     real_plugin(&root);
     // Ours: the run's own Asset attempt stages a sibling through
-    // `ExecutionTarget::stage()` and holds it open with `FILE_SHARE_READ` while
-    // writing identical bytes, so `AssetExecutor`'s idempotency check reads it
-    // and completes cleanly while `abandon` cannot delete it; Safety Cleanup
-    // removes it once the handle is released after Archive Finalization.
-    let staged: Arc<Mutex<Option<(PathBuf, File)>>> = Arc::default();
+    // `LockedStagedFile::stage_identical`, so core's idempotency check reads it
+    // and completes cleanly while abandonment cannot delete it; Safety Cleanup
+    // removes it once the guard is dropped after Archive Finalization.
+    let staged: Arc<Mutex<Option<LockedStagedFile>>> = Arc::default();
     let staging = Arc::clone(&staged);
     let assets = ScriptedToolset::default().with_asset_hook(move |path, target| {
         let mut staged = staging.lock().unwrap();
         if staged.is_none() {
-            let staged_path = target
-                .stage()?
-                .expect("Apply stages a writable sibling for the Texture");
-            std::fs::copy(path, staged_path).unwrap();
-            let handle = OpenOptions::new()
-                .read(true)
-                .share_mode(SHARE_READ)
-                .open(staged_path)
-                .expect("holds the staged file open without delete sharing");
-            *staged = Some((staged_path.to_path_buf(), handle));
+            *staged = Some(LockedStagedFile::stage_identical(path, target)?);
         }
         Ok(())
     });
     // Once the output's attempt, source deletion included, is recorded, both
-    // temporaries must still be there; releasing our handle here lets Safety
+    // temporaries must still be there; dropping the guard here lets Safety
     // Cleanup remove the run-owned temporary cleanly.
     let survived = Arc::new(AtomicBool::new(false));
     let recorded_path: Arc<Mutex<Option<PathBuf>>> = Arc::default();
@@ -1556,11 +1546,11 @@ fn staging_files_are_never_packed() {
             && record
                 .progress()
                 .is_some_and(|progress| progress.completed() == 1)
-            && let Some((ours, handle)) = temporary.lock().unwrap().take()
+            && let Some(ours) = temporary.lock().unwrap().take()
         {
-            flag.store(ours.exists() && foreign.exists(), Ordering::SeqCst);
-            *recorded.lock().unwrap() = Some(ours);
-            drop(handle);
+            flag.store(ours.path().exists() && foreign.exists(), Ordering::SeqCst);
+            *recorded.lock().unwrap() = Some(ours.path().to_path_buf());
+            drop(ours);
         }
     });
     let finalizer = Finalizer {

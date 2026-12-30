@@ -250,6 +250,16 @@ fn backend_exception(path: &Path, message: impl Into<String>) -> AssetExecutionR
         .with_path(path)
 }
 
+/// Outcome of one [`BoundToolset::attempt_asset`] step.
+enum AttemptStep {
+    /// The attempt finished (whether it succeeded or failed, safely or not)
+    /// and must be recorded in Run Evidence.
+    Completed(AssetExecutionResult),
+    /// The backend factory observed cancellation during initialization before
+    /// any attempt existed.
+    BackendCancelled,
+}
+
 /// The Mod Root an Asset is attributed to: the longest prepared root
 /// containing it once links are resolved.
 ///
@@ -323,8 +333,8 @@ impl BoundToolset {
                         match catch_unwind(AssertUnwindSafe(|| {
                             self.attempt_asset(asset, mod_root, artifacts, stop, &mut retain)
                         })) {
-                            Ok(ControlFlow::Continue(result)) => (mod_root.clone(), result),
-                            Ok(ControlFlow::Break(())) => {
+                            Ok(AttemptStep::Completed(result)) => (mod_root.clone(), result),
+                            Ok(AttemptStep::BackendCancelled) => {
                                 // The backend reported cancellation during
                                 // initialization; `stop` need not show it, so
                                 // the stop carries it to the executor's one
@@ -372,7 +382,7 @@ impl BoundToolset {
         artifacts: &mut TemporaryArtifactRegistry,
         stop: &CancellationToken,
         retain: &mut dyn FnMut(RunDiagnostic),
-    ) -> ControlFlow<(), AssetExecutionResult> {
+    ) -> AttemptStep {
         let backend = match &mut self.asset_backend {
             Some(backend) => backend.as_mut(),
             empty => match self.asset_factory.create(stop) {
@@ -383,13 +393,13 @@ impl BoundToolset {
                     diagnostics.into_iter().for_each(retain);
                     empty.insert(backend).as_mut()
                 }
-                Ok(BackendCreation::Cancelled) => return ControlFlow::Break(()),
+                Ok(BackendCreation::Cancelled) => return AttemptStep::BackendCancelled,
                 // Without a backend the Asset was never loaded, so there is
                 // nothing to notify or quarantine. Diagnostics observed before
                 // failure are still retained before recording the unsafe failure.
                 Err(BackendCreationError { error, diagnostics }) => {
                     diagnostics.into_iter().for_each(retain);
-                    return ControlFlow::Continue(backend_exception(
+                    return AttemptStep::Completed(backend_exception(
                         asset.execution_path(),
                         error.to_string(),
                     ));
@@ -400,7 +410,7 @@ impl BoundToolset {
         // Notified before Quarantine so the backend observes the executor's
         // own result while the source file is still in place.
         backend.attempt_finished(asset, &result);
-        ControlFlow::Continue(quarantine_failed_load(asset, result))
+        AttemptStep::Completed(quarantine_failed_load(asset, result))
     }
 
     /// The run's Capacity Check: the seams' volume probe over the volume

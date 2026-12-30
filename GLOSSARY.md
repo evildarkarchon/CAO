@@ -73,7 +73,7 @@ The internal synchronous component that traverses the Run Phase sequence for one
 _Avoid_: Runner, engine, worker
 
 **Run Toolset**:
-The Asset backend and Archive seams (Archive reader, Archive writer, and volume probe) one Optimization Run's work goes through, built by Preparing from the same Selected Profile as its Routing Policy. An Optimization Run reaches Archive discovery's checks, Archive extraction, and Archive Finalization only through it, so one reader and one Capacity Check serve all three. A Dry Run uses only the read and capacity-check seams — never extraction, Archive writing, or mutation — and plans Archive work from the Selected Profile's Archive Rules.
+The Asset backend and Archive seams (Archive reader, Archive writer, and volume probe) one Optimization Run's work goes through, built by Preparing from the same Selected Profile as its Routing Policy. An Optimization Run reaches Processing Assets, Archive discovery's checks, Archive extraction, and Archive Finalization only through it, so one lazy Asset backend serves all Asset processing and one reader and one Capacity Check serve all three Archive stages. A Dry Run evaluates Assets without staging or Quarantine and uses only the Archive read and capacity-check seams — never extraction, Archive writing, or mutation — planning Archive work from the Selected Profile's Archive Rules.
 _Avoid_: Run Work Service, adapters
 
 **Optimization Run Service**:

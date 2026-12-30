@@ -634,7 +634,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::fs::OpenOptionsExt as _;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -645,7 +644,8 @@ mod tests {
         RunPhase, RunPhaseRecord, RunProgress, RunRequest,
     };
     use cao_core::test_support::{
-        DeferredScheduler, RecordingSink, ScriptedToolset, ToolsetConfiguration, execute_run,
+        DeferredScheduler, LockedStagedFile, RecordingSink, ScriptedToolset, ToolsetConfiguration,
+        execute_run,
     };
 
     use super::*;
@@ -697,7 +697,7 @@ mod tests {
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let locked_handle: Arc<Mutex<Option<std::fs::File>>> = Arc::default();
+        let locked: Arc<Mutex<Option<LockedStagedFile>>> = Arc::default();
         let (request, toolset) = if trigger_cleanup_failure {
             let texture = dir.join("textures").join("a.dds");
             std::fs::create_dir_all(texture.parent().unwrap()).unwrap();
@@ -709,22 +709,10 @@ mod tests {
                 vec![RequestedWork::NativeTextureOptimization],
             );
             let toolset = ScriptedToolset::default().with_asset_hook({
-                let locked_handle = Arc::clone(&locked_handle);
+                let locked = Arc::clone(&locked);
                 move |path, target| {
-                    let staged = target
-                        .stage()?
-                        .expect("Apply stages a writable sibling for the Texture");
-                    std::fs::copy(path, staged).unwrap();
-                    // `FILE_SHARE_READ`: lets `AssetExecutor`'s idempotency
-                    // check read the staged bytes while denying delete sharing
-                    // to `abandon` and Safety Cleanup.
-                    const SHARE_READ: u32 = 0x1;
-                    let handle = std::fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(SHARE_READ)
-                        .open(staged)
-                        .expect("holds the staged file open without delete sharing");
-                    *locked_handle.lock().unwrap() = Some(handle);
+                    *locked.lock().unwrap() =
+                        Some(LockedStagedFile::stage_identical(path, target)?);
                     Ok(())
                 }
             });
@@ -745,7 +733,7 @@ mod tests {
             Some(&provider),
             &CancellationToken::new(),
         ));
-        locked_handle.lock().unwrap().take();
+        locked.lock().unwrap().take();
         let _ = std::fs::remove_dir_all(&dir);
         result
     }

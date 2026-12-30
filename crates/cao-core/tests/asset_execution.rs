@@ -157,7 +157,6 @@ struct HookBackend {
     texture_operations: Option<AssetOperations>,
     mesh_variant: Option<MeshVariant>,
     modes: Vec<ExecutionMode>,
-    observed_path: Option<PathBuf>,
     observed_paths: Vec<PathBuf>,
     loaded_paths: Vec<PathBuf>,
     saved: Option<PathBuf>,
@@ -178,7 +177,6 @@ impl Default for HookBackend {
             texture_operations: None,
             mesh_variant: None,
             modes: Vec::new(),
-            observed_path: None,
             observed_paths: Vec::new(),
             loaded_paths: Vec::new(),
             saved: None,
@@ -198,6 +196,10 @@ impl HookBackend {
 
     fn count(&self, call: &str) -> usize {
         self.calls.iter().filter(|made| *made == call).count()
+    }
+
+    fn observed_path(&self) -> Option<&Path> {
+        self.observed_paths.last().map(PathBuf::as_path)
     }
 
     fn run_load(&mut self, call: &'static str, path: &Path) -> Result<(), AssetBackendError> {
@@ -239,7 +241,6 @@ impl AssetExecutionBackend for HookBackend {
         target: &mut ExecutionTarget<'_>,
     ) -> Result<(), AssetBackendError> {
         self.texture_variant = Some(variant);
-        self.observed_path = Some(path.to_path_buf());
         self.observed_paths.push(path.to_path_buf());
         self.run_load("load_texture", path)?;
         self.texture_operations = Some(operations);
@@ -267,7 +268,6 @@ impl AssetExecutionBackend for HookBackend {
         target: &mut ExecutionTarget<'_>,
     ) -> Result<(), AssetBackendError> {
         self.mesh_variant = Some(variant);
-        self.observed_path = Some(path.to_path_buf());
         self.observed_paths.push(path.to_path_buf());
         self.run_load("load_mesh", path)?;
         let mode = target.mode();
@@ -305,7 +305,6 @@ impl AssetExecutionBackend for HookBackend {
         path: &Path,
         target: &mut ExecutionTarget<'_>,
     ) -> Result<(), AssetBackendError> {
-        self.observed_path = Some(path.to_path_buf());
         self.observed_paths.push(path.to_path_buf());
         self.enter("evaluate_animation");
         match self.evaluation.as_ref().unwrap_or(&HookOutcome::Changed) {
@@ -1697,10 +1696,7 @@ fn a_mesh_loads_once_with_its_routed_path_and_variant() {
         let asset = &run_result.asset_attempts()[0].asset;
         let backend = shared.backend();
         assert_eq!(backend.count("load_mesh"), 1, "{relative}");
-        assert_eq!(
-            backend.observed_path.as_deref(),
-            Some(asset.execution_path())
-        );
+        assert_eq!(backend.observed_path(), Some(asset.execution_path()));
         assert_eq!(backend.mesh_variant, Some(variant), "{relative}");
     }
 }
@@ -1825,10 +1821,7 @@ fn an_animation_is_converted_through_staging_in_apply_and_only_evaluated_in_dry_
         let asset = &run_result.asset_attempts()[0].asset;
         let backend = shared.backend();
         assert_eq!(backend.count("optimize_animation"), 1);
-        assert_eq!(
-            backend.observed_path.as_deref(),
-            Some(asset.execution_path())
-        );
+        assert_eq!(backend.observed_path(), Some(asset.execution_path()));
         assert_eq!(backend.modes, [mode]);
         if mode == ExecutionMode::Apply {
             assert_eq!(result.mutation_state(), MutationState::Committed);

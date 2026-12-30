@@ -32,17 +32,13 @@ use cao_core::run::{
 };
 use cao_core::test_support::{
     CallbackConfiguration, FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory,
-    FakeVolumeProbe, Observed, RecordingSink, ScriptedToolset, ToolsetConfiguration, entry,
-    execute_run, sse_capabilities, sse_profile, write_archive,
+    FakeVolumeProbe, LockedStagedFile, Observed, RecordingSink, ScriptedToolset,
+    ToolsetConfiguration, entry, execute_run, sse_capabilities, sse_profile, write_archive,
 };
 use common::{
     canonical, no_work_request, request, scratch_dir, test_configuration,
     unsupporting_configuration,
 };
-
-/// `FILE_SHARE_READ`: lets `AssetExecutor`'s idempotency check read staged
-/// bytes while denying delete sharing to `abandon` and Safety Cleanup.
-const SHARE_READ: u32 = 0x1;
 
 /// `FILE_SHARE_WRITE | FILE_SHARE_DELETE`: a handle opened with only these
 /// denies other readers while still allowing writes and deletion.
@@ -106,54 +102,30 @@ impl ObservedStaged {
     }
 }
 
-/// Stages a durable temporary sibling through [`ExecutionTarget::stage`] and
-/// holds an open handle without delete sharing so `abandon` and Safety Cleanup
-/// leave it registered and record a real `TemporaryArtifactCleanupFailed`.
+/// Shared slot holding one [`LockedStagedFile`] across a scenario hook and
+/// its assertions so `abandon` and Safety Cleanup leave the staged file
+/// registered and record a real `TemporaryArtifactCleanupFailed`.
 #[derive(Clone, Default)]
-struct LockedStaged(Arc<Mutex<Option<(PathBuf, std::fs::File)>>>);
+struct LockedStaged(Arc<Mutex<Option<LockedStagedFile>>>);
 
 impl LockedStaged {
-    /// Stages a sibling holding the source's exact bytes and keeps it open
-    /// with `FILE_SHARE_READ` (no delete sharing): `AssetExecutor`'s
-    /// idempotency check succeeds with no mutation while `abandon` and Safety
-    /// Cleanup cannot delete the staged file.
+    /// Stages and locks a sibling holding the source's exact bytes.
     fn stage_locked_identical(
         &self,
         source: &Path,
         target: &mut ExecutionTarget<'_>,
     ) -> Result<(), AssetBackendError> {
-        let staged = target
-            .stage()?
-            .expect("Apply stages a writable sibling")
-            .to_path_buf();
-        std::fs::copy(source, &staged).unwrap();
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(SHARE_READ)
-            .open(&staged)
-            .expect("holds the staged sibling open without delete sharing");
-        *self.0.lock().unwrap() = Some((staged, handle));
+        *self.0.lock().unwrap() = Some(LockedStagedFile::stage_identical(source, target)?);
         Ok(())
     }
 
-    /// Stages a sibling with temporary bytes and holds it open with
-    /// `share_mode(0)` for failing or panicking attempts so neither `abandon`
-    /// nor Safety Cleanup can delete it.
+    /// Stages and locks a dirty sibling exclusively for failing or panicking
+    /// attempts.
     fn stage_locked_dirty(
         &self,
         target: &mut ExecutionTarget<'_>,
     ) -> Result<(), AssetBackendError> {
-        let staged = target
-            .stage()?
-            .expect("Apply stages a writable sibling")
-            .to_path_buf();
-        std::fs::write(&staged, b"temporary").unwrap();
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&staged)
-            .expect("holds the staged sibling open without sharing");
-        *self.0.lock().unwrap() = Some((staged, handle));
+        *self.0.lock().unwrap() = Some(LockedStagedFile::stage_dirty(target)?);
         Ok(())
     }
 
@@ -164,8 +136,8 @@ impl LockedStaged {
             .unwrap()
             .as_ref()
             .expect("an attempt staged a locked sibling")
-            .0
-            .clone()
+            .path()
+            .to_path_buf()
     }
 }
 
