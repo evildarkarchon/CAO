@@ -638,8 +638,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use cao_core::CompletedMutation;
-    use cao_core::execution::AssetExecutionResult;
     use cao_core::routing::{ExecutionMode, RequestedWork};
     use cao_core::run::{
         CancellationToken, ModSelection, OptimizationRunResult, PhaseSkipReason, RunDiagnostic,
@@ -710,21 +708,24 @@ mod tests {
                 ModSelection::SingleModRoot(dir.clone()),
                 vec![RequestedWork::NativeTextureOptimization],
             );
-            let toolset = ScriptedToolset::default().with_assets({
+            let toolset = ScriptedToolset::default().with_asset_hook({
                 let locked_handle = Arc::clone(&locked_handle);
-                move |_, mod_root, artifacts| {
-                    let receipt = artifacts
-                        .capture_and_stage_file(mod_root, &mod_root.join("temporary.dds"))
-                        .expect("the scenario's temporary is staged");
-                    let path = receipt.path().unwrap().to_path_buf();
-                    std::fs::write(&path, b"temporary").unwrap();
+                move |path, target| {
+                    let staged = target
+                        .stage()?
+                        .expect("Apply stages a writable sibling for the Texture");
+                    std::fs::copy(path, staged).unwrap();
+                    // `FILE_SHARE_READ`: lets `AssetExecutor`'s idempotency
+                    // check read the staged bytes while denying delete sharing
+                    // to `abandon` and Safety Cleanup.
+                    const SHARE_READ: u32 = 0x1;
                     let handle = std::fs::OpenOptions::new()
                         .read(true)
-                        .share_mode(0)
-                        .open(&path)
+                        .share_mode(SHARE_READ)
+                        .open(staged)
                         .expect("holds the staged file open without delete sharing");
                     *locked_handle.lock().unwrap() = Some(handle);
-                    Ok(AssetExecutionResult::success(CompletedMutation::None))
+                    Ok(())
                 }
             });
             (request, toolset)
