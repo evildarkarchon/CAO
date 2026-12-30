@@ -100,6 +100,12 @@ struct Pending {
     lines: VecDeque<LogLine>,
 }
 
+/// The queued reset flag and rows drained from a [`Subscriber`].
+struct DrainedLines {
+    reset: bool,
+    lines: Vec<LogLine>,
+}
+
 impl Subscriber {
     /// A poisoned lock is recovered: every change to the queue is a single
     /// push, clear or take, so a panic cannot leave it half-updated.
@@ -118,12 +124,12 @@ impl Subscriber {
 
     /// Takes the queued reset flag and rows. The next queued row or reset
     /// signals the wake callback again.
-    fn drain(&self) -> (bool, Vec<LogLine>) {
+    fn drain(&self) -> DrainedLines {
         let mut pending = self.lock();
-        (
-            mem::take(&mut pending.reset),
-            mem::take(&mut pending.lines).into(),
-        )
+        DrainedLines {
+            reset: mem::take(&mut pending.reset),
+            lines: mem::take(&mut pending.lines).into(),
+        }
     }
 }
 
@@ -146,20 +152,7 @@ impl Deref for LogAttachment {
 
 impl Drop for LogAttachment {
     fn drop(&mut self) {
-        let detached = {
-            let mut state = self.log.lock();
-            if state
-                .subscriber
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &self.subscriber))
-            {
-                state.subscriber.take()
-            } else {
-                None
-            }
-        };
-        // Drop the detached subscriber outside the sink lock.
-        drop(detached);
+        self.log.detach(&self.subscriber);
     }
 }
 
@@ -310,6 +303,18 @@ impl ApplicationLog {
             log: Arc::clone(self),
             subscriber,
         }
+    }
+
+    /// Detaches `subscriber` if it is still the active subscriber, dropping the
+    /// displaced handle outside the sink lock.
+    fn detach(&self, subscriber: &Arc<Subscriber>) {
+        let detached = {
+            let mut state = self.lock();
+            state
+                .subscriber
+                .take_if(|current| Arc::ptr_eq(current, subscriber))
+        };
+        drop(detached);
     }
 
     /// Moves the Application Log to a fresh stamped file for `profile` at
@@ -502,8 +507,8 @@ fn drain(window: &slint::Weak<MainWindow>, subscriber: &Weak<Subscriber>) {
     let (Some(window), Some(subscriber)) = (window.upgrade(), subscriber.upgrade()) else {
         return;
     };
-    let (reset, lines) = subscriber.drain();
-    with_rows(&window, |rows| apply(rows, reset, lines));
+    let drained = subscriber.drain();
+    with_rows(&window, |rows| apply(rows, drained));
 }
 
 /// Runs `action` over the Log tab's model, first installing a [`VecModel`] in
@@ -525,12 +530,12 @@ fn with_rows<R>(window: &MainWindow, action: impl FnOnce(&VecModel<LogRow>) -> R
 /// Applies one drain: a reset drops the log's rows first; the new rows go after
 /// the log's rows and before the Run Evidence rows; then the oldest log rows go
 /// beyond [`ApplicationLog::MAX_FEED_ROWS`].
-fn apply(rows: &VecModel<LogRow>, reset: bool, lines: Vec<LogLine>) {
+fn apply(rows: &VecModel<LogRow>, drained: DrainedLines) {
     let total = rows.row_count();
     let logged = total - trailing_details(rows);
-    let new: Vec<LogRow> = lines.into_iter().map(row).collect();
+    let new: Vec<LogRow> = drained.lines.into_iter().map(row).collect();
 
-    if !reset && logged + new.len() <= ApplicationLog::MAX_FEED_ROWS {
+    if !drained.reset && logged + new.len() <= ApplicationLog::MAX_FEED_ROWS {
         for (offset, line) in new.into_iter().enumerate() {
             rows.insert(logged + offset, line);
         }
@@ -540,7 +545,7 @@ fn apply(rows: &VecModel<LogRow>, reset: bool, lines: Vec<LogLine>) {
     // A reset, or past the cap: rebuild once rather than shift up to 10,000
     // rows out of the front of the model one at a time.
     let new = &new[new.len().saturating_sub(ApplicationLog::MAX_FEED_ROWS)..];
-    let kept = if reset {
+    let kept = if drained.reset {
         0
     } else {
         logged.min(ApplicationLog::MAX_FEED_ROWS - new.len())
@@ -722,7 +727,7 @@ mod tests {
     use super::*;
 
     impl LogAttachment {
-        fn drain(&self) -> (bool, Vec<LogLine>) {
+        fn drain(&self) -> DrainedLines {
             self.subscriber.drain()
         }
     }
@@ -843,7 +848,7 @@ mod tests {
         assert!(!file.contains("hidden"), "{file}");
         assert!(file.contains("shown"), "{file}");
         assert_eq!(
-            texts(&attachment.drain().1),
+            texts(&attachment.drain().lines),
             ["2026-10-08 14:03:07 [INFO] shown"]
         );
     }
@@ -1063,9 +1068,9 @@ mod tests {
         let file = read(&path);
         assert!(file.contains("[INFO] after"), "{file}");
         assert!(!file.contains("still info level"), "{file}");
-        let (_reset, lines) = attachment.drain();
+        let drained = attachment.drain();
         assert_eq!(
-            texts(&lines),
+            texts(&drained.lines),
             [
                 "2026-10-08 14:03:07 [INFO] before",
                 "2026-10-08 14:03:07 [INFO] after"
@@ -1125,10 +1130,11 @@ mod tests {
         emit(&sink, Level::Warn, "queued");
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "already signalled");
 
-        let (reset, lines) = attachment.drain();
-        assert!(reset, "the replay replaces whatever the tab showed");
+        let drained = attachment.drain();
+        assert!(drained.reset, "the replay replaces whatever the tab showed");
         assert_eq!(
-            lines
+            drained
+                .lines
                 .iter()
                 .map(|line| (line.severity, line.text.as_str()))
                 .collect::<Vec<_>>(),
@@ -1150,15 +1156,15 @@ mod tests {
 
         emit(&sink, Level::Info, "after drain");
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
-        let (reset, lines) = attachment.drain();
-        assert!(!reset);
+        let drained = attachment.drain();
+        assert!(!drained.reset);
         assert_eq!(
-            texts(&lines),
+            texts(&drained.lines),
             ["2026-10-08 14:03:07.042 INFO {cao_core::run@42} after drain"]
         );
         // Nothing new: an empty drain, and no further signal.
-        let (reset, lines) = attachment.drain();
-        assert!(!reset && lines.is_empty());
+        let drained = attachment.drain();
+        assert!(!drained.reset && drained.lines.is_empty());
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 
@@ -1181,12 +1187,16 @@ mod tests {
         );
 
         let (attachment, _wakes) = counting_attachment(&sink);
-        let (_reset, lines) = attachment.drain();
+        let drained = attachment.drain();
 
-        assert_eq!(lines.len(), ApplicationLog::MAX_FEED_ROWS);
-        assert!(lines[0].text.contains("record 5 "), "{}", lines[0].text);
+        assert_eq!(drained.lines.len(), ApplicationLog::MAX_FEED_ROWS);
         assert!(
-            lines[ApplicationLog::MAX_FEED_ROWS - 1]
+            drained.lines[0].text.contains("record 5 "),
+            "{}",
+            drained.lines[0].text
+        );
+        assert!(
+            drained.lines[ApplicationLog::MAX_FEED_ROWS - 1]
                 .text
                 .contains(&format!("record {} ", total - 1))
         );
@@ -1202,21 +1212,24 @@ mod tests {
 
         sink.set_debug(true);
         emit(&sink, Level::Info, "same file");
-        let (reset, lines) = attachment.drain();
-        assert!(!reset);
-        assert_eq!(lines.len(), 1);
+        let drained = attachment.drain();
+        assert!(!drained.reset);
+        assert_eq!(drained.lines.len(), 1);
 
         sink.switch_profile("FO4", false).unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), 3, "the clear alone signals");
         emit(&sink, Level::Info, "new file");
-        let (reset, lines) = attachment.drain();
-        assert!(reset);
-        assert_eq!(texts(&lines), ["2026-10-08 14:03:07 [INFO] new file"]);
+        let drained = attachment.drain();
+        assert!(drained.reset);
+        assert_eq!(
+            texts(&drained.lines),
+            ["2026-10-08 14:03:07 [INFO] new file"]
+        );
 
         // A later subscriber replays only the new file's session.
         let (late, _late_wakes) = counting_attachment(&sink);
         assert_eq!(
-            texts(&late.drain().1),
+            texts(&late.drain().lines),
             ["2026-10-08 14:03:07 [INFO] new file"]
         );
     }
@@ -1231,8 +1244,8 @@ mod tests {
         let (attachment, wakes) = counting_attachment(&sink);
         attachment.drain();
         emit(&sink, Level::Info, "before");
-        let (_reset, lines) = attachment.drain();
-        assert_eq!(texts(&lines), ["2026-10-08 14:03:07 [INFO] before"]);
+        let drained = attachment.drain();
+        assert_eq!(texts(&drained.lines), ["2026-10-08 14:03:07 [INFO] before"]);
         let wakes_before = wakes.load(Ordering::SeqCst);
 
         let err = sink
@@ -1247,9 +1260,12 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
         emit(&sink, Level::Debug, "hidden while still on SSE info");
         emit(&sink, Level::Info, "still on SSE");
-        let (reset, lines) = attachment.drain();
-        assert!(!reset);
-        assert_eq!(texts(&lines), ["2026-10-08 14:03:07 [INFO] still on SSE"]);
+        let drained = attachment.drain();
+        assert!(!drained.reset);
+        assert_eq!(
+            texts(&drained.lines),
+            ["2026-10-08 14:03:07 [INFO] still on SSE"]
+        );
 
         // Run start retries the remembered FO4 session path and refuses while blocked.
         let run_err = sink
@@ -1269,7 +1285,7 @@ mod tests {
         );
         let (late, _) = counting_attachment(&sink);
         assert_eq!(
-            texts(&late.drain().1),
+            texts(&late.drain().lines),
             [
                 "2026-10-08 14:03:07 [INFO] before",
                 "2026-10-08 14:03:07 [INFO] still on SSE",
@@ -1306,10 +1322,10 @@ mod tests {
         );
 
         emit(&sink, Level::Debug, "deferred debug enabled");
-        let (reset, lines) = attachment.drain();
-        assert!(reset);
+        let drained = attachment.drain();
+        assert!(drained.reset);
         assert_eq!(
-            texts(&lines),
+            texts(&drained.lines),
             ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} deferred debug enabled"]
         );
         assert!(!read(&sse_path).contains("deferred debug enabled"));
@@ -1318,7 +1334,7 @@ mod tests {
         // History was cleared on swap: a later attachment sees only the FO4 run.
         let (late, _) = counting_attachment(&sink);
         assert_eq!(
-            texts(&late.drain().1),
+            texts(&late.drain().lines),
             ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} deferred debug enabled"]
         );
     }
@@ -1343,10 +1359,10 @@ mod tests {
         sink.set_debug(true);
         assert_eq!(sink.current_path(), sse_path);
         emit(&sink, Level::Debug, "live debug on SSE");
-        let (reset, lines) = attachment.drain();
-        assert!(!reset);
+        let drained = attachment.drain();
+        assert!(!drained.reset);
         assert_eq!(
-            texts(&lines),
+            texts(&drained.lines),
             ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} live debug on SSE"]
         );
         assert!(read(&sse_path).contains("DEBUG{cao_core::run@42} live debug on SSE"));
@@ -1406,11 +1422,123 @@ mod tests {
         emit(&sink, Level::Info, "delivered to second");
         assert_eq!(first_wakes.load(Ordering::SeqCst), 1);
         assert_eq!(second_wakes.load(Ordering::SeqCst), 2);
-        let (reset, lines) = second.drain();
-        assert!(!reset);
+        let drained = second.drain();
+        assert!(!drained.reset);
         assert_eq!(
-            texts(&lines),
+            texts(&drained.lines),
             ["2026-10-08 14:03:07 [INFO] delivered to second"]
+        );
+    }
+
+    #[test]
+    fn same_path_switch_profile_keeps_file_and_history_while_updating_debug() {
+        let app = scratch_dir("log-same-path-switch-profile");
+        let sink = open(&app, "SSE", false);
+        let path = sink.current_path();
+        emit(&sink, Level::Info, "before");
+        let (attachment, wakes) = counting_attachment(&sink);
+        assert_eq!(
+            texts(&attachment.drain().lines),
+            ["2026-10-08 14:03:07 [INFO] before"]
+        );
+        let wakes_before = wakes.load(Ordering::SeqCst);
+
+        // Same Profile within the same minute stamps the live file path: no
+        // reopen, no reset wake, and the updated debug flag takes effect.
+        sink.switch_profile("SSE", true).unwrap();
+        assert_eq!(sink.current_path(), path);
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+        emit(&sink, Level::Debug, "debug enabled");
+        let drained = attachment.drain();
+        assert!(!drained.reset);
+        assert_eq!(
+            texts(&drained.lines),
+            ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} debug enabled"]
+        );
+
+        let wakes_before = wakes.load(Ordering::SeqCst);
+        sink.switch_profile("SSE", false).unwrap();
+        assert_eq!(sink.current_path(), path);
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+        emit(&sink, Level::Debug, "debug hidden");
+        emit(&sink, Level::Info, "after");
+        let drained = attachment.drain();
+        assert!(!drained.reset);
+        assert_eq!(texts(&drained.lines), ["2026-10-08 14:03:07 [INFO] after"]);
+
+        let expected_file = [
+            HEADER,
+            "<br><font color=Green>2026-10-08 14:03:07 [INFO] before</font>\n",
+            "<br><font color=Blue>2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} debug enabled</font>\n",
+            "<br><font color=Green>2026-10-08 14:03:07 [INFO] after</font>\n",
+        ]
+        .concat();
+        assert_eq!(read(&path), expected_file);
+
+        let (late, _) = counting_attachment(&sink);
+        assert_eq!(
+            texts(&late.drain().lines),
+            [
+                "2026-10-08 14:03:07 [INFO] before",
+                "2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} debug enabled",
+                "2026-10-08 14:03:07 [INFO] after",
+            ]
+        );
+    }
+
+    #[test]
+    fn same_path_redirect_for_run_keeps_file_and_history_while_updating_debug() {
+        let app = scratch_dir("log-same-path-redirect-for-run");
+        let sink = open(&app, "SSE", false);
+        let path = sink.current_path();
+        emit(&sink, Level::Info, "before");
+        let (attachment, wakes) = counting_attachment(&sink);
+        assert_eq!(
+            texts(&attachment.drain().lines),
+            ["2026-10-08 14:03:07 [INFO] before"]
+        );
+        let wakes_before = wakes.load(Ordering::SeqCst);
+
+        // Session path already matches the live file: no reopen, no reset wake,
+        // and the updated debug flag takes effect.
+        sink.redirect_for_run(true).unwrap();
+        assert_eq!(sink.current_path(), path);
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+        emit(&sink, Level::Debug, "debug enabled");
+        let drained = attachment.drain();
+        assert!(!drained.reset);
+        assert_eq!(
+            texts(&drained.lines),
+            ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} debug enabled"]
+        );
+
+        let wakes_before = wakes.load(Ordering::SeqCst);
+        sink.redirect_for_run(false).unwrap();
+        assert_eq!(sink.current_path(), path);
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+        emit(&sink, Level::Debug, "debug hidden");
+        emit(&sink, Level::Info, "after");
+        let drained = attachment.drain();
+        assert!(!drained.reset);
+        assert_eq!(texts(&drained.lines), ["2026-10-08 14:03:07 [INFO] after"]);
+
+        let expected_file = [
+            HEADER,
+            "<br><font color=Green>2026-10-08 14:03:07 [INFO] before</font>\n",
+            "<br><font color=Blue>2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} debug enabled</font>\n",
+            "<br><font color=Green>2026-10-08 14:03:07 [INFO] after</font>\n",
+        ]
+        .concat();
+        assert_eq!(read(&path), expected_file);
+
+        let (late, _) = counting_attachment(&sink);
+        assert_eq!(
+            texts(&late.drain().lines),
+            [
+                "2026-10-08 14:03:07 [INFO] before",
+                "2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} debug enabled",
+                "2026-10-08 14:03:07 [INFO] after",
+            ]
         );
     }
 }
