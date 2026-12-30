@@ -13,7 +13,7 @@
 //! never registered, so Safety Cleanup never deletes them.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -162,6 +162,42 @@ impl PublicationReceipt {
             ));
         }
         Ok(&self.temporary)
+    }
+
+    /// Opens the staged file exclusively without following reparse points and
+    /// verifies that it is an ordinary, single-link, empty file before any
+    /// byte is written.
+    pub(crate) fn open_for_write(&self) -> Result<File, StagingError> {
+        let Some(owner) = self.owner.upgrade() else {
+            return Err(StagingError::Invalid(
+                "The Temporary Ownership scope ended.".to_owned(),
+            ));
+        };
+        if lock(&owner).cleaned {
+            return Err(StagingError::Invalid(
+                "Temporary artifact registration is closed.".to_owned(),
+            ));
+        }
+        let file = Open::new(Access::WRITE | Access::READ_ATTRIBUTES, Share::NONE)
+            .open(&self.temporary)
+            .map_err(StagingError::io("Open staged file", &self.temporary))?;
+        let facts = FileFacts::of(&file).map_err(StagingError::io("Inspect", &self.temporary))?;
+        if !facts.is_ordinary_file() || facts.link_count() != 1 || facts.size() != 0 {
+            return Err(StagingError::Invalid(
+                "Staged write requires an ordinary empty staged file.".to_owned(),
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Writes `bytes` into the staged file through an exclusive open and
+    /// closes the handle before returning.
+    pub(crate) fn write_all(&self, bytes: &[u8]) -> Result<(), StagingError> {
+        let mut file = self.open_for_write()?;
+        file.write_all(bytes)
+            .map_err(StagingError::io("Write staged file", &self.temporary))?;
+        drop(file);
+        Ok(())
     }
 
     /// Publishes the staged file at `destination` with `policy`, consuming
@@ -920,6 +956,7 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     use super::*;
+    use crate::run::create_run_id;
 
     /// A fresh, empty directory under the system temporary directory:
     /// `CARGO_TARGET_TMPDIR` exists only for integration tests.
@@ -931,6 +968,174 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn canonical_mod_root(name: &str) -> PathBuf {
+        canonical(&scratch_dir(name)).unwrap()
+    }
+
+    #[test]
+    fn write_all_writes_exact_bytes_and_closes_handle_for_publish_and_abandon() {
+        let root = canonical_mod_root("write-all-happy");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+
+        let publish_receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        publish_receipt.write_all(b"staged payload").unwrap();
+        let destination = root.join("published.esp");
+        let published = publish_receipt.publish(&destination, PublicationPolicy::NoReplace);
+        assert_eq!(published.state, PublicationState::PublishedAndReleased);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"staged payload");
+
+        let abandon_receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let staged = abandon_receipt.path().unwrap().to_path_buf();
+        abandon_receipt.write_all(b"discard me").unwrap();
+        abandon_receipt.abandon().unwrap();
+        assert!(!staged.exists());
+
+        assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn open_for_write_and_write_all_reject_a_closed_or_dropped_registry() {
+        let closed_root = canonical_mod_root("write-all-closed-registry");
+        let mut closed_registry = TemporaryArtifactRegistry::new(create_run_id());
+        let closed_receipt = closed_registry
+            .stage_archive_file_for_publication(&closed_root)
+            .unwrap();
+        assert!(closed_registry.cleanup().is_empty());
+        assert!(matches!(
+            closed_receipt.open_for_write(),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(matches!(
+            closed_receipt.write_all(b"closed"),
+            Err(StagingError::Invalid(_))
+        ));
+
+        let dropped_root = canonical_mod_root("write-all-dropped-registry");
+        let mut dropped_registry = TemporaryArtifactRegistry::new(create_run_id());
+        let dropped_receipt = dropped_registry
+            .stage_archive_file_for_publication(&dropped_root)
+            .unwrap();
+        let staged = dropped_receipt.path().unwrap().to_path_buf();
+        drop(dropped_registry);
+        assert!(matches!(
+            dropped_receipt.open_for_write(),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(matches!(
+            dropped_receipt.write_all(b"dropped"),
+            Err(StagingError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read(&staged).unwrap(), b"");
+    }
+
+    #[test]
+    fn open_for_write_and_write_all_reject_a_non_empty_staged_file() {
+        let root = canonical_mod_root("write-all-non-empty");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let staged = receipt.path().unwrap().to_path_buf();
+        std::fs::write(&staged, b"existing").unwrap();
+
+        assert!(matches!(
+            receipt.open_for_write(),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(matches!(
+            receipt.write_all(b"overwrite"),
+            Err(StagingError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read(&staged).unwrap(), b"existing");
+
+        assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn open_for_write_and_write_all_reject_a_hard_linked_staged_file() {
+        let root = canonical_mod_root("write-all-hard-link");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let staged = receipt.path().unwrap().to_path_buf();
+        let alias = root.join("hard-link-alias");
+        std::fs::hard_link(&staged, &alias).unwrap();
+
+        assert!(matches!(
+            receipt.open_for_write(),
+            Err(StagingError::Invalid(_))
+        ));
+        assert!(matches!(
+            receipt.write_all(b"linked"),
+            Err(StagingError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read(&staged).unwrap(), b"");
+
+        std::fs::remove_file(&alias).unwrap();
+        assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn open_for_write_and_write_all_reject_a_directory_junction_replacing_the_staged_file() {
+        let root = canonical_mod_root("write-all-junction");
+        let target = root.join("junction-target");
+        std::fs::create_dir(&target).unwrap();
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let staged = receipt.path().unwrap().to_path_buf();
+        std::fs::remove_file(&staged).unwrap();
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&staged)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        assert!(matches!(
+            receipt.open_for_write(),
+            Err(StagingError::Io { .. } | StagingError::Invalid(_))
+        ));
+        assert!(matches!(
+            receipt.write_all(b"through-junction"),
+            Err(StagingError::Io { .. } | StagingError::Invalid(_))
+        ));
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "junction target must stay empty"
+        );
+
+        std::fs::remove_dir(&staged).unwrap();
+        assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn open_for_write_and_write_all_reject_an_exclusively_locked_staged_file() {
+        let root = canonical_mod_root("write-all-locked");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
+        let staged = receipt.path().unwrap().to_path_buf();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&staged)
+            .unwrap();
+
+        let open_error = receipt.open_for_write().unwrap_err();
+        assert!(
+            matches!(&open_error, StagingError::Io { source, .. } if cao_winfs::is_sharing_violation(source)),
+            "{open_error:?}"
+        );
+        let write_error = receipt.write_all(b"blocked").unwrap_err();
+        assert!(
+            matches!(&write_error, StagingError::Io { source, .. } if cao_winfs::is_sharing_violation(source)),
+            "{write_error:?}"
+        );
+
+        drop(holder);
+        assert_eq!(std::fs::read(&staged).unwrap(), b"");
+        assert!(registry.cleanup().is_empty());
     }
 
     /// A file another program holds without sharing refuses the snapshot,

@@ -196,15 +196,11 @@ impl AssetExecutionBackend for OptimizerBackend {
                 AssetBackendError::Operation(format!("Failed to optimize Texture: {error}"))
             })?;
         // Conversion always produces a new DDS, even from unchanged pixels.
-        if (modified || convert)
-            && let Some(staged) = target.stage()?
-        {
-            // The staged path already exists, empty; it is overwritten in place.
+        if modified || convert {
             let bytes = texture
                 .save_dds()
                 .map_err(|error| AssetBackendError::Save(error.to_string()))?;
-            std::fs::write(staged, bytes)
-                .map_err(|error| AssetBackendError::Save(error.to_string()))?;
+            target.write_staged(&bytes)?;
         }
         Ok(())
     }
