@@ -1,9 +1,7 @@
-//! Recovery of a crashed run's leftover staging, ported from the recovering
-//! half of C++ `StagingRecovery` (`readManifest`, `validateTree` and `recover`
-//! in `src/Run/StagingRecovery.cpp`).
+//! Recovery of a crashed run's leftover staging.
 //!
 //! Recovery reads `CAO-STAGING` v1, v2 and v3 manifests: the recorded Mod Root
-//! is compared with the canonical text the scope was given, byte for
+//! is compared with the canonical text the registry was given, byte for
 //! byte. It proves ownership of the whole area
 //! before it deletes anything, and fails closed on anything it cannot prove:
 //! a malformed or oversized manifest, an unregistered entry, a link, a
@@ -22,10 +20,10 @@ use cao_winfs::{
 };
 
 use super::{
-    Area, Artifact, MANIFEST, MANIFEST_BYTE_LIMIT, MANIFEST_SCRATCH, OWNER_LOCK,
-    REGISTRATION_LIMIT, STAGING_DIRECTORY, StagingError, StagingScope, artifact_path, claim_lock,
-    generic, has_staging_component, inspect, open_temporary_file, pin_directory,
-    pin_parent_directories, staging_prefix,
+    Area, Artifact, Inner, MANIFEST, MANIFEST_BYTE_LIMIT, MANIFEST_SCRATCH, OWNER_LOCK,
+    REGISTRATION_LIMIT, STAGING_DIRECTORY, StagingError, artifact_path, claim_lock, generic,
+    has_staging_component, inspect, open_temporary_file, pin_directory, pin_parent_directories,
+    staging_prefix,
 };
 use crate::run::{CancellationToken, is_staging_name};
 
@@ -65,9 +63,10 @@ fn observe(stop: &CancellationToken) -> Result<(), Halt> {
 
 /// The entry a recovery pin holds, by the generic path its record names.
 ///
-/// C++ keyed both namespaces by one relative path, so a forged manifest whose
-/// `S` and `F` records shared a path selected one pin for both. They are kept
-/// apart here, so each record can only remove the entry it names.
+/// Control-area (`D`/`F`) and sibling (`S`) records live in distinct
+/// namespaces, so they are keyed separately here: a forged manifest whose
+/// `S` and `F` records share a relative string can never alias one pin onto
+/// the other.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PinKey {
     /// An entry beneath `.cao-staging`, relative to it.
@@ -91,8 +90,8 @@ impl PinKey {
 type Pins = BTreeMap<PinKey, File>;
 
 /// Reports a failure to open or identify an entry as unverified ownership of
-/// that entry, as C++ `NativeLock` did, rather than as a filesystem error at
-/// the reserved directory: the user is told which entry to inspect.
+/// that entry rather than as a filesystem error at the reserved directory, so
+/// the user is told which entry to inspect.
 fn opened(pin: Result<File, StagingError>) -> Result<File, StagingError> {
     pin.map_err(|error| match error {
         StagingError::Io { path, source, .. } => StagingError::unverified(
@@ -112,15 +111,15 @@ fn unknown_name(path: &Path) -> Halt {
     .into()
 }
 
-impl StagingScope {
-    /// Prepares `mod_root`, recovering its leftover staging, as C++
-    /// `StagingRecovery::recover` does.
+impl Inner {
+    /// Prepares `mod_root`, recovering any leftover staging from an earlier
+    /// run.
     ///
     /// A clean root is only pinned. Existing staging is claimed through its
     /// `owner.lock`, proven against its manifest, and its recorded entries are
     /// removed. The root pin, the reserved directory's pin and the lock then
-    /// stay in this scope, and the area is ready for this run's staging. The
-    /// manifest itself is never rewritten here.
+    /// stay in this registry, and the area is ready for this run's staging.
+    /// The manifest itself is never rewritten here.
     pub(super) fn recover(
         &mut self,
         mod_root: &Path,
@@ -200,7 +199,7 @@ impl StagingScope {
         self.locks.push(lock);
 
         if let Some(scratch) = pins.remove(&PinKey::Control(MANIFEST_SCRATCH.to_owned())) {
-            // C++ names the reserved directory when its scratch removal fails.
+            // A failed scratch removal names the reserved staging directory.
             delete_by_handle(&scratch).map_err(|error| Halt::RecoveryFailed {
                 path: staging.to_path_buf(),
                 error: StagingError::io("Remove", &staging.join(MANIFEST_SCRATCH))(error),
@@ -319,8 +318,7 @@ fn read_manifest(
 }
 
 /// Pins every present entry of the control area and every present sibling,
-/// proving each against its record before anything is deleted, as C++
-/// `validateTree` does.
+/// proving each against its record before anything is deleted.
 ///
 /// Absent registrations are legal: a crash can follow a registration and
 /// precede its creation. `parent_pins` receives each ordinary ancestor of a
@@ -472,9 +470,10 @@ const UNSAFE_RECORD: Rejection =
 /// `root` (generic UTF-8 text), its run child matches its Run ID, and every
 /// record is a safe name contained in its namespace.
 ///
-/// The grammar is C++ stream extraction, byte for byte: fields are separated
-/// by any C whitespace, the version and count are unsigned decimal numbers,
-/// and each string is a `std::quoted` field.
+/// Preserves the v1–v3 manifest grammar: fields are separated by ASCII
+/// whitespace (including vertical tab `0x0B` and form feed `0x0C`), the
+/// version and count are unsigned decimal numbers (with optional leading `+`),
+/// and each string is a double-quoted field where `\` escapes the next byte.
 fn parse_manifest(
     bytes: &[u8],
     root: &str,
@@ -526,11 +525,11 @@ fn parse_manifest(
         if stop.is_cancelled() {
             return Err(Rejection::Cancelled);
         }
-        // At the end of the input C++ reads no kind, and the quoted field
-        // after it fails.
+        // At premature end of input, `byte()` returns `None` and the missing
+        // quoted path fails with `INVALID_QUOTED`.
         let kind = input.byte();
         let name = input.quoted().ok_or(INVALID_QUOTED)?;
-        // C++ could not convert a name that is not UTF-8 to a path, and failed closed.
+        // Non-UTF-8 record paths are rejected fail-closed.
         let name = String::from_utf8(name).map_err(|_| UNSAFE_RECORD)?;
         let root_relative = kind == Some(b'S');
         let known = matches!(kind, Some(b'D' | b'F')) || (version == 3 && root_relative);
@@ -600,11 +599,8 @@ fn is_lowercase_nonce(text: &[u8]) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// C++ `safeRelativeName`: a relative generic path whose every component is
-/// a portable Windows name, with no traversal, stream, alias or backslash.
-///
-/// C++ also compared the name with its own generic form, which rejects any
-/// backslash and repeated separators; both are rejected here directly.
+/// A relative generic path whose every component is a portable Windows name,
+/// with no traversal, stream, alias, backslash, or repeated separator.
 fn safe_relative_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('/') || name.ends_with('/') || name.contains("//") {
         return false;
@@ -619,12 +615,12 @@ fn safe_relative_name(name: &str) -> bool {
     })
 }
 
-/// C++ `safeSiblingAssetName`: a v3 sibling filename carries its Asset
-/// namespace, the manifest's Run ID and a lowercase-hex nonce, and its
-/// extension is the one that namespace stages.
+/// Validates a v3 sibling filename: it carries its Asset namespace prefix,
+/// the manifest's Run ID, a 32-character lowercase-hex nonce, and an
+/// extension matching that namespace.
 fn safe_sibling_asset_name(name: &str, run_id: &str) -> bool {
     let filename = name.rsplit_once('/').map_or(name, |(_, filename)| filename);
-    // MSVC `path::extension`: from the last dot, unless the name starts there.
+    // Extension starts at the last dot, unless the filename begins with it.
     let extension = match filename.rfind('.') {
         Some(0) | None => "",
         Some(dot) => &filename[dot..],
@@ -639,45 +635,49 @@ fn safe_sibling_asset_name(name: &str, run_id: &str) -> bool {
         .is_some_and(|nonce| is_lowercase_nonce(nonce.as_bytes()))
 }
 
-/// A cursor over manifest bytes with C++ `istream` extraction semantics.
+/// A cursor over manifest bytes implementing the v1–v3 whitespace-delimited
+/// field grammar.
 struct Fields<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
-/// C `isspace` in the classic locale, which `std::ws` and `>>` skip: unlike
-/// [`u8::is_ascii_whitespace`], it includes `\v`.
-fn is_c_space(byte: u8) -> bool {
+/// Manifest field whitespace: ASCII whitespace plus vertical tab (`0x0B`),
+/// matching the v1–v3 manifest grammar (unlike [`u8::is_ascii_whitespace`],
+/// which omits `0x0B`).
+fn is_manifest_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
 }
 
 impl Fields<'_> {
-    /// `std::ws`: skips C whitespace.
+    /// Skips leading manifest whitespace.
     fn skip_whitespace(&mut self) {
-        while self.bytes.get(self.at).copied().is_some_and(is_c_space) {
+        while self
+            .bytes
+            .get(self.at)
+            .copied()
+            .is_some_and(is_manifest_space)
+        {
             self.at += 1;
         }
     }
 
-    /// `>> std::string`: the next run of non-whitespace bytes.
+    /// Reads the next run of non-whitespace bytes.
     fn token(&mut self) -> Option<&[u8]> {
         self.skip_whitespace();
         let start = self.at;
         while self
             .bytes
             .get(self.at)
-            .is_some_and(|&byte| !is_c_space(byte))
+            .is_some_and(|&byte| !is_manifest_space(byte))
         {
             self.at += 1;
         }
         (self.at > start).then(|| &self.bytes[start..self.at])
     }
 
-    /// `>> unsigned`: an optional `+` and decimal digits, failing on overflow.
-    ///
-    /// C++ read a `-` too, negating the value modulo the type's width, so a
-    /// crafted `-4294967293` was version 3. A `-` fails here instead: CAO
-    /// never writes one, and failing closed can only preserve staging.
+    /// Reads an unsigned decimal integer with an optional leading `+`,
+    /// failing on empty input, negative signs, or overflow.
     fn number(&mut self) -> Option<u64> {
         self.skip_whitespace();
         if self.bytes.get(self.at) == Some(&b'+') {
@@ -694,7 +694,7 @@ impl Fields<'_> {
         (self.at > start).then_some(value)
     }
 
-    /// `>> char`: the next non-whitespace byte.
+    /// Reads the next non-whitespace byte.
     fn byte(&mut self) -> Option<u8> {
         self.skip_whitespace();
         let byte = *self.bytes.get(self.at)?;
@@ -702,9 +702,9 @@ impl Fields<'_> {
         Some(byte)
     }
 
-    /// A mandatory `std::quoted` field: `"`, then bytes in which `\` takes
-    /// the next byte literally, then `"`. A bare token, an unterminated field
-    /// or a trailing escape fails.
+    /// Reads a mandatory double-quoted field: `"`, then bytes in which `\`
+    /// takes the next byte literally, then `"`. A bare token, an unterminated
+    /// field, or a trailing escape fails.
     fn quoted(&mut self) -> Option<Vec<u8>> {
         self.skip_whitespace();
         if self.bytes.get(self.at) != Some(&b'"') {
@@ -800,9 +800,9 @@ mod tests {
     }
 
     #[test]
-    fn stream_extraction_rules_apply() {
+    fn manifest_field_grammar_rules_apply() {
         // Escapes take the next byte, the kind may touch its quote, numbers
-        // may carry a `+`, and any C whitespace separates fields.
+        // may carry a `+`, and any manifest whitespace separates fields.
         let text = format!(
             "\x0BCAO-STAGING\x0C+2\r\n\"C:/Mods/\\A\"\t\"\\r\" \"{CHILD}\" +1 D\"{CHILD}\"\r\n"
         );

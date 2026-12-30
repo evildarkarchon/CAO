@@ -1,30 +1,22 @@
-//! Temporary Ownership: the run's durable staging registry and staged
-//! publication through one-use receipts.
+//! Staged publication through one-use receipts, destination revalidation,
+//! exclusive staged-file writes, and eligibility/fingerprint helpers.
 //!
-//! A producer captures its destination before loading the original bytes,
-//! stages a durable sibling, writes it, and publishes it through a move-only
-//! [`PublicationReceipt`]. Publication revalidates the destination, flushes
-//! the staged bytes, renames them over the destination natively on the same
-//! volume, and only then releases the temporary name from the ownership
-//! manifest. Its [`PublicationResult`] carries the mutation fact either way.
-//!
-//! Only durable temporary paths created under Temporary Ownership are tracked.
-//! Source Assets, committed destinations, backups and retained evidence are
-//! never registered, so Safety Cleanup never deletes them.
+//! Producers capture a [`PublicationTarget`] before loading an Asset's bytes,
+//! write staged bytes exclusively through [`PublicationReceipt`], and publish
+//! natively on the same volume before releasing the temporary registration.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Mutex, Weak};
 
 use cao_winfs::{
     Access, FileFacts, FileIdentity, Open, RenameMode, Share, canonical,
     compare_ordinal_ignore_case, rename_by_handle,
 };
 
+use super::{Inner, StagingError, has_staging_component, lock, pin_directory};
 use crate::execution::MutationState;
-use crate::run::staging::{StagingError, StagingScope, has_staging_component, pin_directory};
-use crate::run::{CancellationToken, RunFailure, RunId};
 
 /// The native rule for an occupied destination leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,17 +72,6 @@ impl PublicationResult {
     }
 }
 
-/// The registry's state, shared with the receipts it issues.
-struct Inner {
-    /// Safety Cleanup has started: no further registration or publication.
-    cleaned: bool,
-    /// Temporary names whose files a deferred publication already moved to
-    /// their destinations, still registered until
-    /// [`TemporaryArtifactRegistry::release_published`] releases them together.
-    unreleased: Vec<PathBuf>,
-    staging: StagingScope,
-}
-
 /// When a publication gives up its temporary name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Release {
@@ -105,10 +86,10 @@ enum Release {
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct PublicationTarget {
-    root: PathBuf,
-    destination: PathBuf,
-    parent: FileIdentity,
-    leaf: Option<DestinationSnapshot>,
+    pub(super) root: PathBuf,
+    pub(super) destination: PathBuf,
+    pub(super) parent: FileIdentity,
+    pub(super) leaf: Option<DestinationSnapshot>,
 }
 
 impl PublicationTarget {
@@ -141,16 +122,40 @@ pub(crate) struct PublicationReceipt {
     staged_leaf: Option<Option<DestinationSnapshot>>,
 }
 
-impl std::fmt::Debug for Inner {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Inner")
-            .field("cleaned", &self.cleaned)
-            .finish_non_exhaustive()
-    }
-}
-
 impl PublicationReceipt {
+    /// Issues a receipt bound to a captured Asset destination.
+    pub(super) fn for_asset(
+        owner: Weak<Mutex<Inner>>,
+        target: PublicationTarget,
+        temporary: PathBuf,
+    ) -> Self {
+        Self {
+            owner,
+            root: target.root,
+            temporary,
+            intended: Some(target.destination),
+            staged_parent: Some(target.parent),
+            staged_leaf: Some(target.leaf),
+        }
+    }
+
+    /// Issues a receipt for an Archive output whose destination is chosen at
+    /// publication.
+    pub(super) fn for_archive(
+        owner: Weak<Mutex<Inner>>,
+        root: PathBuf,
+        temporary: PathBuf,
+    ) -> Self {
+        Self {
+            owner,
+            root,
+            temporary,
+            intended: None,
+            staged_parent: None,
+            staged_leaf: None,
+        }
+    }
+
     /// The writable staged path, while the owning registry is live.
     ///
     /// # Errors
@@ -281,8 +286,8 @@ impl PublicationReceipt {
     }
 
     /// Publishes like [`Self::publish`], but leaves the temporary name
-    /// registered for [`TemporaryArtifactRegistry::release_published`] to
-    /// release together with the others, consuming the receipt whatever
+    /// registered for [`super::TemporaryArtifactRegistry::release_published`]
+    /// to release together with the others, consuming the receipt whatever
     /// happens.
     ///
     /// For a producer that publishes many staged files in a row, such as an
@@ -343,7 +348,7 @@ impl PublicationReceipt {
                 "Temporary artifact registration is closed.".to_owned(),
             ));
         }
-        inner.staging.abandon_file(&self.temporary)
+        inner.abandon_file(&self.temporary)
     }
 }
 
@@ -375,7 +380,7 @@ fn publish(
         // Nothing was published, and nothing can publish this staged file
         // later, so it is removed now rather than left to Safety Cleanup. A
         // failed removal leaves it owned, which is where it would have been.
-        if let Err(abandon) = inner.staging.abandon_file(&receipt.temporary) {
+        if let Err(abandon) = inner.abandon_file(&receipt.temporary) {
             log::warn!(
                 "{} is left for Safety Cleanup: {abandon}",
                 receipt.temporary.display()
@@ -386,7 +391,7 @@ fn publish(
     // The destination is committed. A failed release must keep that fact and
     // leave the old temporary name under durable ownership.
     match release {
-        Release::Now => inner.staging.release_file(&receipt.temporary)?,
+        Release::Now => inner.release_file(&receipt.temporary)?,
         // Nothing here can fail, so a deferred publication that returns an
         // error has not reached the rename in `rename_into_place`.
         Release::Deferred => inner.unreleased.push(receipt.temporary.clone()),
@@ -428,266 +433,6 @@ fn rename_into_place(
     Ok(())
 }
 
-/// Owns the durable staged temporary paths of one run.
-///
-/// Producers stage files through [`PublicationReceipt`]s backed by the run's
-/// durable staging manifest, and either publish or abandon them. Dropping the
-/// registry releases its OS handles without cleaning up: callers must perform
-/// Safety Cleanup explicitly.
-#[derive(Debug)]
-pub(crate) struct TemporaryArtifactRegistry {
-    inner: Arc<Mutex<Inner>>,
-}
-
-impl TemporaryArtifactRegistry {
-    /// An empty registry whose staging names derive from `run_id`.
-    pub(crate) fn new(run_id: RunId) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Inner {
-                cleaned: false,
-                unreleased: Vec::new(),
-                staging: StagingScope::new(run_id),
-            })),
-        }
-    }
-
-    /// Prepares a canonical Mod Root during Apply Preparing, recovering its
-    /// leftover staging, and keeps it pinned.
-    ///
-    /// Absent staging is not created. Leftover staging from a crashed run is
-    /// recovered, and the run keeps its lock. The returned failure names the
-    /// affected path: `StagingActive` while another process owns it,
-    /// `StagingOwnershipUnverified` when ownership cannot be proven, and
-    /// `StagingRecoveryFailed` when a removal fails after deletion began.
-    /// Proving ownership deletes nothing; see `StagingScope::prepare_root` for
-    /// failures during deletion. Cancellation stops preparation without a
-    /// failure.
-    ///
-    /// # Errors
-    /// [`StagingError::Invalid`] after Safety Cleanup closed registration.
-    pub(crate) fn prepare_root(
-        &mut self,
-        mod_root: &Path,
-        stop: &CancellationToken,
-    ) -> Result<Option<RunFailure>, StagingError> {
-        let mut inner = self.open()?;
-        Ok(inner.staging.prepare_root(mod_root, stop))
-    }
-
-    /// Captures an Asset destination before its original bytes are loaded,
-    /// without touching the disk. A later stage or publish rejects a changed
-    /// parent or leaf.
-    ///
-    /// # Errors
-    /// Invalid confinement, a linked or ambiguous path, an identity lookup
-    /// failure, or closed registration.
-    pub(crate) fn capture_publication_target(
-        &self,
-        mod_root: &Path,
-        destination: &Path,
-    ) -> Result<PublicationTarget, StagingError> {
-        drop(self.open()?);
-        if !mod_root.is_absolute() {
-            return Err(StagingError::Invalid(
-                "A Mod Root must be absolute.".to_owned(),
-            ));
-        }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
-        let pinned = pin_destination(&root, destination, None)?;
-        Ok(PublicationTarget {
-            root,
-            destination: destination.to_path_buf(),
-            parent: pinned.parent,
-            leaf: destination_snapshot(destination)?,
-        })
-    }
-
-    /// Stages a durable Asset sibling for a captured destination.
-    ///
-    /// # Errors
-    /// The destination's parent or leaf changed since capture, staging
-    /// ownership cannot be established, or registration is closed.
-    pub(crate) fn stage_file_for_publication(
-        &mut self,
-        target: PublicationTarget,
-    ) -> Result<PublicationReceipt, StagingError> {
-        let mut inner = self.open()?;
-        drop(pin_destination(
-            &target.root,
-            &target.destination,
-            Some(&target.parent),
-        )?);
-        // Identity and change metadata only: the publication compares the
-        // whole snapshot, bytes included, before it renames anything, so a
-        // second hash here would only fail earlier (audit CORE-4).
-        let unchanged = match (destination_leaf(&target.destination)?, &target.leaf) {
-            (None, None) => true,
-            (Some((identity, facts)), Some(leaf)) => {
-                identity == leaf.identity && facts.unchanged_since(&leaf.facts)
-            }
-            _ => false,
-        };
-        if !unchanged {
-            return Err(StagingError::Invalid(
-                "Publication destination changed after input capture.".to_owned(),
-            ));
-        }
-        let path = inner
-            .staging
-            .stage_file(&target.root, &target.destination)?;
-        Ok(PublicationReceipt {
-            owner: Arc::downgrade(&self.inner),
-            root: target.root,
-            temporary: path,
-            intended: Some(target.destination),
-            staged_parent: Some(target.parent),
-            staged_leaf: Some(target.leaf),
-        })
-    }
-
-    /// Captures and stages an Asset sibling in one step, for producers that
-    /// already hold their input; the receipt still detects a replaced leaf.
-    ///
-    /// # Errors
-    /// As for [`Self::capture_publication_target`] and
-    /// [`Self::stage_file_for_publication`].
-    #[cfg(test)]
-    pub(crate) fn capture_and_stage_file(
-        &mut self,
-        mod_root: &Path,
-        destination: &Path,
-    ) -> Result<PublicationReceipt, StagingError> {
-        let target = self.capture_publication_target(mod_root, destination)?;
-        self.stage_file_for_publication(target)
-    }
-
-    /// Stages a durable Archive file whose destination is chosen at
-    /// publication. The caller keeps any Archive-specific parent pins.
-    ///
-    /// # Errors
-    /// Invalid ownership or confinement, an unavailable lock, an I/O failure,
-    /// or closed registration.
-    pub(crate) fn stage_archive_file_for_publication(
-        &mut self,
-        mod_root: &Path,
-    ) -> Result<PublicationReceipt, StagingError> {
-        let mut inner = self.open()?;
-        if !mod_root.is_absolute() {
-            return Err(StagingError::Invalid(
-                "A Mod Root must be absolute.".to_owned(),
-            ));
-        }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
-        let path = inner.staging.stage_archive_file(&root)?;
-        Ok(PublicationReceipt {
-            owner: Arc::downgrade(&self.inner),
-            root,
-            temporary: path,
-            intended: None,
-            staged_parent: None,
-            staged_leaf: None,
-        })
-    }
-
-    /// Stages `count` durable Archive files with one ownership snapshot,
-    /// returning one receipt each, in creation order. Their destinations are
-    /// chosen at publication, as for
-    /// [`Self::stage_archive_file_for_publication`].
-    ///
-    /// Use it for an Archive's entries: staging them one call at a time
-    /// rewrites the growing ownership manifest once per entry. A `count` of
-    /// zero touches nothing.
-    ///
-    /// # Errors
-    /// As for [`Self::stage_archive_file_for_publication`]; the manifest's
-    /// format limit is checked before any file is created. Files created before
-    /// a failure stay owned, for Safety Cleanup.
-    pub(crate) fn stage_archive_files_for_publication(
-        &mut self,
-        mod_root: &Path,
-        count: usize,
-    ) -> Result<Vec<PublicationReceipt>, StagingError> {
-        let mut inner = self.open()?;
-        if !mod_root.is_absolute() {
-            return Err(StagingError::Invalid(
-                "A Mod Root must be absolute.".to_owned(),
-            ));
-        }
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
-        let paths = inner.staging.stage_archive_files(&root, count)?;
-        Ok(paths
-            .into_iter()
-            .map(|path| PublicationReceipt {
-                owner: Arc::downgrade(&self.inner),
-                root: root.clone(),
-                temporary: path,
-                intended: None,
-                staged_parent: None,
-                staged_leaf: None,
-            })
-            .collect())
-    }
-
-    /// Releases, in one ownership snapshot per Mod Root, every temporary name
-    /// whose file [`PublicationReceipt::publish_deferring_release`] has moved
-    /// to its destination. With nothing deferred it does nothing.
-    ///
-    /// # Errors
-    /// The release failed and the names stay owned, absent, for a later call
-    /// or a later recovery. Like a single publication's failed release, this
-    /// belongs to the run's Temporary Ownership scope: the destinations are
-    /// already Committed Mutations, and the next staging operation would go
-    /// through the same snapshot path that just failed, so the caller must
-    /// treat it as unsafe to continue. Also an error once Safety Cleanup has
-    /// closed registration.
-    pub(crate) fn release_published(&mut self) -> Result<(), StagingError> {
-        let mut inner = self.open()?;
-        if inner.unreleased.is_empty() {
-            return Ok(());
-        }
-        let pending = std::mem::take(&mut inner.unreleased);
-        let released = inner.staging.release_files(&pending);
-        if released.is_err() {
-            inner.unreleased = pending;
-        }
-        released
-    }
-
-    /// Removes the remaining durable staged paths once, collecting every
-    /// failure. Later calls return none.
-    pub(crate) fn cleanup(&mut self) -> Vec<RunFailure> {
-        let mut inner = lock(&self.inner);
-        if inner.cleaned {
-            return Vec::new();
-        }
-        // Close ownership before touching the disk, so no second pass can
-        // retry a failed deletion.
-        inner.cleaned = true;
-        inner.staging.cleanup_artifacts()
-    }
-
-    /// Locks the state, refusing once Safety Cleanup has started.
-    fn open(&self) -> Result<MutexGuard<'_, Inner>, StagingError> {
-        let inner = lock(&self.inner);
-        if inner.cleaned {
-            return Err(StagingError::Invalid(
-                "Temporary artifact registration is closed.".to_owned(),
-            ));
-        }
-        Ok(inner)
-    }
-}
-
-/// Locks a mutex, recovering the data if a panicking holder poisoned it.
-fn lock(mutex: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Compares ownership names conservatively, including Windows case aliases.
 fn same_artifact_path(left: &Path, right: &Path) -> bool {
     compare_ordinal_ignore_case(left, right).is_eq()
@@ -697,10 +442,18 @@ fn same_artifact_path(left: &Path, right: &Path) -> bool {
 /// fingerprint. File IDs and timestamps can survive a same-size rewrite on
 /// coarse-timestamp file systems, so the bytes are hashed too.
 #[derive(Debug, Clone, Copy)]
-struct DestinationSnapshot {
+pub(super) struct DestinationSnapshot {
     identity: FileIdentity,
     facts: FileFacts,
     fingerprint: u64,
+}
+
+impl DestinationSnapshot {
+    /// Whether `identity` and `facts` still match this snapshot's leaf without
+    /// rehashing its bytes.
+    pub(super) fn matches_leaf(&self, identity: &FileIdentity, facts: &FileFacts) -> bool {
+        self.identity == *identity && facts.unchanged_since(&self.facts)
+    }
 }
 
 impl PartialEq for DestinationSnapshot {
@@ -713,14 +466,14 @@ impl PartialEq for DestinationSnapshot {
 
 /// The ordinary directories from a Mod Root down to a destination's parent,
 /// pinned against rename, with the parent's identity.
-struct PinnedDestination {
+pub(super) struct PinnedDestination {
     _directories: Vec<File>,
-    parent: FileIdentity,
+    pub(super) parent: FileIdentity,
 }
 
 /// Rechecks a destination's confinement and pins every ordinary directory
 /// from the Mod Root to its parent. `staged_parent` must match the parent.
-fn pin_destination(
+pub(super) fn pin_destination(
     root: &Path,
     destination: &Path,
     staged_parent: Option<&FileIdentity>,
@@ -800,8 +553,8 @@ fn ambiguous_windows_name(name: &str) -> bool {
 /// Whether Win32 resolves `name` to a DOS device, which it does in any
 /// directory and with any extension.
 ///
-/// Deviation 15: trailing spaces and dots are trimmed from the stem, so
-/// `NUL .pex` is recognized too.
+/// Trailing spaces and dots are trimmed from the stem, so names such as
+/// `NUL .pex` are recognized too.
 pub(crate) fn reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default();
     let stem = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
@@ -869,7 +622,9 @@ pub(crate) fn probe_ineligibility(path: &Path) -> Option<StagingError> {
 /// refusing the capture (found on the CI runner; see [`Open::directory`]). A
 /// directory cannot be opened that way, so an access-denied leaf is looked at
 /// once more through an attribute-only open, which share modes never govern.
-fn destination_snapshot(path: &Path) -> Result<Option<DestinationSnapshot>, StagingError> {
+pub(super) fn destination_snapshot(
+    path: &Path,
+) -> Result<Option<DestinationSnapshot>, StagingError> {
     let Some((mut leaf, identity, facts)) = open_destination_leaf(path)? else {
         return Ok(None);
     };
@@ -890,7 +645,9 @@ fn destination_snapshot(path: &Path) -> Result<Option<DestinationSnapshot>, Stag
 /// The identity and change metadata of a destination leaf, opened and judged
 /// exactly as [`destination_snapshot`] opens and judges it, without reading
 /// its bytes. `None` when it is absent or a directory.
-fn destination_leaf(path: &Path) -> Result<Option<(FileIdentity, FileFacts)>, StagingError> {
+pub(super) fn destination_leaf(
+    path: &Path,
+) -> Result<Option<(FileIdentity, FileFacts)>, StagingError> {
     Ok(open_destination_leaf(path)?.map(|(_, identity, facts)| (identity, facts)))
 }
 
@@ -1001,34 +758,10 @@ fn flush_staged_file(temporary: &Path, parent: &FileIdentity) -> Result<File, St
 mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
+    use super::super::TemporaryArtifactRegistry;
+    use super::super::test_support::{ScratchRoot, junction};
     use super::*;
     use crate::run::create_run_id;
-
-    /// A fresh, empty directory under the system temporary directory:
-    /// `CARGO_TARGET_TMPDIR` exists only for integration tests.
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join("cao-core-unit")
-            .join(format!("{name}-{}", std::process::id()));
-        // A missing directory is the expected case; anything else surfaces in create_dir_all.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn canonical_mod_root(name: &str) -> PathBuf {
-        canonical(&scratch_dir(name)).unwrap()
-    }
-
-    fn create_junction(link: &Path, target: &Path) {
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
-    }
 
     /// Asserts that `open_for_write`, `write_all`, and `write_buffered` all
     /// reject `receipt` with an error matching `check`, and that
@@ -1052,7 +785,7 @@ mod tests {
 
     #[test]
     fn write_all_writes_exact_bytes_and_closes_handle_for_publish_and_abandon() {
-        let root = canonical_mod_root("write-all-happy");
+        let root = ScratchRoot::new("write-all-happy");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
 
         let publish_receipt = registry.stage_archive_file_for_publication(&root).unwrap();
@@ -1073,7 +806,7 @@ mod tests {
 
     #[test]
     fn write_buffered_flushes_on_ok_and_closes_handle_for_publish() {
-        let root = canonical_mod_root("write-buffered-happy");
+        let root = ScratchRoot::new("write-buffered-happy");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
 
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
@@ -1096,7 +829,7 @@ mod tests {
 
     #[test]
     fn write_buffered_skips_flush_on_err_and_closes_handle_for_abandon() {
-        let root = canonical_mod_root("write-buffered-err");
+        let root = ScratchRoot::new("write-buffered-err");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
 
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
@@ -1122,7 +855,7 @@ mod tests {
 
     #[test]
     fn write_buffered_skips_flush_and_closes_handle_on_panic_unwind() {
-        let root = canonical_mod_root("write-buffered-panic");
+        let root = ScratchRoot::new("write-buffered-panic");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
 
         // First receipt: unwind then immediate abandon().
@@ -1162,7 +895,7 @@ mod tests {
 
     #[test]
     fn staged_writes_reject_a_closed_or_dropped_registry() {
-        let closed_root = canonical_mod_root("staged-write-closed-registry");
+        let closed_root = ScratchRoot::new("staged-write-closed-registry");
         let mut closed_registry = TemporaryArtifactRegistry::new(create_run_id());
         let closed_receipt = closed_registry
             .stage_archive_file_for_publication(&closed_root)
@@ -1172,7 +905,7 @@ mod tests {
             assert!(matches!(error, StagingError::Invalid(_)), "{error:?}");
         });
 
-        let dropped_root = canonical_mod_root("staged-write-dropped-registry");
+        let dropped_root = ScratchRoot::new("staged-write-dropped-registry");
         let mut dropped_registry = TemporaryArtifactRegistry::new(create_run_id());
         let dropped_receipt = dropped_registry
             .stage_archive_file_for_publication(&dropped_root)
@@ -1187,7 +920,7 @@ mod tests {
 
     #[test]
     fn staged_writes_reject_a_non_empty_staged_file() {
-        let root = canonical_mod_root("staged-write-non-empty");
+        let root = ScratchRoot::new("staged-write-non-empty");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
@@ -1203,7 +936,7 @@ mod tests {
 
     #[test]
     fn staged_writes_reject_a_hard_linked_staged_file() {
-        let root = canonical_mod_root("staged-write-hard-link");
+        let root = ScratchRoot::new("staged-write-hard-link");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
@@ -1221,14 +954,14 @@ mod tests {
 
     #[test]
     fn staged_writes_reject_a_directory_junction_replacing_the_staged_file() {
-        let root = canonical_mod_root("staged-write-junction");
+        let root = ScratchRoot::new("staged-write-junction");
         let target = root.join("junction-target");
         std::fs::create_dir(&target).unwrap();
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
         std::fs::remove_file(&staged).unwrap();
-        create_junction(&staged, &target);
+        junction(&staged, &target);
 
         assert_staged_writes_rejected(&receipt, |error| {
             assert!(
@@ -1247,7 +980,7 @@ mod tests {
 
     #[test]
     fn staged_writes_reject_an_exclusively_locked_staged_file() {
-        let root = canonical_mod_root("staged-write-locked");
+        let root = ScratchRoot::new("staged-write-locked");
         let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         let receipt = registry.stage_archive_file_for_publication(&root).unwrap();
         let staged = receipt.path().unwrap().to_path_buf();
@@ -1274,7 +1007,7 @@ mod tests {
     /// have read it (audit CORE-2's capture relies on the refusal).
     #[test]
     fn an_exclusively_held_destination_refuses_the_snapshot() {
-        let dir = scratch_dir("snapshot-held");
+        let dir = ScratchRoot::new("snapshot-held");
         let path = dir.join("held.nif");
         std::fs::write(&path, b"held").unwrap();
         let _holder = std::fs::OpenOptions::new()
@@ -1293,7 +1026,7 @@ mod tests {
 
     #[test]
     fn a_directory_destination_has_no_snapshot() {
-        let dir = scratch_dir("snapshot-directory");
+        let dir = ScratchRoot::new("snapshot-directory");
         let leaf = dir.join("textures");
         std::fs::create_dir(&leaf).unwrap();
 
@@ -1304,11 +1037,11 @@ mod tests {
     /// directory's is; it is still refused as a link, not taken for one.
     #[test]
     fn a_junction_destination_is_ineligible() {
-        let dir = scratch_dir("snapshot-junction");
+        let dir = ScratchRoot::new("snapshot-junction");
         let target = dir.join("target");
         std::fs::create_dir(&target).unwrap();
         let link = dir.join("link");
-        create_junction(&link, &target);
+        junction(&link, &target);
 
         let error = destination_snapshot(&link).unwrap_err();
 
@@ -1316,11 +1049,12 @@ mod tests {
             matches!(error, StagingError::Ineligible { .. }),
             "{error:?}"
         );
+        std::fs::remove_dir(&link).unwrap();
     }
 
     #[test]
     fn a_file_destination_is_snapshotted() {
-        let dir = scratch_dir("snapshot-file");
+        let dir = ScratchRoot::new("snapshot-file");
         let path = dir.join("plain.dds");
         std::fs::write(&path, b"plain").unwrap();
 

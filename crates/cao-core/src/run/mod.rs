@@ -4,7 +4,6 @@
 //! [`RunExecutor`] is the synchronous, deterministic seam (ADR-0001).
 
 mod archives;
-mod artifacts;
 mod byte_size;
 mod capacity;
 mod evidence;
@@ -24,10 +23,6 @@ mod work_choices;
 pub(crate) use archives::ArchiveExtractionPlan;
 pub use archives::{
     ArchiveCollision, ArchiveExtractionFailure, ArchiveExtractionResult, SourceCleanup,
-};
-pub(crate) use artifacts::{
-    PublicationPolicy, PublicationReceipt, PublicationResult, PublicationState, PublicationTarget,
-    TemporaryArtifactRegistry, fingerprint, ineligibility, probe_ineligibility,
 };
 pub use byte_size::ByteSize;
 pub use capacity::CapacityShortage;
@@ -55,8 +50,11 @@ pub use scheduler::{
     InlineRunScheduler, RunScheduler, RunWork, ScheduledRunWorker, StandardRunScheduler,
 };
 pub use service::{OptimizationRunService, RunEventDispatcher, RunHandle, StartError};
-pub(crate) use staging::StagingError;
 pub use staging::is_staging_name;
+pub(crate) use staging::{
+    PublicationPolicy, PublicationReceipt, PublicationResult, PublicationState, PublicationTarget,
+    StagingError, TemporaryArtifactRegistry, fingerprint, ineligibility, probe_ineligibility,
+};
 pub(crate) use toolset::BoundToolset;
 pub use toolset::{
     ArchiveSeams, AssetBackendFactory, BackendCreation, BackendCreationError, RunToolset,

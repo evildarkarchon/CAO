@@ -1,5 +1,5 @@
-//! The staging-ownership protocol's producer side, ported from the producing
-//! half of C++ `StagingRecovery` (`src/Run/StagingRecovery.cpp`).
+//! Temporary Ownership: the run's durable staging registry, staged publication
+//! through one-use receipts, Safety Cleanup, and crash recovery.
 //!
 //! See `docs/architecture/staging-ownership.md`. Each Mod Root reserves
 //! `.cao-staging`, which holds a stable `owner.lock`, the `ownership.manifest`
@@ -10,31 +10,41 @@
 //! entry, so a crash at any point leaves every temporary path named in the
 //! manifest that owns it.
 //!
-//! [`StagingScope::prepare_root`] recovers a crashed run's leftover staging
-//! (#492), v1 to v3 and C++-written alike; see the `recovery` module. It
+//! A producer captures its destination before loading the original bytes,
+//! stages a durable sibling, writes it through a move-only
+//! [`PublicationReceipt`], and publishes it natively on the same volume before
+//! releasing the temporary name from the ownership manifest (see `publication`).
+//! Only durable temporary paths created under Temporary Ownership are tracked:
+//! source Assets, committed destinations, backups and retained evidence are
+//! never registered, so Safety Cleanup never deletes them.
+//!
+//! [`TemporaryArtifactRegistry::prepare_root`] recovers a crashed run's
+//! leftover staging (`v1` to `v3` manifests); see the `recovery` submodule. It
 //! reports `StagingActive` while another process holds the lock, and fails
 //! closed with `StagingOwnershipUnverified` on staging it cannot prove it
 //! owns, before deleting anything. Once deletion has begun, an entry whose
 //! parent changed is still `StagingOwnershipUnverified`, and any other
 //! removal failure is `StagingRecoveryFailed`.
 //!
-//! This scope belongs to one run on its Run Worker. Dropping it releases its
-//! pins and the ownership lock without deleting either control file.
+//! Dropping the registry releases its pins and `owner.lock` without cleaning
+//! up or deleting either control file: callers must run Safety Cleanup
+//! explicitly.
 
 #[cfg(test)]
 mod durable_tests;
+mod publication;
+mod recovery;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod test_support;
-
-mod recovery;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{File, Metadata};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cao_winfs::{
     Access, FileFacts, Open, OwnerLock, OwnerLockError, Share, canonical,
@@ -42,11 +52,16 @@ use cao_winfs::{
     move_file_write_through, random_nonce, volume_guid_path, weakly_canonical,
 };
 
+pub(crate) use publication::{
+    PublicationPolicy, PublicationReceipt, PublicationResult, PublicationState, PublicationTarget,
+    fingerprint, ineligibility, probe_ineligibility, reserved_device_name,
+};
+
 use crate::run::{CancellationToken, RunFailure, RunFailureCode, RunId, RunPhase};
 use recovery::Halt;
 
 /// The reserved staging directory beneath every Mod Root.
-pub(crate) const STAGING_DIRECTORY: &str = ".cao-staging";
+const STAGING_DIRECTORY: &str = ".cao-staging";
 const OWNER_LOCK: &str = "owner.lock";
 const MANIFEST: &str = "ownership.manifest";
 const MANIFEST_SCRATCH: &str = "ownership.manifest.next";
@@ -132,7 +147,7 @@ impl StagingError {
 
     /// A `map_err` adapter turning a failure to resolve `path` into
     /// [`Self::Lookup`], the one staging error producers may continue past.
-    pub(crate) fn lookup(context: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Self {
+    fn lookup(context: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Self {
         let path = path.to_path_buf();
         move |source| Self::Lookup {
             context,
@@ -197,8 +212,14 @@ impl Area {
     }
 }
 
-/// The manifest-owned temporary entries of one run, across its Mod Roots.
-pub(crate) struct StagingScope {
+/// The registry's state, shared with the receipts it issues.
+struct Inner {
+    /// Safety Cleanup has started: no further registration or publication.
+    cleaned: bool,
+    /// Temporary names whose files a deferred publication already moved to
+    /// their destinations, still registered until
+    /// [`TemporaryArtifactRegistry::release_published`] releases them together.
+    unreleased: Vec<PathBuf>,
     run_id: RunId,
     /// Root and reserved-directory pins plus ownership locks, held until drop.
     pins: Vec<File>,
@@ -206,11 +227,22 @@ pub(crate) struct StagingScope {
     areas: BTreeMap<PathBuf, Area>,
 }
 
-impl StagingScope {
-    /// An empty scope whose staging names derive from `run_id`. It touches
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Inner")
+            .field("cleaned", &self.cleaned)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Inner {
+    /// Empty state whose staging names derive from `run_id`. It touches
     /// nothing until a root is prepared or a file is staged.
-    pub(crate) fn new(run_id: RunId) -> Self {
+    fn new(run_id: RunId) -> Self {
         Self {
+            cleaned: false,
+            unreleased: Vec::new(),
             run_id,
             pins: Vec::new(),
             locks: Vec::new(),
@@ -219,11 +251,11 @@ impl StagingScope {
     }
 
     /// Prepares a canonical Mod Root before any work, during Apply Preparing,
-    /// and keeps it pinned against rename until this scope is dropped.
+    /// and keeps it pinned against rename until the registry is dropped.
     ///
     /// Absent staging is not created. Existing staging is recovered: once its
     /// ownership is proven, every recorded entry still present is removed,
-    /// and this scope keeps the recovered `owner.lock` and reuses the area.
+    /// and this registry keeps the recovered `owner.lock` and reuses the area.
     /// A failure names the affected path and says what to do:
     /// `StagingActive` while another process owns the area, and
     /// `StagingOwnershipUnverified` when ownership cannot be proven, which
@@ -233,11 +265,7 @@ impl StagingScope {
     /// directory holding only its lock, which only an interrupted bootstrap
     /// leaves, is `StagingOwnershipUnverified` with guidance of its own.
     /// Cancellation returns no failure; the executor observes the same token.
-    pub(crate) fn prepare_root(
-        &mut self,
-        mod_root: &Path,
-        stop: &CancellationToken,
-    ) -> Option<RunFailure> {
+    fn prepare_root(&mut self, mod_root: &Path, stop: &CancellationToken) -> Option<RunFailure> {
         const REMAINING: &str = " Leave remaining staging in place; check permissions and \
                                  ownership before retrying recovery.";
         let staging = mod_root.join(STAGING_DIRECTORY);
@@ -292,11 +320,7 @@ impl StagingScope {
     /// DDS, NIF, BTR, BTO and HKX destinations can be staged. Its parent and
     /// every ancestor below the Mod Root stay pinned while it, or another
     /// sibling beneath them, stays registered.
-    pub(crate) fn stage_file(
-        &mut self,
-        mod_root: &Path,
-        destination: &Path,
-    ) -> Result<PathBuf, StagingError> {
+    fn stage_file(&mut self, mod_root: &Path, destination: &Path) -> Result<PathBuf, StagingError> {
         if !mod_root.is_absolute() || !destination.is_absolute() {
             return Err(StagingError::Invalid(
                 "A staged output must belong to its canonical Mod Root.".to_owned(),
@@ -362,7 +386,7 @@ impl StagingScope {
     /// Durably registers and exclusively creates a unique empty file beneath
     /// the owned run child, for Archive entries, output Archives and Loading
     /// Plugins.
-    pub(crate) fn stage_archive_file(&mut self, mod_root: &Path) -> Result<PathBuf, StagingError> {
+    fn stage_archive_file(&mut self, mod_root: &Path) -> Result<PathBuf, StagingError> {
         Ok(self
             .stage_archive_files(mod_root, 1)?
             .pop()
@@ -385,7 +409,7 @@ impl StagingScope {
     /// As for [`Self::stage_archive_file`]. The manifest's format limit is
     /// checked before any file is created. After a failure, files this call
     /// already created stay registered for Safety Cleanup.
-    pub(crate) fn stage_archive_files(
+    fn stage_archive_files(
         &mut self,
         mod_root: &Path,
         count: usize,
@@ -414,7 +438,7 @@ impl StagingScope {
     /// # Errors
     /// [`StagingError::Invalid`] when the temporary still exists or is not
     /// registered; otherwise the manifest publication's error.
-    pub(crate) fn release_file(&mut self, temporary: &Path) -> Result<(), StagingError> {
+    fn release_file(&mut self, temporary: &Path) -> Result<(), StagingError> {
         self.release_files(std::slice::from_ref(&temporary.to_path_buf()))
     }
 
@@ -431,7 +455,7 @@ impl StagingScope {
     /// registered; otherwise a manifest publication's error. A root whose
     /// snapshot was published before the failure keeps that release; every
     /// other name stays registered.
-    pub(crate) fn release_files(&mut self, temporaries: &[PathBuf]) -> Result<(), StagingError> {
+    fn release_files(&mut self, temporaries: &[PathBuf]) -> Result<(), StagingError> {
         let wanted: std::collections::BTreeSet<&Path> =
             temporaries.iter().map(PathBuf::as_path).collect();
         let leaves = |root: &Path, artifact: &Artifact| {
@@ -490,7 +514,7 @@ impl StagingScope {
     /// # Errors
     /// The deletion or the release failed. The registration then stays, so
     /// Safety Cleanup or a later recovery removes whatever remains.
-    pub(crate) fn abandon_file(&mut self, temporary: &Path) -> Result<(), StagingError> {
+    fn abandon_file(&mut self, temporary: &Path) -> Result<(), StagingError> {
         if inspect(temporary)?.is_some() {
             let file = open_temporary_file(temporary)?;
             delete_by_handle(&file).map_err(StagingError::io("Remove", temporary))?;
@@ -507,7 +531,7 @@ impl StagingScope {
     /// Directories are removed nonrecursively, so unregistered contents
     /// survive. The manifest is not rewritten: entries this pass could not
     /// remove stay owned for a later recovery. Locks stay held until drop.
-    pub(crate) fn cleanup_artifacts(&mut self) -> Vec<RunFailure> {
+    fn cleanup_artifacts(&mut self) -> Vec<RunFailure> {
         let mut failures = Vec::new();
         for (root, area) in &mut self.areas {
             if area.child.is_empty() {
@@ -571,7 +595,7 @@ impl StagingScope {
             });
         }
         let staging = root.join(STAGING_DIRECTORY);
-        // How many pins and locks this scope held before it created the
+        // How many pins and locks this registry held before it created the
         // reserved directory, so a failed bootstrap can give back its own.
         let mut created = None;
         if !self.areas.contains_key(root) {
@@ -718,6 +742,250 @@ impl StagingScope {
     }
 }
 
+/// Owns the durable staged temporary paths of one run.
+///
+/// Producers stage files through [`PublicationReceipt`]s backed by the run's
+/// durable staging manifest, and either publish or abandon them. Dropping the
+/// registry releases its OS handles without cleaning up: callers must perform
+/// Safety Cleanup explicitly.
+#[derive(Debug)]
+pub(crate) struct TemporaryArtifactRegistry {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl TemporaryArtifactRegistry {
+    /// An empty registry whose staging names derive from `run_id`.
+    pub(crate) fn new(run_id: RunId) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::new(run_id))),
+        }
+    }
+
+    /// Prepares a canonical Mod Root during Apply Preparing, recovering its
+    /// leftover staging, and keeps it pinned.
+    ///
+    /// Absent staging is not created. Leftover staging from a crashed run is
+    /// recovered, and the run keeps its lock. The returned failure names the
+    /// affected path: `StagingActive` while another process owns it,
+    /// `StagingOwnershipUnverified` when ownership cannot be proven (which
+    /// deletes nothing), and `StagingRecoveryFailed` when a removal fails
+    /// after deletion began (leaving remaining entries owned). An entry whose
+    /// parent changed during deletion is still `StagingOwnershipUnverified`.
+    /// Cancellation stops preparation without a failure.
+    ///
+    /// # Errors
+    /// [`StagingError::Invalid`] after Safety Cleanup closed registration.
+    pub(crate) fn prepare_root(
+        &mut self,
+        mod_root: &Path,
+        stop: &CancellationToken,
+    ) -> Result<Option<RunFailure>, StagingError> {
+        let mut inner = self.open()?;
+        Ok(inner.prepare_root(mod_root, stop))
+    }
+
+    /// Captures an Asset destination before its original bytes are loaded,
+    /// without touching the disk. A later stage or publish rejects a changed
+    /// parent or leaf.
+    ///
+    /// # Errors
+    /// Invalid confinement, a linked or ambiguous path, an identity lookup
+    /// failure, or closed registration.
+    pub(crate) fn capture_publication_target(
+        &self,
+        mod_root: &Path,
+        destination: &Path,
+    ) -> Result<PublicationTarget, StagingError> {
+        drop(self.open()?);
+        if !mod_root.is_absolute() {
+            return Err(StagingError::Invalid(
+                "A Mod Root must be absolute.".to_owned(),
+            ));
+        }
+        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
+        let pinned = publication::pin_destination(&root, destination, None)?;
+        Ok(PublicationTarget {
+            root,
+            destination: destination.to_path_buf(),
+            parent: pinned.parent,
+            leaf: publication::destination_snapshot(destination)?,
+        })
+    }
+
+    /// Stages a durable Asset sibling for a captured destination.
+    ///
+    /// # Errors
+    /// The destination's parent or leaf changed since capture, staging
+    /// ownership cannot be established, or registration is closed.
+    pub(crate) fn stage_file_for_publication(
+        &mut self,
+        target: PublicationTarget,
+    ) -> Result<PublicationReceipt, StagingError> {
+        let mut inner = self.open()?;
+        drop(publication::pin_destination(
+            &target.root,
+            &target.destination,
+            Some(&target.parent),
+        )?);
+        // Identity and change metadata only: the publication compares the
+        // whole snapshot, bytes included, before it renames anything, so a
+        // second hash here would only fail earlier (audit CORE-4).
+        let unchanged = match (
+            publication::destination_leaf(&target.destination)?,
+            &target.leaf,
+        ) {
+            (None, None) => true,
+            (Some((identity, facts)), Some(leaf)) => leaf.matches_leaf(&identity, &facts),
+            _ => false,
+        };
+        if !unchanged {
+            return Err(StagingError::Invalid(
+                "Publication destination changed after input capture.".to_owned(),
+            ));
+        }
+        let path = inner.stage_file(&target.root, &target.destination)?;
+        Ok(PublicationReceipt::for_asset(
+            Arc::downgrade(&self.inner),
+            target,
+            path,
+        ))
+    }
+
+    /// Captures and stages an Asset sibling in one step, for producers that
+    /// already hold their input; the receipt still detects a replaced leaf.
+    ///
+    /// # Errors
+    /// As for [`Self::capture_publication_target`] and
+    /// [`Self::stage_file_for_publication`].
+    #[cfg(test)]
+    pub(crate) fn capture_and_stage_file(
+        &mut self,
+        mod_root: &Path,
+        destination: &Path,
+    ) -> Result<PublicationReceipt, StagingError> {
+        let target = self.capture_publication_target(mod_root, destination)?;
+        self.stage_file_for_publication(target)
+    }
+
+    /// Stages a durable Archive file whose destination is chosen at
+    /// publication. The caller keeps any Archive-specific parent pins.
+    ///
+    /// # Errors
+    /// Invalid ownership or confinement, an unavailable lock, an I/O failure,
+    /// or closed registration.
+    pub(crate) fn stage_archive_file_for_publication(
+        &mut self,
+        mod_root: &Path,
+    ) -> Result<PublicationReceipt, StagingError> {
+        let mut inner = self.open()?;
+        if !mod_root.is_absolute() {
+            return Err(StagingError::Invalid(
+                "A Mod Root must be absolute.".to_owned(),
+            ));
+        }
+        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
+        let path = inner.stage_archive_file(&root)?;
+        Ok(PublicationReceipt::for_archive(
+            Arc::downgrade(&self.inner),
+            root,
+            path,
+        ))
+    }
+
+    /// Stages `count` durable Archive files with one ownership snapshot,
+    /// returning one receipt each, in creation order. Their destinations are
+    /// chosen at publication, as for
+    /// [`Self::stage_archive_file_for_publication`].
+    ///
+    /// Use it for an Archive's entries: staging them one call at a time
+    /// rewrites the growing ownership manifest once per entry. A `count` of
+    /// zero touches nothing.
+    ///
+    /// # Errors
+    /// As for [`Self::stage_archive_file_for_publication`]; the manifest's
+    /// format limit is checked before any file is created. Files created before
+    /// a failure stay owned, for Safety Cleanup.
+    pub(crate) fn stage_archive_files_for_publication(
+        &mut self,
+        mod_root: &Path,
+        count: usize,
+    ) -> Result<Vec<PublicationReceipt>, StagingError> {
+        let mut inner = self.open()?;
+        if !mod_root.is_absolute() {
+            return Err(StagingError::Invalid(
+                "A Mod Root must be absolute.".to_owned(),
+            ));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
+        let paths = inner.stage_archive_files(&root, count)?;
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                PublicationReceipt::for_archive(Arc::downgrade(&self.inner), root.clone(), path)
+            })
+            .collect())
+    }
+
+    /// Releases, in one ownership snapshot per Mod Root, every temporary name
+    /// whose file [`PublicationReceipt::publish_deferring_release`] has moved
+    /// to its destination. With nothing deferred it does nothing.
+    ///
+    /// # Errors
+    /// The release failed and the names stay owned, absent, for a later call
+    /// or a later recovery. Like a single publication's failed release, this
+    /// belongs to the run's Temporary Ownership scope: the destinations are
+    /// already Committed Mutations, and the next staging operation would go
+    /// through the same snapshot path that just failed, so the caller must
+    /// treat it as unsafe to continue. Also an error once Safety Cleanup has
+    /// closed registration.
+    pub(crate) fn release_published(&mut self) -> Result<(), StagingError> {
+        let mut inner = self.open()?;
+        if inner.unreleased.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut inner.unreleased);
+        let released = inner.release_files(&pending);
+        if released.is_err() {
+            inner.unreleased = pending;
+        }
+        released
+    }
+
+    /// Removes the remaining durable staged paths once, collecting every
+    /// failure. Later calls return none.
+    pub(crate) fn cleanup(&mut self) -> Vec<RunFailure> {
+        let mut inner = lock(&self.inner);
+        if inner.cleaned {
+            return Vec::new();
+        }
+        // Close ownership before touching the disk, so no second pass can
+        // retry a failed deletion.
+        inner.cleaned = true;
+        inner.cleanup_artifacts()
+    }
+
+    /// Locks the state, refusing once Safety Cleanup has started.
+    fn open(&self) -> Result<MutexGuard<'_, Inner>, StagingError> {
+        let inner = lock(&self.inner);
+        if inner.cleaned {
+            return Err(StagingError::Invalid(
+                "Temporary artifact registration is closed.".to_owned(),
+            ));
+        }
+        Ok(inner)
+    }
+}
+
+/// Locks a mutex, recovering the data if a panicking holder poisoned it.
+fn lock(mutex: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Removes what a failed bootstrap created before its first manifest:
 /// each of `controls` inside `staging`, only while it is still an ordinary
 /// single-link file, then the reserved directory itself, nonrecursively.
@@ -829,9 +1097,9 @@ fn generic(path: &Path) -> Result<String, StagingError> {
     generic_utf8(path).map_err(StagingError::io("Encode", path))
 }
 
-/// Quotes a manifest string field as C++ `std::quoted` does: `"` and `\` are
-/// escaped with `\`, and the result is wrapped in double quotes.
-pub(crate) fn quoted(text: &str) -> String {
+/// Quotes a manifest string field: `"` and `\` are escaped with `\`, and the
+/// result is wrapped in double quotes.
+fn quoted(text: &str) -> String {
     let mut result = String::with_capacity(text.len() + 2);
     result.push('"');
     for character in text.chars() {
@@ -889,8 +1157,8 @@ fn publish_manifest(
 #[cfg(test)]
 thread_local! {
     /// How many snapshots this thread has tried to publish, so a unit test
-    /// can pin what a batch costs. A scope lives on one thread, its Run
-    /// Worker, so a thread-local count is that scope's own.
+    /// can pin what a batch costs. A registry lives on one thread, its Run
+    /// Worker, so a thread-local count is that registry's own.
     static MANIFEST_PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1075,32 +1343,48 @@ mod tests {
     #[test]
     fn a_batch_costs_one_snapshot_to_register_and_one_to_release() {
         const ENTRIES: usize = 200;
-        // Declared first so it is dropped last, after the scope's pins.
+        // Declared first so it is dropped last, after the registry's pins.
         let root = ScratchRoot::new("staging-batch-snapshots");
-        let mut scope = StagingScope::new(create_run_id());
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
         // Claims the area, whose bootstrap publishes snapshots of its own.
-        let earlier = scope.stage_archive_file(&root).unwrap();
+        let earlier = registry.stage_archive_file_for_publication(&root).unwrap();
+        let earlier_path = earlier.path().unwrap().to_path_buf();
 
         let before = published();
-        let files = scope.stage_archive_files(&root, ENTRIES).unwrap();
+        let receipts = registry
+            .stage_archive_files_for_publication(&root, ENTRIES)
+            .unwrap();
         assert_eq!(published() - before, 1);
-        assert_eq!(files.len(), ENTRIES);
-        assert!(files.iter().all(|file| file.is_file()));
+        assert_eq!(receipts.len(), ENTRIES);
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| receipt.path().unwrap().is_file())
+        );
 
-        // Publication moves each staged file to its destination.
-        for (index, file) in files.iter().enumerate() {
-            std::fs::rename(file, root.join(format!("entry-{index}"))).unwrap();
-        }
+        // Publication moves each staged file to its destination; deferred
+        // release avoids rewriting the manifest on every file.
         let before = published();
-        scope.release_files(&files).unwrap();
+        for (index, receipt) in receipts.into_iter().enumerate() {
+            receipt
+                .publish_deferring_release(
+                    &root.join(format!("entry-{index}")),
+                    PublicationPolicy::NoReplace,
+                )
+                .unwrap();
+        }
+        assert_eq!(published() - before, 0);
+
+        let before = published();
+        registry.release_published().unwrap();
         assert_eq!(published() - before, 1);
 
         // Only the run child and the file staged earlier are still owned.
-        let area = &scope.areas[root.path()];
-        assert_eq!(area.artifacts.len(), 2);
-        assert!(earlier.is_file());
-        assert!(scope.cleanup_artifacts().is_empty());
-        assert!(!earlier.exists());
+        assert_eq!(lock(&registry.inner).areas[root.path()].artifacts.len(), 2);
+        assert!(earlier_path.is_file());
+        drop(earlier);
+        assert!(registry.cleanup().is_empty());
+        assert!(!earlier_path.exists());
     }
 
     /// Releasing a name whose file is still in staging would orphan it, and
@@ -1109,27 +1393,34 @@ mod tests {
     #[test]
     fn a_batch_release_refuses_an_unmoved_or_unregistered_name() {
         let root = ScratchRoot::new("staging-batch-refusals");
-        let mut scope = StagingScope::new(create_run_id());
-        let files = scope.stage_archive_files(&root, 2).unwrap();
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        let receipts = registry
+            .stage_archive_files_for_publication(&root, 2)
+            .unwrap();
+        let files: Vec<PathBuf> = receipts
+            .iter()
+            .map(|receipt| receipt.path().unwrap().to_path_buf())
+            .collect();
         std::fs::rename(&files[0], root.join("entry-0")).unwrap();
 
         let before = published();
         // The second file was never moved.
         assert!(matches!(
-            scope.release_files(&files),
+            lock(&registry.inner).release_files(&files),
             Err(StagingError::Invalid(_))
         ));
         let stranger = root.join(STAGING_DIRECTORY).join("never-registered");
         assert!(matches!(
-            scope.release_files(&[files[0].clone(), stranger]),
+            lock(&registry.inner).release_files(&[files[0].clone(), stranger]),
             Err(StagingError::Invalid(_))
         ));
 
         // Neither refusal published a snapshot: the run child and both files
         // are still registered, the moved one included.
         assert_eq!(published() - before, 0);
-        assert_eq!(scope.areas[root.path()].artifacts.len(), 3);
-        assert!(scope.cleanup_artifacts().is_empty());
+        assert_eq!(lock(&registry.inner).areas[root.path()].artifacts.len(), 3);
+        drop(receipts);
+        assert!(registry.cleanup().is_empty());
         assert!(!files[1].exists());
     }
 }
