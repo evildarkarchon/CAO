@@ -16,14 +16,17 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use cao_winfs::{
-    Access, FileFacts, Open, OwnerLock, Share, canonical, delete_by_handle, weakly_canonical,
+    Access, FileFacts, FileIdentity, Open, OwnerLock, Share, canonical, delete_by_handle,
+    weakly_canonical,
 };
 
+#[cfg(test)]
+use super::RECOVERY_SCANS;
 use super::{
     Area, Artifact, Inner, MANIFEST, MANIFEST_BYTE_LIMIT, MANIFEST_SCRATCH, OWNER_LOCK,
-    REGISTRATION_LIMIT, STAGING_DIRECTORY, StagingError, artifact_path, claim_lock, generic,
-    has_staging_component, inspect, open_temporary_file, pin_directory, pin_parent_directories,
-    staging_prefix,
+    PreparedRoot, REGISTRATION_LIMIT, STAGING_DIRECTORY, StagingError, artifact_path, claim_lock,
+    generic, has_staging_component, inspect, open_temporary_file, pin_directory,
+    pin_parent_directories, staging_prefix,
 };
 use crate::run::{CancellationToken, is_staging_name};
 
@@ -127,11 +130,19 @@ impl Inner {
         stop: &CancellationToken,
     ) -> Result<(), Halt> {
         observe(stop)?;
-        if self.areas.contains_key(mod_root) {
+        if self.prepared_roots.contains_key(mod_root) || self.areas.contains_key(mod_root) {
             return Ok(());
         }
         // Pin even a clean root: discovery and publication still address it by pathname.
         let root_pin = opened(pin_directory(mod_root))?;
+        let root_identity = FileIdentity::of(&root_pin).map_err(|source| {
+            StagingError::unverified(
+                mod_root,
+                format!("The staging entry could not be identified: {source}."),
+            )
+        })?;
+        #[cfg(test)]
+        RECOVERY_SCANS.with(|count| count.set(count.get() + 1));
         let mut unknown = Vec::new();
         let entries = std::fs::read_dir(mod_root).map_err(StagingError::io("Read", mod_root))?;
         for entry in entries {
@@ -146,7 +157,14 @@ impl Inner {
             if let Some(path) = unknown.first() {
                 return Err(unknown_name(path));
             }
-            self.pins.push(root_pin);
+            self.prepared_roots.insert(
+                mod_root.to_path_buf(),
+                PreparedRoot {
+                    root_pin,
+                    identity: root_identity,
+                    volume_guid: None,
+                },
+            );
             return Ok(());
         };
         if !metadata.is_dir() {
@@ -194,31 +212,47 @@ impl Inner {
         // Keep the same lock through work and Safety Cleanup. Its path is never
         // deleted or recreated, or another process could own a new lock while
         // this run still holds the old one.
-        self.pins.push(root_pin);
         self.pins.push(staging_pin);
         self.locks.push(lock);
 
-        if let Some(scratch) = pins.remove(&PinKey::Control(MANIFEST_SCRATCH.to_owned())) {
-            // A failed scratch removal names the reserved staging directory.
-            delete_by_handle(&scratch).map_err(|error| Halt::RecoveryFailed {
-                path: staging.to_path_buf(),
-                error: StagingError::io("Remove", &staging.join(MANIFEST_SCRATCH))(error),
-            })?;
-        }
-        for artifact in manifest.artifacts.iter().rev() {
-            observe(stop)?;
-            let affected = artifact_path(mod_root, artifact);
-            // Absent at validation: a crash may follow registration but precede
-            // creation, or follow publication but precede the release.
-            let Some(pin) = pins.remove(&PinKey::of(artifact)) else {
-                continue;
-            };
-            remove_recovered(&affected, artifact.directory, pin)?;
-        }
+        let cleanup_result = (|| -> Result<(), Halt> {
+            if let Some(scratch) = pins.remove(&PinKey::Control(MANIFEST_SCRATCH.to_owned())) {
+                // A failed scratch removal names the reserved staging directory.
+                delete_by_handle(&scratch).map_err(|error| Halt::RecoveryFailed {
+                    path: staging.to_path_buf(),
+                    error: StagingError::io("Remove", &staging.join(MANIFEST_SCRATCH))(error),
+                })?;
+            }
+            for artifact in manifest.artifacts.iter().rev() {
+                observe(stop)?;
+                let affected = artifact_path(mod_root, artifact);
+                // Absent at validation: a crash may follow registration but precede
+                // creation, or follow publication but precede the release.
+                let Some(pin) = pins.remove(&PinKey::of(artifact)) else {
+                    continue;
+                };
+                remove_recovered(&affected, artifact.directory, pin)?;
+            }
+            Ok(())
+        })();
         drop(parent_pins);
         // Parsing and deletion needed a stable manifest; this run's producer
         // must now be able to replace it.
         drop(manifest_pin);
+        if let Err(halt) = cleanup_result {
+            // Keep the root pinned alongside staging_pin and lock until drop,
+            // without recording an incomplete recovery as prepared.
+            self.pins.push(root_pin);
+            return Err(halt);
+        }
+        self.prepared_roots.insert(
+            mod_root.to_path_buf(),
+            PreparedRoot {
+                root_pin,
+                identity: root_identity,
+                volume_guid: None,
+            },
+        );
         self.areas.insert(mod_root.to_path_buf(), Area::default());
         Ok(())
     }

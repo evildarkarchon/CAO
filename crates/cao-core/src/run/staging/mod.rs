@@ -47,7 +47,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cao_winfs::{
-    Access, FileFacts, Open, OwnerLock, OwnerLockError, Share, canonical,
+    Access, FileFacts, FileIdentity, Open, OwnerLock, OwnerLockError, Share, canonical,
     compare_ordinal_ignore_case, delete_by_handle, generic_utf8, is_reparse_point,
     move_file_write_through, random_nonce, volume_guid_path, weakly_canonical,
 };
@@ -212,6 +212,54 @@ impl Area {
     }
 }
 
+/// A verified canonical Mod Root held pinned against rename for the lifetime
+/// of the registry.
+struct PreparedRoot {
+    /// Non-delete-sharing handle keeping the Mod Root pinned against rename.
+    root_pin: File,
+    /// Object identity of `root_pin`, reused for same-volume checks and
+    /// root-level destination verification without reopening the Mod Root.
+    identity: FileIdentity,
+    /// Lazily resolved volume GUID path of this Mod Root, populated only when
+    /// comparing a parent whose `FileIdentity::is_full_file_id()` differs from
+    /// `identity.is_full_file_id()`.
+    volume_guid: Option<PathBuf>,
+}
+
+impl PreparedRoot {
+    /// Confirms `parent_identity` (at `parent_path`) resides on the same volume
+    /// as this Mod Root. Compares `FileIdentity::same_volume` directly when
+    /// both carry matching full/fallback file-ID kinds, falling back to the
+    /// lazily cached volume GUID path only when their ID kinds differ.
+    fn verify_same_volume(
+        &mut self,
+        root: &Path,
+        parent_path: &Path,
+        parent_identity: &FileIdentity,
+    ) -> Result<(), StagingError> {
+        let same = if self.identity.is_full_file_id() == parent_identity.is_full_file_id() {
+            self.identity.same_volume(parent_identity)
+        } else {
+            let root_volume = match &self.volume_guid {
+                Some(guid) => guid.as_path(),
+                None => {
+                    let guid = volume_guid_path(root).map_err(StagingError::io("Resolve", root))?;
+                    self.volume_guid.insert(guid).as_path()
+                }
+            };
+            let parent_volume =
+                volume_guid_path(parent_path).map_err(StagingError::io("Resolve", parent_path))?;
+            compare_ordinal_ignore_case(root_volume, &parent_volume).is_eq()
+        };
+        if !same {
+            return Err(StagingError::Invalid(
+                "The staged output and Mod Root must be on the same volume.".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The registry's state, shared with the receipts it issues.
 struct Inner {
     /// Safety Cleanup has started: no further registration or publication.
@@ -221,7 +269,9 @@ struct Inner {
     /// [`TemporaryArtifactRegistry::release_published`] releases them together.
     unreleased: Vec<PathBuf>,
     run_id: RunId,
-    /// Root and reserved-directory pins plus ownership locks, held until drop.
+    /// Verified canonical Mod Roots kept pinned until drop.
+    prepared_roots: BTreeMap<PathBuf, PreparedRoot>,
+    /// Reserved-directory pins plus ownership locks, held until drop.
     pins: Vec<File>,
     locks: Vec<OwnerLock>,
     areas: BTreeMap<PathBuf, Area>,
@@ -244,10 +294,31 @@ impl Inner {
             cleaned: false,
             unreleased: Vec::new(),
             run_id,
+            prepared_roots: BTreeMap::new(),
             pins: Vec::new(),
             locks: Vec::new(),
             areas: BTreeMap::new(),
         }
+    }
+
+    /// Resolves `mod_root` to its canonical path, returning a cached prepared
+    /// root without Win32 canonicalization on an exact hit.
+    fn resolve_root(&self, mod_root: &Path) -> Result<PathBuf, StagingError> {
+        if let Some((cached, _)) = self.prepared_roots.get_key_value(mod_root) {
+            return Ok(cached.clone());
+        }
+        if !mod_root.is_absolute() {
+            return Err(StagingError::Invalid(
+                "A Mod Root must be absolute.".to_owned(),
+            ));
+        }
+        #[cfg(test)]
+        ROOT_CANONICALIZATIONS.with(|count| count.set(count.get() + 1));
+        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
+        if let Some((cached, _)) = self.prepared_roots.get_key_value(&root) {
+            return Ok(cached.clone());
+        }
+        Ok(root)
     }
 
     /// Prepares a canonical Mod Root before any work, during Apply Preparing,
@@ -313,44 +384,19 @@ impl Inner {
         }
     }
 
-    /// Registers a unique sibling of `destination` durably, then exclusively
-    /// creates it empty, returning its path.
+    /// Validates a captured Asset target, pins its ordinary ancestors directly
+    /// into `area.parent_pins` in one walk, registers a unique sibling durably,
+    /// and exclusively creates it empty.
     ///
-    /// The sibling's extension is the destination's, lowercased, and only
-    /// DDS, NIF, BTR, BTO and HKX destinations can be staged. Its parent and
-    /// every ancestor below the Mod Root stay pinned while it, or another
-    /// sibling beneath them, stays registered.
-    fn stage_file(&mut self, mod_root: &Path, destination: &Path) -> Result<PathBuf, StagingError> {
-        if !mod_root.is_absolute() || !destination.is_absolute() {
-            return Err(StagingError::Invalid(
-                "A staged output must belong to its canonical Mod Root.".to_owned(),
-            ));
-        }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
-        let parent_path = destination.parent().unwrap_or(destination);
-        let parent =
-            canonical(parent_path).map_err(StagingError::lookup("Resolve", parent_path))?;
-        let Ok(destination_parent) = parent.strip_prefix(&root) else {
-            return Err(StagingError::Invalid(
-                "A staged output must belong to its canonical Mod Root.".to_owned(),
-            ));
-        };
-        if has_staging_component(destination_parent) || destination.file_name().is_none() {
-            return Err(StagingError::Invalid(
-                "A staged output must belong to its canonical Mod Root.".to_owned(),
-            ));
-        }
-        let root_volume = volume_guid_path(&root).map_err(StagingError::io("Resolve", &root))?;
-        let parent_volume =
-            volume_guid_path(&parent).map_err(StagingError::io("Resolve", &parent))?;
-        if compare_ordinal_ignore_case(&root_volume, &parent_volume).is_ne() {
-            return Err(StagingError::Invalid(
-                "The staged output and Mod Root must be on the same volume.".to_owned(),
-            ));
-        }
-        // The manifest grammar is canonical even though routed Asset extensions
-        // are case-insensitive.
-        let extension = destination
+    /// The sibling's extension is the destination's, lowercased, and only DDS,
+    /// NIF, BTR, BTO and HKX destinations can be staged. Extension, path, and
+    /// leaf-metadata validation precede claiming `.cao-staging`, and any error
+    /// after pinning releases parent pins no registered sibling still needs.
+    fn stage_file(&mut self, target: &PublicationTarget) -> Result<PathBuf, StagingError> {
+        // 1. Validate the canonical lowercase sibling extension up front so an
+        //    ineligible extension never creates `.cao-staging` on disk.
+        let extension = target
+            .destination
             .extension()
             .map(|extension| format!(".{}", extension.to_string_lossy().to_ascii_lowercase()))
             .unwrap_or_default();
@@ -359,43 +405,91 @@ impl Inner {
                 "Asset staging requires a DDS, NIF, BTR, BTO, or HKX destination.".to_owned(),
             ));
         };
-        let destination_parent = generic(destination_parent)?;
-        self.prepare_area(&root)?;
-        let area = self
-            .areas
-            .get_mut(&root)
-            .expect("prepare_area claimed the area");
-        if !pin_parent_directories(&root, &parent, &mut area.parent_pins)? {
-            return Err(StagingError::unverified(
-                &parent,
-                "A staged Asset parent disappeared before creation.",
+
+        // 2. Validate confinement and ambiguous Windows names, and confirm the
+        //    destination leaf still matches `target.leaf` (identity + change
+        //    metadata only; publication compares the full content fingerprint).
+        let relative = publication::validate_destination_path(&target.root, &target.destination)?;
+        let relative_parent = relative.parent().unwrap_or(Path::new(""));
+        let destination_parent = generic(relative_parent)?;
+        let unchanged = match (
+            publication::destination_leaf(&target.destination)?,
+            &target.leaf,
+        ) {
+            (None, None) => true,
+            (Some((identity, facts)), Some(leaf)) => leaf.matches_leaf(&identity, &facts),
+            _ => false,
+        };
+        if !unchanged {
+            return Err(StagingError::Invalid(
+                "Publication destination changed after input capture.".to_owned(),
             ));
         }
-        let filename = format!("{prefix}{}-{}{extension}", self.run_id, nonce()?);
-        let relative = if destination_parent.is_empty() {
-            filename
-        } else {
-            format!("{destination_parent}/{filename}")
-        };
-        Ok(self
-            .create_registered_files(&root, vec![relative], true)?
-            .pop()
-            .expect("one file was registered"))
+
+        // 3. Claim the staging area (reusing cached prepared roots without
+        //    re-scanning, while failing closed if `.cao-staging` appeared).
+        self.prepare_area(&target.root)?;
+
+        // 4–5. Walk and pin missing ordinary ancestors directly into
+        //      `area.parent_pins`, verify parent identity and same-volume
+        //      confinement, then register and create the empty sibling. Any
+        //      failure releases unneeded parent pins immediately.
+        let parent = target.destination.parent().unwrap_or(&target.destination);
+        let result = (|| -> Result<PathBuf, StagingError> {
+            let parent_identity = {
+                let area = self
+                    .areas
+                    .get_mut(&target.root)
+                    .expect("prepare_area claimed the area");
+                if !pin_parent_directories(&target.root, parent, &mut area.parent_pins)? {
+                    return Err(StagingError::unverified(
+                        parent,
+                        "A staged Asset parent disappeared before creation.",
+                    ));
+                }
+                if relative_parent.as_os_str().is_empty() {
+                    self.prepared_roots[&target.root].identity
+                } else {
+                    let pin = area
+                        .parent_pins
+                        .get(parent)
+                        .expect("pin_parent_directories pinned parent");
+                    FileIdentity::of(pin).map_err(StagingError::io("Identify", parent))?
+                }
+            };
+            if parent_identity != target.parent {
+                return Err(StagingError::Invalid(
+                    "Publication destination parent changed after staging.".to_owned(),
+                ));
+            }
+            if !relative_parent.as_os_str().is_empty() {
+                self.prepared_roots
+                    .get_mut(&target.root)
+                    .expect("prepare_area recorded the prepared root")
+                    .verify_same_volume(&target.root, parent, &parent_identity)?;
+            }
+            let filename = format!("{prefix}{}-{}{extension}", self.run_id, nonce()?);
+            let sibling_relative = if destination_parent.is_empty() {
+                filename
+            } else {
+                format!("{destination_parent}/{filename}")
+            };
+            Ok(self
+                .create_registered_files(&target.root, vec![sibling_relative], true)?
+                .pop()
+                .expect("one file was registered"))
+        })();
+        if result.is_err()
+            && let Some(area) = self.areas.get_mut(&target.root)
+        {
+            area.release_unneeded_parent_pins(&target.root);
+        }
+        result
     }
 
-    /// Durably registers and exclusively creates a unique empty file beneath
-    /// the owned run child, for Archive entries, output Archives and Loading
-    /// Plugins.
-    fn stage_archive_file(&mut self, mod_root: &Path) -> Result<PathBuf, StagingError> {
-        Ok(self
-            .stage_archive_files(mod_root, 1)?
-            .pop()
-            .expect("one file was staged"))
-    }
-
-    /// Durably registers `count` unique files beneath the owned run child
-    /// with one manifest snapshot, then exclusively creates each one empty,
-    /// returning their paths in creation order.
+    /// Durably registers `count` unique files beneath the owned run child of
+    /// canonical `root` with one manifest snapshot, then exclusively creates
+    /// each one empty, returning their paths in creation order.
     ///
     /// This is how an Archive's entries are staged. Registering them one at
     /// a time rewrites a manifest that grows with every entry, which is
@@ -406,30 +500,25 @@ impl Inner {
     /// recovery already skip.
     ///
     /// # Errors
-    /// As for [`Self::stage_archive_file`]. The manifest's format limit is
-    /// checked before any file is created. After a failure, files this call
-    /// already created stay registered for Safety Cleanup.
+    /// Invalid ownership, unavailable lock, format-limit violation, or an I/O
+    /// failure. The manifest's format limit is checked before any file is
+    /// created. After a failure, files this call already created stay
+    /// registered for Safety Cleanup.
     fn stage_archive_files(
         &mut self,
-        mod_root: &Path,
+        root: &Path,
         count: usize,
     ) -> Result<Vec<PathBuf>, StagingError> {
-        if !mod_root.is_absolute() {
-            return Err(StagingError::Invalid(
-                "Archive staging requires an absolute Mod Root.".to_owned(),
-            ));
-        }
         if count == 0 {
             // Nothing to own, so the reserved directory is not even claimed.
             return Ok(Vec::new());
         }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
-        self.prepare_area(&root)?;
-        let child = &self.areas[&root].child;
+        self.prepare_area(root)?;
+        let child = &self.areas[root].child;
         let relatives = (0..count)
             .map(|_| Ok(format!("{child}/archive-entry-{}", nonce()?)))
             .collect::<Result<Vec<_>, StagingError>>()?;
-        self.create_registered_files(&root, relatives, false)
+        self.create_registered_files(root, relatives, false)
     }
 
     /// Removes a temporary registration after publication moved its file to
@@ -587,12 +676,16 @@ impl Inner {
                 self.run_id
             )));
         }
-        if let Some(failure) = self.prepare_root(root, &CancellationToken::new()) {
-            return Err(StagingError::Ownership {
-                code: failure.code,
-                path: failure.path.clone(),
-                detail: failure.detail,
-            });
+        let mut inserted_prepared_root = false;
+        if !self.prepared_roots.contains_key(root) {
+            if let Some(failure) = self.prepare_root(root, &CancellationToken::new()) {
+                return Err(StagingError::Ownership {
+                    code: failure.code,
+                    path: failure.path.clone(),
+                    detail: failure.detail,
+                });
+            }
+            inserted_prepared_root = !self.areas.contains_key(root);
         }
         let staging = root.join(STAGING_DIRECTORY);
         // How many pins and locks this registry held before it created the
@@ -600,16 +693,18 @@ impl Inner {
         let mut created = None;
         if !self.areas.contains_key(root) {
             let held = (self.pins.len(), self.locks.len());
-            let root_pin = pin_directory(root)?;
-            std::fs::create_dir(&staging).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
+            if let Err(error) = std::fs::create_dir(&staging) {
+                if inserted_prepared_root {
+                    self.prepared_roots.remove(root);
+                }
+                return Err(if error.kind() == io::ErrorKind::AlreadyExists {
                     StagingError::Invalid(
                         "The reserved staging area appeared during initialization.".to_owned(),
                     )
                 } else {
                     StagingError::io("Create", &staging)(error)
-                }
-            })?;
+                });
+            }
             let claimed = pin_directory(&staging).and_then(|staging_pin| {
                 claim_lock(&staging.join(OWNER_LOCK), OwnerLock::create)
                     .map(|lock| (staging_pin, lock))
@@ -620,10 +715,12 @@ impl Inner {
                     // A lock this call failed to claim may not be its own,
                     // so only the directory is removed, and only if empty.
                     remove_bootstrap(&staging, &[]);
+                    if inserted_prepared_root {
+                        self.prepared_roots.remove(root);
+                    }
                     return Err(error);
                 }
             };
-            self.pins.push(root_pin);
             self.pins.push(staging_pin);
             self.locks.push(lock);
             self.areas.insert(root.to_path_buf(), Area::default());
@@ -664,6 +761,9 @@ impl Inner {
                         self.areas.remove(root);
                         self.locks.truncate(locks);
                         self.pins.truncate(pins);
+                        if inserted_prepared_root {
+                            self.prepared_roots.remove(root);
+                        }
                         if matches!(error, StagingError::Collision(_)) {
                             remove_bootstrap(&staging, &[OWNER_LOCK]);
                         } else {
@@ -796,19 +896,17 @@ impl TemporaryArtifactRegistry {
         mod_root: &Path,
         destination: &Path,
     ) -> Result<PublicationTarget, StagingError> {
-        drop(self.open()?);
-        if !mod_root.is_absolute() {
-            return Err(StagingError::Invalid(
-                "A Mod Root must be absolute.".to_owned(),
-            ));
-        }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
-        let pinned = publication::pin_destination(&root, destination, None)?;
+        let inner = self.open()?;
+        let root = inner.resolve_root(mod_root)?;
+        let pinned = publication::pin_destination_under_root(&inner, &root, destination)?;
+        let leaf = publication::destination_snapshot(destination)?;
+        let parent = pinned.parent;
+        drop(pinned);
         Ok(PublicationTarget {
             root,
             destination: destination.to_path_buf(),
-            parent: pinned.parent,
-            leaf: publication::destination_snapshot(destination)?,
+            parent,
+            leaf,
         })
     }
 
@@ -822,28 +920,7 @@ impl TemporaryArtifactRegistry {
         target: PublicationTarget,
     ) -> Result<PublicationReceipt, StagingError> {
         let mut inner = self.open()?;
-        drop(publication::pin_destination(
-            &target.root,
-            &target.destination,
-            Some(&target.parent),
-        )?);
-        // Identity and change metadata only: the publication compares the
-        // whole snapshot, bytes included, before it renames anything, so a
-        // second hash here would only fail earlier (audit CORE-4).
-        let unchanged = match (
-            publication::destination_leaf(&target.destination)?,
-            &target.leaf,
-        ) {
-            (None, None) => true,
-            (Some((identity, facts)), Some(leaf)) => leaf.matches_leaf(&identity, &facts),
-            _ => false,
-        };
-        if !unchanged {
-            return Err(StagingError::Invalid(
-                "Publication destination changed after input capture.".to_owned(),
-            ));
-        }
-        let path = inner.stage_file(&target.root, &target.destination)?;
+        let path = inner.stage_file(&target)?;
         Ok(PublicationReceipt::for_asset(
             Arc::downgrade(&self.inner),
             target,
@@ -878,13 +955,11 @@ impl TemporaryArtifactRegistry {
         mod_root: &Path,
     ) -> Result<PublicationReceipt, StagingError> {
         let mut inner = self.open()?;
-        if !mod_root.is_absolute() {
-            return Err(StagingError::Invalid(
-                "A Mod Root must be absolute.".to_owned(),
-            ));
-        }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
-        let path = inner.stage_archive_file(&root)?;
+        let root = inner.resolve_root(mod_root)?;
+        let path = inner
+            .stage_archive_files(&root, 1)?
+            .pop()
+            .expect("one file was staged");
         Ok(PublicationReceipt::for_archive(
             Arc::downgrade(&self.inner),
             root,
@@ -919,7 +994,7 @@ impl TemporaryArtifactRegistry {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let root = canonical(mod_root).map_err(StagingError::lookup("Resolve", mod_root))?;
+        let root = inner.resolve_root(mod_root)?;
         let paths = inner.stage_archive_files(&root, count)?;
         Ok(paths
             .into_iter()
@@ -1160,6 +1235,12 @@ thread_local! {
     /// can pin what a batch costs. A registry lives on one thread, its Run
     /// Worker, so a thread-local count is that registry's own.
     static MANIFEST_PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many `read_dir(mod_root)` recovery scans this thread has run.
+    pub(super) static RECOVERY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many Win32 `canonical(mod_root)` calls `resolve_root` made on cache misses.
+    static ROOT_CANONICALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many directory handles `pin_directory` opened on this thread.
+    pub(super) static DIRECTORY_PINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Creates `path` exclusively, never truncating, and flushes `bytes` before
@@ -1209,6 +1290,8 @@ fn claim_lock(
 /// Opens an ordinary directory so Windows denies its rename and deletion
 /// while the handle lives.
 pub(crate) fn pin_directory(path: &Path) -> Result<File, StagingError> {
+    #[cfg(test)]
+    DIRECTORY_PINS.with(|count| count.set(count.get() + 1));
     let pin = Open::new(
         Access::LIST_DIRECTORY | Access::READ_ATTRIBUTES,
         Share::READ | Share::WRITE,
@@ -1336,6 +1419,36 @@ mod tests {
         MANIFEST_PUBLICATIONS.with(std::cell::Cell::get)
     }
 
+    /// How many Mod Root recovery directory scans this thread has run so far.
+    fn recovery_scans() -> usize {
+        RECOVERY_SCANS.with(std::cell::Cell::get)
+    }
+
+    /// How many Win32 Mod Root canonicalizations `resolve_root` ran so far.
+    fn root_canonicalizations() -> usize {
+        ROOT_CANONICALIZATIONS.with(std::cell::Cell::get)
+    }
+
+    /// How many directory handles `pin_directory` has opened on this thread.
+    fn directory_pins() -> usize {
+        DIRECTORY_PINS.with(std::cell::Cell::get)
+    }
+
+    /// Whether renaming `directory` is refused, restoring it if it was not.
+    fn renaming_denied(directory: &Path) -> bool {
+        let shifted = directory.with_file_name(format!(
+            "{}-shifted",
+            directory.file_name().unwrap().to_string_lossy()
+        ));
+        match std::fs::rename(directory, &shifted) {
+            Ok(()) => {
+                std::fs::rename(&shifted, directory).unwrap();
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
     /// The point of the batch calls: what an Archive's entries cost in
     /// ownership snapshots does not depend on how many entries there are.
     /// One at a time, 200 entries would publish 200 snapshots to register
@@ -1422,5 +1535,326 @@ mod tests {
         drop(receipts);
         assert!(registry.cleanup().is_empty());
         assert!(!files[1].exists());
+    }
+
+    #[test]
+    fn a_prepared_clean_root_is_cached_and_reused_without_redundant_recovery() {
+        let root = ScratchRoot::new("prepared-root-cache");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+
+        let scans_before = recovery_scans();
+        let failure = registry
+            .prepare_root(&root, &CancellationToken::new())
+            .unwrap();
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(recovery_scans() - scans_before, 1);
+        assert!(!root.join(STAGING_DIRECTORY).exists());
+        assert!(renaming_denied(&root));
+        {
+            let inner = lock(&registry.inner);
+            assert!(inner.prepared_roots.contains_key(root.path()));
+            assert!(inner.pins.is_empty());
+        }
+
+        // Calling prepare_root again on the same root is idempotent.
+        let scans_before = recovery_scans();
+        let failure = registry
+            .prepare_root(&root, &CancellationToken::new())
+            .unwrap();
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(recovery_scans() - scans_before, 0);
+        {
+            let inner = lock(&registry.inner);
+            assert_eq!(inner.prepared_roots.len(), 1);
+            assert!(inner.pins.is_empty());
+        }
+
+        // Subsequent Archive staging reuses the cached root with zero extra
+        // canonicalization, recovery scans, or duplicate root pins.
+        let scans_before = recovery_scans();
+        let canonicals_before = root_canonicalizations();
+        let single = registry.stage_archive_file_for_publication(&root).unwrap();
+        let batch = registry
+            .stage_archive_files_for_publication(&root, 2)
+            .unwrap();
+        assert_eq!(recovery_scans() - scans_before, 0);
+        assert_eq!(root_canonicalizations() - canonicals_before, 0);
+        {
+            let inner = lock(&registry.inner);
+            assert_eq!(inner.prepared_roots.len(), 1);
+            // Only the reserved-directory pin lives in `pins`; root_pin stays in `prepared_roots`.
+            assert_eq!(inner.pins.len(), 1);
+        }
+
+        single.write_all(b"archive").unwrap();
+        let published = single.publish(&root.join("entry.pex"), PublicationPolicy::NoReplace);
+        assert_eq!(published.state, PublicationState::PublishedAndReleased);
+        drop(batch);
+        assert!(registry.cleanup().is_empty());
+    }
+
+    #[test]
+    fn a_mid_run_staging_directory_on_a_prepared_root_fails_closed() {
+        let root = ScratchRoot::new("prepared-root-mid-run-staging");
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        let failure = registry
+            .prepare_root(&root, &CancellationToken::new())
+            .unwrap();
+        assert!(failure.is_none(), "{failure:?}");
+
+        // Another actor creates `.cao-staging` after Preparing verified the root clean.
+        let staging = root.join(STAGING_DIRECTORY);
+        std::fs::create_dir(&staging).unwrap();
+        let foreign = staging.join("foreign.txt");
+        std::fs::write(&foreign, b"do not adopt").unwrap();
+
+        let archive_error = registry
+            .stage_archive_file_for_publication(&root)
+            .unwrap_err();
+        assert!(!archive_error.is_lookup(), "{archive_error:?}");
+        assert!(!staging.join(OWNER_LOCK).exists());
+        assert!(!staging.join(MANIFEST).exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"do not adopt");
+        assert!(!lock(&registry.inner).areas.contains_key(root.path()));
+
+        let asset_error = registry
+            .capture_and_stage_file(&root, &root.join("texture.dds"))
+            .unwrap_err();
+        assert!(!asset_error.is_lookup(), "{asset_error:?}");
+        assert!(!staging.join(OWNER_LOCK).exists());
+        assert!(!staging.join(MANIFEST).exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"do not adopt");
+        assert!(!lock(&registry.inner).areas.contains_key(root.path()));
+        assert!(
+            lock(&registry.inner)
+                .prepared_roots
+                .contains_key(root.path())
+        );
+    }
+
+    #[test]
+    fn a_prepared_root_keeps_its_pin_when_bootstrap_rolls_back() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let parent = ScratchRoot::new("prepared-root-bootstrap-rollback");
+        let root = parent.join(std::ffi::OsString::from_wide(&[0x62, 0xD800]));
+        std::fs::create_dir(&root).unwrap();
+        let root = canonical(&root).unwrap();
+
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        let failure = registry
+            .prepare_root(&root, &CancellationToken::new())
+            .unwrap();
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(renaming_denied(&root));
+
+        for attempt in ["first", "second"] {
+            let error = registry
+                .stage_archive_file_for_publication(&root)
+                .expect_err("the manifest cannot encode a non-UTF-8 Mod Root");
+            assert!(
+                matches!(error, StagingError::Io { .. }),
+                "{attempt}: {error:?}"
+            );
+            assert!(!root.join(STAGING_DIRECTORY).exists(), "{attempt}");
+            assert!(
+                renaming_denied(&root),
+                "{attempt}: prepare_root pin must survive bootstrap rollback"
+            );
+            let inner = lock(&registry.inner);
+            assert!(inner.prepared_roots.contains_key(&root), "{attempt}");
+            assert!(!inner.areas.contains_key(&root), "{attempt}");
+        }
+        drop(registry);
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn failed_asset_staging_releases_unneeded_parent_pins() {
+        // Case A: manifest publication failure releases newly pinned parents
+        // while keeping pins that protect other registered siblings.
+        {
+            let root = ScratchRoot::new("failed-stage-manifest-pins");
+            let assets = root.join("assets");
+            let keep = assets.join("keep");
+            let failed = assets.join("failed");
+            std::fs::create_dir_all(&keep).unwrap();
+            std::fs::create_dir_all(&failed).unwrap();
+
+            let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+            assert!(
+                registry
+                    .prepare_root(&root, &CancellationToken::new())
+                    .unwrap()
+                    .is_none()
+            );
+            let kept = registry
+                .capture_and_stage_file(&root, &keep.join("first.dds"))
+                .unwrap();
+
+            // Block the next manifest snapshot so staging fails after pinning `failed`.
+            let scratch = root.join(STAGING_DIRECTORY).join(MANIFEST_SCRATCH);
+            std::fs::write(&scratch, b"block snapshot").unwrap();
+            let target = registry
+                .capture_publication_target(&root, &failed.join("second.dds"))
+                .unwrap();
+            let error = registry.stage_file_for_publication(target).unwrap_err();
+            assert!(matches!(error, StagingError::Collision(_)), "{error:?}");
+
+            assert!(
+                !renaming_denied(&failed),
+                "unneeded parent pin leaked after manifest failure"
+            );
+            assert!(
+                renaming_denied(&keep),
+                "live sibling parent pin must stay held"
+            );
+            assert!(
+                renaming_denied(&assets),
+                "shared ancestor pin must stay held for live sibling"
+            );
+            std::fs::remove_dir(&failed).unwrap();
+
+            std::fs::remove_file(&scratch).unwrap();
+            drop(kept);
+            assert!(registry.cleanup().is_empty());
+        }
+
+        // Case B: parent identity mismatch between capture and stage releases
+        // every newly pinned ancestor so the directories can be renamed/removed.
+        {
+            let root = ScratchRoot::new("failed-stage-parent-mismatch");
+            let textures = root.join("textures");
+            let nested = textures.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+
+            let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+            assert!(
+                registry
+                    .prepare_root(&root, &CancellationToken::new())
+                    .unwrap()
+                    .is_none()
+            );
+            let target = registry
+                .capture_publication_target(&root, &nested.join("converted.dds"))
+                .unwrap();
+
+            // Swap `nested` for a fresh ordinary directory with a new FileIdentity.
+            std::fs::remove_dir(&nested).unwrap();
+            std::fs::create_dir(&nested).unwrap();
+
+            let error = registry.stage_file_for_publication(target).unwrap_err();
+            assert!(
+                matches!(&error, StagingError::Invalid(detail) if detail.contains("parent changed")),
+                "{error:?}"
+            );
+            assert!(
+                !renaming_denied(&nested),
+                "mismatched parent pin must be released on failure"
+            );
+            assert!(
+                !renaming_denied(&textures),
+                "ancestor pin must be released when no sibling is registered"
+            );
+            if let Some(area) = lock(&registry.inner).areas.get(root.path()) {
+                assert!(area.parent_pins.is_empty());
+            }
+            std::fs::remove_dir(&nested).unwrap();
+            std::fs::remove_dir(&textures).unwrap();
+            assert!(registry.cleanup().is_empty());
+        }
+
+        // Case C: an ineligible sibling extension fails before claiming `.cao-staging`.
+        {
+            let root = ScratchRoot::new("failed-stage-extension");
+            let textures = root.join("textures");
+            std::fs::create_dir_all(&textures).unwrap();
+
+            let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+            assert!(
+                registry
+                    .prepare_root(&root, &CancellationToken::new())
+                    .unwrap()
+                    .is_none()
+            );
+            let target = registry
+                .capture_publication_target(&root, &textures.join("plugin.esp"))
+                .unwrap();
+            let error = registry.stage_file_for_publication(target).unwrap_err();
+            assert!(matches!(error, StagingError::Invalid(_)), "{error:?}");
+            assert!(!root.join(STAGING_DIRECTORY).exists());
+            assert!(!renaming_denied(&textures));
+        }
+    }
+
+    #[test]
+    fn asset_capture_and_staging_on_a_prepared_root_avoid_redundant_root_work() {
+        let root = ScratchRoot::new("asset-single-pass");
+        let textures = root.join("textures");
+        let nested = textures.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let root_asset = root.join("root.dds");
+        let nested_asset = nested.join("nested.dds");
+        std::fs::write(&root_asset, b"root-bytes").unwrap();
+        std::fs::write(&nested_asset, b"nested-bytes").unwrap();
+
+        let mut registry = TemporaryArtifactRegistry::new(create_run_id());
+        assert!(
+            registry
+                .prepare_root(&root, &CancellationToken::new())
+                .unwrap()
+                .is_none()
+        );
+
+        let scans_before = recovery_scans();
+        let canonicals_before = root_canonicalizations();
+
+        let pins_before = directory_pins();
+        let root_target = registry
+            .capture_publication_target(&root, &root_asset)
+            .unwrap();
+        // Root-level capture on a prepared root reuses the cached root pin.
+        assert_eq!(directory_pins() - pins_before, 0);
+        let root_receipt = registry.stage_file_for_publication(root_target).unwrap();
+
+        let pins_before = directory_pins();
+        let nested_target = registry
+            .capture_publication_target(&root, &nested_asset)
+            .unwrap();
+        // Only the 2 strict subdirectories (`textures`, `nested`) are pinned, not `root`.
+        assert_eq!(directory_pins() - pins_before, 2);
+
+        let pins_before = directory_pins();
+        let nested_receipt = registry.stage_file_for_publication(nested_target).unwrap();
+        // Single ancestor walk directly into `area.parent_pins` (2 pins, zero drop-and-repin).
+        assert_eq!(directory_pins() - pins_before, 2);
+
+        // Staging a second Asset in the same directory reuses `area.parent_pins` (0 pins).
+        let second_asset = nested.join("second.dds");
+        std::fs::write(&second_asset, b"second-bytes").unwrap();
+        let second_target = registry
+            .capture_publication_target(&root, &second_asset)
+            .unwrap();
+        let pins_before = directory_pins();
+        let second_receipt = registry.stage_file_for_publication(second_target).unwrap();
+        assert_eq!(directory_pins() - pins_before, 0);
+
+        assert_eq!(recovery_scans() - scans_before, 0);
+        assert_eq!(root_canonicalizations() - canonicals_before, 0);
+
+        {
+            let inner = lock(&registry.inner);
+            let prepared = &inner.prepared_roots[root.path()];
+            assert!(
+                prepared.volume_guid.is_none(),
+                "same-volume check on NTFS should use FileIdentity::same_volume without volume_guid_path"
+            );
+            let area = &inner.areas[root.path()];
+            assert!(!area.parent_pins.contains_key(root.path()));
+            assert!(area.parent_pins.contains_key(&textures));
+            assert!(area.parent_pins.contains_key(&nested));
+        }
+
+        drop((root_receipt, nested_receipt, second_receipt));
+        assert!(registry.cleanup().is_empty());
     }
 }
