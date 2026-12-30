@@ -4,10 +4,12 @@
 //! Each Profile session writes to `logs/<profile>/yy.MM.dd.hh.mm.html` with a
 //! UTF-8 BOM and `<style>` header written only when the file receives its first
 //! record, one HTML-escaped `<br><font color=…>` record per write in the info
-//! or debug layout (ending with `\n`), and numbered rotation into
-//! `name.1.html` … `name.999.html` once the live file passes
-//! [`ApplicationLog::MAX_FILE_SIZE`]. One handle serves both layouts, so
-//! toggling debug logging keeps writing to the same file.
+//! or debug layout (ending with `\n`), and ascending O(1) rotation into
+//! `name.<n>.html` (retaining up to 999 archived chunks alongside the live
+//! file, and backing off exponentially by bytes written if renaming the live
+//! file fails) once the live file passes [`ApplicationLog::MAX_FILE_SIZE`].
+//! One handle serves both layouts, so toggling debug logging keeps writing to
+//! the same file.
 //!
 //! Startup bootstraps the sink with [`ApplicationLog::open`] and
 //! [`ApplicationLog::install`]; [`App::new`](crate::App::new) attaches it to
@@ -36,8 +38,14 @@ use chrono::NaiveDateTime;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-/// The live file plus `name.1.html` … `name.999.html`.
-const MAX_FILES: u32 = 1_000;
+/// The live file plus up to 999 archived `name.<n>.html` chunks.
+const MAX_FILES: usize = 1_000;
+
+/// Maximum archived chunks retained alongside the live file.
+const MAX_ARCHIVED_CHUNKS: usize = MAX_FILES - 1;
+
+/// Maximum failed-roll backoff interval (16 × [`ApplicationLog::MAX_FILE_SIZE`]).
+const MAX_ROLL_BACKOFF: u64 = 16 * ApplicationLog::MAX_FILE_SIZE;
 
 /// UTF-8 BOM and spacing header, written only into an empty file with its first
 /// record.
@@ -202,8 +210,7 @@ struct State {
 }
 
 impl ApplicationLog {
-    /// The live file rolls before a write that finds it larger than this,
-    /// except on the first write after opening an existing file.
+    /// The live file rolls before a write that finds it larger than this.
     pub const MAX_FILE_SIZE: u64 = 250_000;
 
     /// The newest Log tab rows the sink retains and replays across the session.
@@ -607,16 +614,24 @@ fn row(line: LogLine) -> LogRow {
     }
 }
 
-/// The live log file and numbered chunk rotation over it.
+/// The live log file and ascending O(1) chunk rotation over it.
 struct RollingFile {
     path: PathBuf,
     /// `None` after a roll could not reopen the live file; the next record
     /// tries again.
     file: Option<File>,
     size: u64,
-    /// Skips the size check on the first write after opening an existing file,
-    /// so a reopened oversized file accepts one record before rolling.
-    first_write: bool,
+    /// Existing archived chunk numbers in ascending (oldest-first) order.
+    archived: VecDeque<u64>,
+    /// Next ascending chunk number to rename the live file into (`>= 1`).
+    next_chunk: u64,
+    /// File size past which the next write attempts a roll; starts at
+    /// [`ApplicationLog::MAX_FILE_SIZE`] and advances after failed renames.
+    next_roll_at: u64,
+    /// Byte delay added to `self.size` on the next failed live rename; doubles
+    /// on consecutive failures up to [`MAX_ROLL_BACKOFF`] and resets on a
+    /// successful roll.
+    roll_backoff: u64,
 }
 
 impl RollingFile {
@@ -627,17 +642,31 @@ impl RollingFile {
             path: path.to_owned(),
             file: None,
             size: 0,
-            first_write: true,
+            archived: VecDeque::new(),
+            next_chunk: 1,
+            next_roll_at: ApplicationLog::MAX_FILE_SIZE,
+            roll_backoff: ApplicationLog::MAX_FILE_SIZE,
         };
         let opened = match path.parent() {
             Some(folder) => std::fs::create_dir_all(folder),
             None => Ok(()),
         }
         .and_then(|()| rolling.reopen());
-        opened.map(|()| rolling).map_err(|source| LogError::Open {
-            path: path.to_owned(),
-            source,
-        })
+        opened
+            .map(|()| {
+                rolling.archived = scan_existing_chunks(path);
+                rolling.next_chunk = rolling
+                    .archived
+                    .back()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                rolling
+            })
+            .map_err(|source| LogError::Open {
+                path: path.to_owned(),
+                source,
+            })
     }
 
     /// Opens the live file for appending and takes its size.
@@ -654,14 +683,11 @@ impl RollingFile {
     /// Writes one record in one unbuffered write, so a reader sees it at once
     /// and a crash loses nothing. Failures are swallowed.
     fn write(&mut self, record: &[u8]) {
-        if !mem::take(&mut self.first_write)
-            && self.file.is_some()
-            && self.size > ApplicationLog::MAX_FILE_SIZE
-        {
-            self.roll();
-        }
-        // A failed reopen is retried by the next record.
-        if self.file.is_none() && self.reopen().is_err() {
+        if self.file.is_some() && self.size > self.next_roll_at {
+            if self.roll().is_err() {
+                return;
+            }
+        } else if self.file.is_none() && self.reopen().is_err() {
             return;
         }
         // Write the header into an empty file together with its first record so
@@ -675,31 +701,39 @@ impl RollingFile {
         if let Some(file) = &mut self.file
             && file.write_all(&bytes).is_ok()
         {
-            self.size += bytes.len() as u64;
+            self.size = self.size.saturating_add(bytes.len() as u64);
         }
     }
 
-    /// Shifts `name.N.html` to `name.N+1.html`, dropping the oldest, then
-    /// starts a fresh live file. Only files that exist are renamed.
-    fn roll(&mut self) {
+    /// Renames the live file to `name.<next_chunk>.html` in O(1), evicts the
+    /// oldest archived chunk once past `MAX_ARCHIVED_CHUNKS`, then starts a
+    /// fresh live file. On a failed rename, existing chunks stay untouched and
+    /// the next roll backs off exponentially by bytes written.
+    fn roll(&mut self) -> io::Result<()> {
         self.file = None;
-        // A missing oldest chunk is the usual case.
-        let _ = std::fs::remove_file(self.numbered(MAX_FILES - 1));
-        for n in (0..MAX_FILES - 1).rev() {
-            let from = self.numbered(n);
-            if from.exists() {
-                let _ = std::fs::rename(&from, self.numbered(n + 1));
+        let chunk = self.next_chunk;
+        if std::fs::rename(&self.path, self.numbered(chunk)).is_ok() {
+            self.archived.push_back(chunk);
+            self.next_chunk = chunk.saturating_add(1);
+            self.size = 0;
+            self.next_roll_at = ApplicationLog::MAX_FILE_SIZE;
+            self.roll_backoff = ApplicationLog::MAX_FILE_SIZE;
+            while self.archived.len() > MAX_ARCHIVED_CHUNKS {
+                if let Some(oldest) = self.archived.pop_front() {
+                    let _ = std::fs::remove_file(self.numbered(oldest));
+                }
             }
+            self.reopen()
+        } else {
+            let reopened = self.reopen();
+            self.next_roll_at = self.size.saturating_add(self.roll_backoff);
+            self.roll_backoff = self.roll_backoff.saturating_mul(2).min(MAX_ROLL_BACKOFF);
+            reopened
         }
-        // A failure leaves no handle, and the next record retries.
-        let _ = self.reopen();
     }
 
-    /// `name.N.html`, or the live file's own path for 0.
-    fn numbered(&self, n: u32) -> PathBuf {
-        if n == 0 {
-            return self.path.clone();
-        }
+    /// `name.<n>.html` for an archived chunk (`n >= 1`).
+    fn numbered(&self, n: u64) -> PathBuf {
         let mut name = self.path.file_stem().unwrap_or_default().to_owned();
         name.push(format!(".{n}"));
         if let Some(extension) = self.path.extension() {
@@ -708,6 +742,61 @@ impl RollingFile {
         }
         self.path.with_file_name(name)
     }
+}
+
+/// Scans `path`'s parent directory once for existing archived chunks matching
+/// `<stem>.<n>.<ext>` (`n >= 1`), returning their sorted chunk numbers.
+fn scan_existing_chunks(path: &Path) -> VecDeque<u64> {
+    let Some(folder) = path.parent() else {
+        return VecDeque::new();
+    };
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return VecDeque::new();
+    };
+    let ext = path.extension().and_then(|e| e.to_str());
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return VecDeque::new();
+    };
+    let mut chunks = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ty| ty.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(n) = parse_chunk_number(name, stem, ext) {
+            chunks.push(n);
+        }
+    }
+    chunks.sort_unstable();
+    chunks.dedup();
+    chunks.into()
+}
+
+fn parse_chunk_number(file_name: &str, stem: &str, ext: Option<&str>) -> Option<u64> {
+    let rest = strip_prefix_ignore_ascii_case(file_name, stem)?.strip_prefix('.')?;
+    let digits = match ext {
+        Some(ext) => strip_suffix_ignore_ascii_case(rest, ext)?.strip_suffix('.')?,
+        None => rest,
+    };
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(split..)?;
+    tail.eq_ignore_ascii_case(suffix).then(|| &s[..split])
 }
 
 #[cfg(test)]
@@ -915,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn reopening_an_oversized_file_rolls_only_after_its_first_record() {
+    fn reopening_an_oversized_file_rolls_before_its_first_record() {
         let app = scratch_dir("log-reopen-oversized");
         let path = log_path(&app, "SSE", fixed_clock());
         let folder = path.parent().unwrap();
@@ -923,63 +1012,440 @@ mod tests {
         let earlier = [HEADER, &"x".repeat(ApplicationLog::MAX_FILE_SIZE as usize)].concat();
         std::fs::write(&path, &earlier).unwrap();
 
-        // The size check is skipped on the first write after opening a file.
         let sink = open(&app, "SSE", false);
         let chunk_one = folder.join("26.10.08.14.03.1.html");
-        emit(&sink, Level::Info, "first");
-        assert!(!chunk_one.exists());
-        emit(&sink, Level::Info, "second");
+        assert!(!chunk_one.exists(), "opening alone must not roll");
 
-        assert_eq!(
-            read(&chunk_one),
-            [
-                earlier.as_str(),
-                "<br><font color=Green>2026-10-08 14:03:07 [INFO] first</font>\n"
-            ]
-            .concat()
-        );
+        emit(&sink, Level::Info, "first");
+
+        assert_eq!(read(&chunk_one), earlier);
         assert_eq!(
             read(&path),
             [
                 HEADER,
-                "<br><font color=Green>2026-10-08 14:03:07 [INFO] second</font>\n"
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] first</font>\n"
+            ]
+            .concat()
+        );
+    }
+
+    fn fill_past_size(sink: &Arc<ApplicationLog>, path: &Path, target_size: u64, marker: &str) {
+        fill_past_size_with_chunk(
+            sink,
+            path,
+            target_size,
+            &format!("{marker} {}", "x".repeat(10_000)),
+        );
+    }
+
+    fn fill_past_size_with_chunk(
+        sink: &Arc<ApplicationLog>,
+        path: &Path,
+        target_size: u64,
+        payload: &str,
+    ) {
+        let mut len = std::fs::metadata(path).unwrap().len();
+        while len <= target_size {
+            emit(sink, Level::Info, payload);
+            let next = std::fs::metadata(path).unwrap().len();
+            assert!(
+                next > len,
+                "live file stopped growing or rolled unexpectedly ({len} -> {next} bytes before target {target_size})"
+            );
+            len = next;
+        }
+    }
+
+    fn fill_past_limit(sink: &Arc<ApplicationLog>, path: &Path, marker: &str) {
+        fill_past_size(sink, path, ApplicationLog::MAX_FILE_SIZE, marker);
+    }
+
+    /// Opens `path` allowing concurrent reads and appends but not rename/delete
+    /// (`FILE_SHARE_READ | FILE_SHARE_WRITE`), reproducing another process
+    /// holding the live log open on Windows.
+    fn lock_against_rename(path: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_log_rolls_past_the_size_limit_into_ascending_numbered_files() {
+        let app = scratch_dir("log-rotation");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+
+        let sink = open(&app, "SSE", false);
+        // The size is checked before each write, so the record that passes the
+        // limit still lands in the old chunk.
+        fill_past_limit(&sink, &path, "chunk-one");
+        let first_full = read(&path);
+        emit(&sink, Level::Info, "starts second chunk");
+
+        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), first_full);
+        assert_eq!(
+            read(&path),
+            [
+                HEADER,
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] starts second chunk</font>\n"
+            ]
+            .concat()
+        );
+
+        fill_past_limit(&sink, &path, "chunk-two");
+        let second_full = read(&path);
+        emit(&sink, Level::Info, "after second roll");
+
+        // Chunk 1 stayed in place; the second roll became chunk 2.
+        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), first_full);
+        assert_eq!(read(&folder.join("26.10.08.14.03.2.html")), second_full);
+        assert_eq!(
+            read(&path),
+            [
+                HEADER,
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] after second roll</font>\n"
             ]
             .concat()
         );
     }
 
     #[test]
-    fn the_log_rolls_past_the_size_limit_into_numbered_files() {
-        let app = scratch_dir("log-rotation");
+    fn reopening_resumes_chunk_numbering_after_existing_chunks_without_shifting_them() {
+        let app = scratch_dir("log-rotation-resume");
         let path = log_path(&app, "SSE", fixed_clock());
         let folder = path.parent().unwrap();
         std::fs::create_dir_all(folder).unwrap();
-        // Older chunks shift up by one; the oldest kept chunk (999) falls off.
+
         std::fs::write(folder.join("26.10.08.14.03.1.html"), "chunk one").unwrap();
-        std::fs::write(folder.join("26.10.08.14.03.998.html"), "chunk 998").unwrap();
-        std::fs::write(folder.join("26.10.08.14.03.999.html"), "chunk 999").unwrap();
+        std::fs::write(folder.join("26.10.08.14.03.5.html"), "chunk five").unwrap();
+        // Siblings that do not match canonical `<stem>.<n>.html` (`n >= 1`) must be ignored.
+        std::fs::write(folder.join("26.10.08.14.03.0.html"), "zero").unwrap();
+        std::fs::write(folder.join("26.10.08.14.03.01.html"), "leading zero").unwrap();
+        std::fs::write(folder.join("26.10.08.14.03.+9.html"), "plus sign").unwrap();
+        std::fs::write(folder.join("26.10.08.14.03.notes.html"), "non-numeric").unwrap();
+        std::fs::write(folder.join("26.10.08.14.04.99.html"), "other session").unwrap();
 
         let sink = open(&app, "SSE", false);
-        let big = "x".repeat(10_000);
-        // The size is checked before each write, so the record that passes the
-        // limit still lands in the old chunk.
-        while std::fs::metadata(&path).unwrap().len() <= ApplicationLog::MAX_FILE_SIZE {
-            emit(&sink, Level::Info, &big);
-        }
-        let full = read(&path);
-        emit(&sink, Level::Info, "after the roll");
+        fill_past_limit(&sink, &path, "resumed");
+        let rolled = read(&path);
+        emit(&sink, Level::Info, "after resume roll");
 
-        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), full);
-        assert_eq!(read(&folder.join("26.10.08.14.03.2.html")), "chunk one");
-        assert_eq!(read(&folder.join("26.10.08.14.03.999.html")), "chunk 998");
-        assert!(!folder.join("26.10.08.14.03.998.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), "chunk one");
+        assert_eq!(read(&folder.join("26.10.08.14.03.5.html")), "chunk five");
+        assert_eq!(read(&folder.join("26.10.08.14.03.6.html")), rolled);
+        assert!(!folder.join("26.10.08.14.03.2.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.0.html")), "zero");
+        assert_eq!(read(&folder.join("26.10.08.14.03.01.html")), "leading zero");
+        assert_eq!(read(&folder.join("26.10.08.14.03.+9.html")), "plus sign");
+        assert_eq!(
+            read(&folder.join("26.10.08.14.03.notes.html")),
+            "non-numeric"
+        );
+        assert_eq!(
+            read(&folder.join("26.10.08.14.04.99.html")),
+            "other session"
+        );
         assert_eq!(
             read(&path),
             [
                 HEADER,
-                "<br><font color=Green>2026-10-08 14:03:07 [INFO] after the roll</font>\n"
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] after resume roll</font>\n"
             ]
             .concat()
+        );
+    }
+
+    #[test]
+    fn rolling_past_max_files_evicts_the_oldest_chunk_without_renaming_others() {
+        let app = scratch_dir("log-rotation-retention");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+
+        for n in 1..MAX_FILES {
+            std::fs::write(
+                folder.join(format!("26.10.08.14.03.{n}.html")),
+                format!("chunk {n}"),
+            )
+            .unwrap();
+        }
+
+        let sink = open(&app, "SSE", false);
+        assert!(
+            folder.join("26.10.08.14.03.1.html").exists(),
+            "opening alone must not evict existing chunks"
+        );
+
+        fill_past_limit(&sink, &path, "roll-1000");
+        let roll_1000 = read(&path);
+        emit(&sink, Level::Info, "after cap roll 1");
+
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.2.html")), "chunk 2");
+        assert_eq!(read(&folder.join("26.10.08.14.03.3.html")), "chunk 3");
+        assert_eq!(read(&folder.join("26.10.08.14.03.999.html")), "chunk 999");
+        assert_eq!(read(&folder.join("26.10.08.14.03.1000.html")), roll_1000);
+
+        fill_past_limit(&sink, &path, "roll-1001");
+        let roll_1001 = read(&path);
+        emit(&sink, Level::Info, "after cap roll 2");
+
+        assert!(!folder.join("26.10.08.14.03.2.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.3.html")), "chunk 3");
+        assert_eq!(read(&folder.join("26.10.08.14.03.999.html")), "chunk 999");
+        assert_eq!(read(&folder.join("26.10.08.14.03.1000.html")), roll_1000);
+        assert_eq!(read(&folder.join("26.10.08.14.03.1001.html")), roll_1001);
+        assert_eq!(
+            read(&path),
+            [
+                HEADER,
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] after cap roll 2</font>\n"
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn failed_roll_leaves_existing_chunks_untouched_and_backs_off_before_retrying() {
+        let app = scratch_dir("log-failed-roll-backoff");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+
+        for n in 1..MAX_FILES {
+            std::fs::write(
+                folder.join(format!("26.10.08.14.03.{n}.html")),
+                format!("chunk {n}"),
+            )
+            .unwrap();
+        }
+
+        let sink = open(&app, "SSE", false);
+        fill_past_limit(&sink, &path, "initial");
+        let size_at_failure = std::fs::metadata(&path).unwrap().len();
+        let (attachment, _wakes) = counting_attachment(&sink);
+        attachment.drain();
+
+        let lock = lock_against_rename(&path);
+        emit(&sink, Level::Info, "during lock");
+
+        assert!(!folder.join("26.10.08.14.03.1000.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), "chunk 1");
+        assert_eq!(read(&folder.join("26.10.08.14.03.999.html")), "chunk 999");
+        let live = read(&path);
+        assert_eq!(live.matches(HEADER).count(), 1);
+        assert!(live.ends_with("[INFO] during lock</font>\n"), "{live}");
+        assert_eq!(
+            texts(&attachment.drain().lines),
+            ["2026-10-08 14:03:07 [INFO] during lock"]
+        );
+
+        // Even after the lock clears, backoff suppresses immediate retry on the
+        // next record.
+        drop(lock);
+        emit(&sink, Level::Info, "still backed off");
+        assert!(!folder.join("26.10.08.14.03.1000.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), "chunk 1");
+        assert!(read(&path).ends_with("[INFO] still backed off</font>\n"));
+
+        // Crossing +MAX_FILE_SIZE retries, rolls into chunk 1000, and evicts
+        // chunk 1.
+        fill_past_size(
+            &sink,
+            &path,
+            size_at_failure + ApplicationLog::MAX_FILE_SIZE,
+            "waiting",
+        );
+        let pre_roll = read(&path);
+        emit(&sink, Level::Info, "recovered");
+
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.2.html")), "chunk 2");
+        assert_eq!(read(&folder.join("26.10.08.14.03.1000.html")), pre_roll);
+        assert_eq!(
+            read(&path),
+            [
+                HEADER,
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] recovered</font>\n"
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn repeated_failed_rolls_double_backoff_and_reset_after_recovery() {
+        let app = scratch_dir("log-failed-roll-exponential");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+        let sink = open(&app, "SSE", false);
+
+        fill_past_limit(&sink, &path, "initial");
+        let size_0 = std::fs::metadata(&path).unwrap().len();
+
+        let lock = lock_against_rename(&path);
+        // Failure #1: backoff = 1x MAX_FILE_SIZE.
+        emit(&sink, Level::Info, "fail-1");
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+
+        // Cross +1x while still locked -> Failure #2: backoff doubles to 2x.
+        fill_past_size(
+            &sink,
+            &path,
+            size_0 + ApplicationLog::MAX_FILE_SIZE,
+            "wait-1",
+        );
+        let size_1 = std::fs::metadata(&path).unwrap().len();
+        emit(&sink, Level::Info, "fail-2");
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+
+        // Release lock. Writing past +1x (but under +2x) must NOT roll yet.
+        drop(lock);
+        fill_past_size(
+            &sink,
+            &path,
+            size_1 + ApplicationLog::MAX_FILE_SIZE + ApplicationLog::MAX_FILE_SIZE / 2,
+            "mid-2x",
+        );
+        emit(&sink, Level::Info, "still inside 2x backoff");
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+
+        // Crossing +2x retries and rolls cleanly.
+        fill_past_size(
+            &sink,
+            &path,
+            size_1 + 2 * ApplicationLog::MAX_FILE_SIZE,
+            "finish-2x",
+        );
+        let pre_roll = read(&path);
+        emit(&sink, Level::Info, "recovered-from-2x");
+
+        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), pre_roll);
+        assert_eq!(
+            read(&path),
+            [
+                HEADER,
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] recovered-from-2x</font>\n"
+            ]
+            .concat()
+        );
+
+        // Recovery resets backoff back to 1x (not 4x).
+        fill_past_limit(&sink, &path, "after-reset");
+        let size_after_reset = std::fs::metadata(&path).unwrap().len();
+        let lock = lock_against_rename(&path);
+        emit(&sink, Level::Info, "fail-after-reset");
+        drop(lock);
+        assert!(!folder.join("26.10.08.14.03.2.html").exists());
+
+        fill_past_size(
+            &sink,
+            &path,
+            size_after_reset + ApplicationLog::MAX_FILE_SIZE,
+            "wait-1x-again",
+        );
+        emit(&sink, Level::Info, "rolled-at-1x-again");
+        assert!(folder.join("26.10.08.14.03.2.html").exists());
+        assert_eq!(
+            read(&path),
+            [
+                HEADER,
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] rolled-at-1x-again</font>\n"
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn failed_roll_backoff_caps_at_sixteen_times_max_file_size() {
+        let app = scratch_dir("log-failed-roll-cap");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+        let sink = open(&app, "SSE", false);
+        let big = "x".repeat(100_000);
+        let fill_fast = |target: u64| fill_past_size_with_chunk(&sink, &path, target, &big);
+
+        fill_fast(ApplicationLog::MAX_FILE_SIZE);
+        let lock = lock_against_rename(&path);
+
+        // Drive six consecutive failures (delays: 1x, 2x, 4x, 8x, 16x, capped at 16x).
+        for multiplier in [1_u64, 2, 4, 8, 16] {
+            let size = std::fs::metadata(&path).unwrap().len();
+            emit(&sink, Level::Info, "fail");
+            fill_fast(size + multiplier * ApplicationLog::MAX_FILE_SIZE);
+        }
+        // Sixth failure must still schedule +16x, not +32x.
+        let last_failure_size = std::fs::metadata(&path).unwrap().len();
+        emit(&sink, Level::Info, "fail-6");
+        drop(lock);
+
+        // Still backed off below +16x (at ~15x).
+        fill_fast(last_failure_size + 15 * ApplicationLog::MAX_FILE_SIZE);
+        emit(&sink, Level::Info, "under-cap");
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+
+        // Crosses +16x and rolls instead of waiting for +32x.
+        fill_fast(last_failure_size + 16 * ApplicationLog::MAX_FILE_SIZE);
+        emit(&sink, Level::Info, "after-cap");
+        assert!(folder.join("26.10.08.14.03.1.html").exists());
+        assert_eq!(
+            read(&path),
+            [
+                HEADER,
+                "<br><font color=Green>2026-10-08 14:03:07 [INFO] after-cap</font>\n"
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn failed_roll_with_unopenable_live_file_keeps_feeding_log_tab_and_recovers() {
+        let app = scratch_dir("log-failed-roll-unopenable");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+        let sink = open(&app, "SSE", false);
+
+        fill_past_limit(&sink, &path, "before-block");
+        let (attachment, _wakes) = counting_attachment(&sink);
+        attachment.drain();
+
+        // Block both rename (non-delete sharing) and reopen (read-only file).
+        let lock = lock_against_rename(&path);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms.clone()).unwrap();
+
+        emit(&sink, Level::Info, "while unopenable");
+        emit(&sink, Level::Info, "still unopenable");
+
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+        assert_eq!(
+            texts(&attachment.drain().lines),
+            [
+                "2026-10-08 14:03:07 [INFO] while unopenable",
+                "2026-10-08 14:03:07 [INFO] still unopenable",
+            ]
+        );
+
+        // Restore writability and drop lock: writes resume without duplicating
+        // the header, and backoff suppresses immediate rolling on subsequent
+        // writes too.
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+        drop(lock);
+
+        emit(&sink, Level::Info, "writable again");
+        emit(&sink, Level::Info, "still backed off after reopen");
+        assert!(!folder.join("26.10.08.14.03.1.html").exists());
+        let live = read(&path);
+        assert_eq!(live.matches(HEADER).count(), 1);
+        assert!(
+            live.ends_with("[INFO] still backed off after reopen</font>\n"),
+            "{live}"
         );
     }
 
