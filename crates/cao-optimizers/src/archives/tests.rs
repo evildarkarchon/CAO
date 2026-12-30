@@ -16,10 +16,10 @@ use cao_core::run::{
     ArchiveExtractionFailure, ArchiveExtractionResult, ArchiveFinalizationChoices,
     ArchiveFinalizationFailure, ArchiveFinalizationMutationKind, ArchiveFinalizationResult,
     ArchiveReader, ArchiveSeams, ArchiveWriter, CancellationToken, OptimizationRunResult,
-    RunOutcome, RunPhase, RunPhaseStatus, SourceCleanup, SourceFilePin, VolumeProbe,
+    RunOutcome, RunPhase, RunPhaseStatus, SourceCleanup, VolumeProbe,
 };
 use cao_core::test_support::{ArchiveRunRequest, RecordingSink, SeamsBuilder};
-use cao_winfs::{Access, Open, Share};
+use cao_winfs::{Access, Open, RenameMode, Share, delete_by_handle, rename_by_handle};
 use directxtex::DXGI_FORMAT_R8G8B8A8_UNORM;
 
 use super::{ArchiveFileReader, ArchiveFileWriter, VolumeProbes};
@@ -415,62 +415,17 @@ fn a_linked_source_is_not_extracted_or_cleaned() {
     }
 }
 
-/// Once an extracted source is moved away and a new Archive put at its name,
-/// neither cleanup nor the recovery pin touches the replacement or the
-/// displaced original, and the extracted entry stays.
-#[test]
-fn a_replaced_source_is_not_cleaned() {
-    for cleanup in [SourceCleanup::Backup, SourceCleanup::Remove] {
-        let root = extraction_mod_root(&format!("replaced-source-{cleanup:?}"));
-        let source = root.join("assets.bsa");
-        let displaced = root.join("earlier.bsa");
-        write_test_archive(
-            &source,
-            Game::Sse,
-            ArchiveType::Textures,
-            false,
-            &[(FIXTURE, b"archived bytes".to_vec())],
-        );
-        let mut pin = SourceFilePin::new(&source, &root).unwrap();
-        // The extracted entry, as extraction would have published it. No run
-        // can replace a source its extraction pinned, so this scenario drives
-        // `SourceFilePin` directly.
-        write(&root, FIXTURE, b"archived bytes");
-
-        pin.release_for_cleanup();
-        std::fs::rename(&source, &displaced).unwrap();
-        write_test_archive(
-            &source,
-            Game::Sse,
-            ArchiveType::Textures,
-            false,
-            &[(FIXTURE, b"replacement bytes".to_vec())],
-        );
-
-        let cleaned = match cleanup {
-            SourceCleanup::Remove => pin.remove_if_unchanged(),
-            SourceCleanup::Backup => pin.backup_if_unchanged().map(|_| ()),
-        };
-        assert!(cleaned.is_err());
-        assert!(pin.pin_unchanged_for_recovery().is_err());
-        drop(pin);
-        assert!(source.exists());
-        assert!(displaced.exists());
-        assert!(!root.join("assets.bsa.bak").exists());
-        assert_eq!(
-            std::fs::read(root.join(FIXTURE)).unwrap(),
-            b"archived bytes"
-        );
-    }
-}
-
 /// The reader keeps an Archive mapped between entries, and that mapping stops
-/// source cleanup's identity-bound delete (Win32 delete disposition). Once
-/// released, the source can be deleted, or renamed to its backup, straight
-/// after extraction.
+/// Win32's handle-based delete (`FileDispositionInfo`). Once released, the
+/// source can be deleted, or renamed to its backup, straight after extraction.
 #[test]
 fn a_released_source_can_be_deleted_and_renamed_straight_after_extraction() {
     let root = extraction_mod_root("released-source");
+    let open_for_cleanup = |path: &Path| {
+        Open::new(Access::DELETE | Access::READ_ATTRIBUTES, Share::READ)
+            .open(path)
+            .unwrap()
+    };
     for cleanup in [SourceCleanup::Remove, SourceCleanup::Backup] {
         let source = root.join(format!("{cleanup:?}.bsa"));
         write_test_archive(
@@ -483,27 +438,33 @@ fn a_released_source_can_be_deleted_and_renamed_straight_after_extraction() {
         let reader = ArchiveFileReader::default();
         let listed = reader.list_entries(&source).unwrap();
         assert_eq!(listed.len(), 1);
-        let mut pin = SourceFilePin::new(&source, &root).unwrap();
         let mut out = Vec::new();
         reader
             .extract_entry(&source, &listed[0].name, &mut out)
             .unwrap();
         assert_eq!(out, b"archived bytes".repeat(100));
         if cleanup == SourceCleanup::Remove {
+            let mapped = open_for_cleanup(&source);
             assert!(
-                pin.remove_if_unchanged().is_err(),
+                delete_by_handle(&mapped).is_err(),
                 "a mapped Archive cannot be deleted, so the reader must be released first"
             );
+            drop(mapped);
             assert!(source.exists());
         }
 
         reader.release();
         match cleanup {
-            SourceCleanup::Remove => pin.remove_if_unchanged().unwrap(),
+            SourceCleanup::Remove => {
+                let handle = open_for_cleanup(&source);
+                delete_by_handle(&handle).unwrap();
+                drop(handle);
+            }
             SourceCleanup::Backup => {
-                let backup = pin.backup_if_unchanged().unwrap();
-                assert_eq!(backup, root.join("Backup.bsa.bak"));
-                drop(pin);
+                let backup = root.join("Backup.bsa.bak");
+                let handle = open_for_cleanup(&source);
+                rename_by_handle(&handle, &backup, RenameMode::NoReplace).unwrap();
+                drop(handle);
                 // Nothing holds the renamed source either.
                 std::fs::remove_file(&backup).unwrap();
             }

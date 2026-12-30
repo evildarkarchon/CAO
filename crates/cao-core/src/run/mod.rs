@@ -55,7 +55,6 @@ pub use scheduler::{
     InlineRunScheduler, RunScheduler, RunWork, ScheduledRunWorker, StandardRunScheduler,
 };
 pub use service::{OptimizationRunService, RunEventDispatcher, RunHandle, StartError};
-pub use source_pin::{LoadingPluginPin, SourceDirectoryPins, SourceFilePin, SourcePinError};
 pub(crate) use staging::StagingError;
 pub use staging::is_staging_name;
 pub(crate) use toolset::BoundToolset;
