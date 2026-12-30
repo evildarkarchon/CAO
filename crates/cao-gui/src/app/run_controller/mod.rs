@@ -24,8 +24,8 @@ use cao_gui_ui::MainWindow;
 use slint::{ComponentHandle, SharedString};
 
 use super::App;
+use crate::application_log;
 use crate::desktop::MessageLevel;
-use crate::log_tab;
 
 thread_local! {
     /// Active Optimization Runs mapped to their owning window on the UI thread.
@@ -487,7 +487,7 @@ impl RunController {
         let text = SharedString::from(state.presentation.text());
         window.set_progress_text(text.clone());
         window.set_status_text(text);
-        log_tab::show_details(window, &state.presentation.details);
+        application_log::show_details(window, &state.presentation.details);
     }
 }
 
@@ -559,7 +559,7 @@ impl App {
         // run's debug-log choice; if a newly selected profile's stamped file
         // could not be opened earlier, retry here and refuse to start if it
         // still fails.
-        if let Some(log) = self.log.get()
+        if let Some(log) = &self.log
             && let Err(error) = log.redirect_for_run(snapshot.options.debug_log)
         {
             self.error(

@@ -5,8 +5,9 @@ use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use crate::application_log::{self, ApplicationLog, LogError};
+use crate::application_log::{ApplicationLog, LogError};
 use cao_profiles::{Options, ProfileError, Profiles};
 
 /// Why the Application Log could not be bootstrapped.
@@ -41,7 +42,7 @@ pub fn app_directory() -> io::Result<PathBuf> {
 /// `logs/<profile>/yy.MM.dd.hh.mm.html` for the startup Profile (the one
 /// `common.ini` remembers, or SSE), at that Profile's debug-logging choice.
 /// Every record from here on is kept for the Log tab, which replays them when
-/// [`App::attach_log`](crate::App::attach_log) subscribes.
+/// [`App::new`](crate::App::new) attaches the log.
 ///
 /// Call it once per process: the sink is the `log` facade's for good.
 ///
@@ -49,7 +50,7 @@ pub fn app_directory() -> io::Result<PathBuf> {
 /// [`BootstrapError`] when `common.ini` cannot be read, the log file cannot be
 /// opened, or a sink is already installed. `main` then shows
 /// [`fail_startup`]'s critical box and exits with code 1.
-pub fn bootstrap_log(app_dir: &Path) -> Result<&'static ApplicationLog, BootstrapError> {
+pub fn bootstrap_log(app_dir: &Path) -> Result<Arc<ApplicationLog>, BootstrapError> {
     let profiles = Profiles::new(app_dir);
     let profile = profiles.resolve(&profiles.load_common()?.profile);
     // An unreadable `settings.ini` is reported by the window when it loads the
@@ -59,8 +60,8 @@ pub fn bootstrap_log(app_dir: &Path) -> Result<&'static ApplicationLog, Bootstra
         .load_options(&Options::default())
         .map(|options| options.debug_log)
         .unwrap_or_default();
-    let path = application_log::stamp_log_path(app_dir, &profile);
-    let log = ApplicationLog::open(&path, debug)?.install()?;
+    let log = ApplicationLog::open(app_dir, &profile, debug)?;
+    log.install()?;
     // Record the discovered Profiles at startup for troubleshooting.
     log::trace!("Profiles found: {}", profiles.list().join("\n"));
     Ok(log)

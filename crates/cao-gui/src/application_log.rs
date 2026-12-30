@@ -1,4 +1,5 @@
-//! The Application Log: the `log` facade's sink owned by `cao-gui` (ADR-0005).
+//! The Application Log: the `log` facade's sink and Log tab feed owned by
+//! `cao-gui` (ADR-0005).
 //!
 //! Each Profile session writes to `logs/<profile>/yy.MM.dd.hh.mm.html` with a
 //! UTF-8 BOM and `<style>` header written only when the file receives its first
@@ -6,28 +7,34 @@
 //! or debug layout (ending with `\n`), and numbered rotation into
 //! `name.1.html` … `name.999.html` once the live file passes
 //! [`ApplicationLog::MAX_FILE_SIZE`]. One handle serves both layouts, so
-//! toggling debug logging between runs keeps logging to the same file.
+//! toggling debug logging keeps writing to the same file.
 //!
 //! Startup bootstraps the sink with [`ApplicationLog::open`] and
-//! [`ApplicationLog::install`]; Profile selection and Optimization Run start
-//! call [`ApplicationLog::redirect`], and a run refuses to start when opening
-//! its log file fails.
+//! [`ApplicationLog::install`]; [`App::new`](crate::App::new) attaches it to
+//! `MainWindow`'s Log tab with [`ApplicationLog::attach`]. Profile switches,
+//! Optimization Run starts, and idle debug toggles update the sink atomically
+//! through [`ApplicationLog::switch_profile`],
+//! [`ApplicationLog::redirect_for_run`], and [`ApplicationLog::set_debug`].
 //!
-//! Each record is formatted once: HTML goes to the file and a plain [`LogLine`]
-//! goes to the Log tab through a [`LogFeed`], which retains the session's
-//! newest [`ApplicationLog::MAX_FEED_ROWS`] rows from bootstrap onward.
+//! Each record is formatted once: HTML goes to the file and a plain row goes
+//! to the Log tab, which retains the session's newest
+//! [`ApplicationLog::MAX_FEED_ROWS`] rows above any GUI-only Run Evidence rows
+//! shown by [`show_details`].
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::mem;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use cao_gui_ui::{LogRow, LogSeverity, LogTab, MainWindow};
 use chrono::NaiveDateTime;
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 /// The live file plus `name.1.html` … `name.999.html`.
 const MAX_FILES: u32 = 1_000;
@@ -36,7 +43,7 @@ const MAX_FILES: u32 = 1_000;
 /// record.
 const HEADER: &str = "\u{feff}<style>html{line-height:1.5rem}pre{line-height:1rem}</style>";
 
-/// The local wall-clock time a record is stamped with.
+/// The local wall-clock time a path or record is stamped with.
 type Clock = fn() -> NaiveDateTime;
 
 /// The Application Log's path for a Profile selected at `at`:
@@ -47,11 +54,6 @@ fn log_path(app_dir: &Path, profile: &str, at: NaiveDateTime) -> PathBuf {
         .join("logs")
         .join(profile)
         .join(format!("{}.html", at.format("%y.%m.%d.%H.%M")))
-}
-
-/// [`log_path`] stamped now, called when a Profile is selected or bootstrapped.
-pub(crate) fn stamp_log_path(app_dir: &Path, profile: &str) -> PathBuf {
-    log_path(app_dir, profile, local_now())
 }
 
 fn local_now() -> NaiveDateTime {
@@ -73,47 +75,20 @@ pub enum LogError {
 
 /// One Log tab row: the file's line without markup.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LogLine {
+struct LogLine {
     /// The record's level, which picks the row's colour (`Trace` is formatted
     /// as `VERB`).
-    pub(crate) severity: Level,
+    severity: Level,
     /// The line as the file has it, unescaped: timestamp, severity token, the
     /// debug layout's `{module::path@line}`, and the message.
-    pub(crate) text: String,
+    text: String,
 }
 
-/// What a [`LogFeed`] collected since the last drain.
-#[derive(Debug, Default)]
-pub(crate) struct FeedUpdate {
-    /// The tab must drop its log rows before appending `lines`: the feed was
-    /// just attached, or a redirect moved to a new file.
-    pub(crate) reset: bool,
-    /// The rows logged since the last drain, oldest first, at most
-    /// [`ApplicationLog::MAX_FEED_ROWS`] of the newest.
-    pub(crate) lines: Vec<LogLine>,
-}
-
-/// The Log tab's end of the sink, made by [`ApplicationLog::subscribe`].
-pub(crate) struct LogFeed {
-    subscriber: Arc<Subscriber>,
-}
-
-impl LogFeed {
-    /// Takes the queued rows. The next queued row signals the wake callback again.
-    pub(crate) fn drain(&self) -> FeedUpdate {
-        let mut pending = self.subscriber.lock();
-        FeedUpdate {
-            reset: mem::take(&mut pending.reset),
-            lines: mem::take(&mut pending.lines).into(),
-        }
-    }
-}
-
-/// The attached feed's queue.
+/// The attached Log tab's pending queue.
 ///
 /// Lock order: the sink's state lock, then `pending`. The sink takes `pending`
-/// only while holding its state lock; [`LogFeed::drain`] takes `pending` alone
-/// and must never reach for the sink's lock.
+/// only while holding its state lock; draining takes `pending` alone and must
+/// never reach for the sink's lock.
 struct Subscriber {
     pending: Mutex<Pending>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -140,26 +115,95 @@ impl Subscriber {
         change(&mut pending);
         was_idle
     }
+
+    /// Takes the queued reset flag and rows. The next queued row or reset
+    /// signals the wake callback again.
+    fn drain(&self) -> (bool, Vec<LogLine>) {
+        let mut pending = self.lock();
+        (
+            mem::take(&mut pending.reset),
+            mem::take(&mut pending.lines).into(),
+        )
+    }
 }
 
-/// The process's Application Log sink: writes rolling HTML log files under
-/// `logs/<profile>/yy.MM.dd.hh.mm.html` and retains the newest session rows for
-/// the Log tab.
+/// Scoped attachment of a window's Log tab to an [`ApplicationLog`].
+///
+/// Keeps the tab's subscriber alive while the window owns this guard and
+/// detaches it on drop when still installed as the active subscriber.
+pub(crate) struct LogAttachment {
+    log: Arc<ApplicationLog>,
+    subscriber: Arc<Subscriber>,
+}
+
+impl Deref for LogAttachment {
+    type Target = ApplicationLog;
+
+    fn deref(&self) -> &ApplicationLog {
+        &self.log
+    }
+}
+
+impl Drop for LogAttachment {
+    fn drop(&mut self) {
+        let detached = {
+            let mut state = self.log.lock();
+            if state
+                .subscriber
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.subscriber))
+            {
+                state.subscriber.take()
+            } else {
+                None
+            }
+        };
+        // Drop the detached subscriber outside the sink lock.
+        drop(detached);
+    }
+}
+
+/// Thin `log::Log` adapter passed to `log::set_boxed_logger` so a failed
+/// installation drops the wrapper without leaking the sink.
+struct InstalledLogger(Arc<ApplicationLog>);
+
+impl Log for InstalledLogger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        self.0.record(record);
+    }
+
+    /// Nothing to do: every record is one unbuffered write.
+    fn flush(&self) {}
+}
+
+/// The Application Log sink: writes rolling HTML log files under
+/// `logs/<profile>/yy.MM.dd.hh.mm.html` and mirrors the newest session rows to
+/// the attached Log tab.
 pub struct ApplicationLog {
-    state: Mutex<State>,
+    app_dir: PathBuf,
     clock: Clock,
-    /// Whether this is the process's `log` sink, so a redirect also moves the
-    /// facade's max level. A sink that isn't installed must not touch it.
+    /// Whether this is the process's `log` sink, so level transitions also move
+    /// the facade's max level. An uninstalled sink must not touch it.
     installed: AtomicBool,
+    state: Mutex<State>,
 }
 
-/// Everything a redirect swaps, under the sink's single lock.
+/// Everything the sink updates across Profile switches, runs, and debug
+/// toggles, under a single lock.
 struct State {
     file: RollingFile,
+    /// The stamped file path for the current Profile session, even when
+    /// opening it failed on Profile switch so run start can retry it.
+    session_path: PathBuf,
     /// Debug logging: the debug layout at the verbose level, rather than the
     /// info layout at the info level.
     debug: bool,
-    /// The session's rows from bootstrap onward, replayed when a feed attaches.
+    /// The current session's rows from open or last file swap onward, replayed
+    /// when a Log tab attaches.
     history: VecDeque<LogLine>,
     subscriber: Option<Arc<Subscriber>>,
 }
@@ -172,60 +216,145 @@ impl ApplicationLog {
     /// The newest Log tab rows the sink retains and replays across the session.
     pub const MAX_FEED_ROWS: usize = 10_000;
 
-    /// Opens `path` for appending, creating its folder, at the info level or,
-    /// with `debug`, the verbose level and debug layout.
+    /// Stamps `<app_dir>/logs/<profile>/yy.MM.dd.hh.mm.html` and opens it for
+    /// appending, creating its folder, at the info level or, with `debug`, the
+    /// verbose level and debug layout.
     ///
     /// # Errors
     /// [`LogError::Open`] when the folder or file cannot be created or opened.
-    pub fn open(path: &Path, debug: bool) -> Result<Self, LogError> {
-        Self::open_with_clock(path, debug, local_now)
+    pub fn open(app_dir: &Path, profile: &str, debug: bool) -> Result<Arc<Self>, LogError> {
+        Self::open_with_clock(app_dir, profile, debug, local_now)
     }
 
-    /// [`ApplicationLog::open`] with the clock that stamps each record, so tests
-    /// can pin the timestamps.
-    fn open_with_clock(path: &Path, debug: bool, clock: Clock) -> Result<Self, LogError> {
-        Ok(Self {
+    /// [`ApplicationLog::open`] with the clock that stamps paths and records,
+    /// so tests can pin timestamps deterministically.
+    fn open_with_clock(
+        app_dir: &Path,
+        profile: &str,
+        debug: bool,
+        clock: Clock,
+    ) -> Result<Arc<Self>, LogError> {
+        let path = log_path(app_dir, profile, clock());
+        let file = RollingFile::open(&path)?;
+        Ok(Arc::new(Self {
+            app_dir: app_dir.to_owned(),
+            clock,
+            installed: AtomicBool::new(false),
             state: Mutex::new(State {
-                file: RollingFile::open(path)?,
+                file,
+                session_path: path,
                 debug,
                 history: VecDeque::new(),
                 subscriber: None,
             }),
-            clock,
-            installed: AtomicBool::new(false),
+        }))
+    }
+
+    /// The live file the Application Log is currently writing to.
+    pub fn current_path(&self) -> PathBuf {
+        self.lock().file.path.clone()
+    }
+
+    /// Installs this sink as the process's `log` logger and sets the facade's
+    /// max level to match.
+    ///
+    /// # Errors
+    /// [`log::SetLoggerError`] when another logger is already installed; no
+    /// memory is leaked on failure.
+    pub(crate) fn install(self: &Arc<Self>) -> Result<(), log::SetLoggerError> {
+        log::set_boxed_logger(Box::new(InstalledLogger(Arc::clone(self))))?;
+        // Under the lock so a concurrent transition cannot leave a stale level.
+        let state = self.lock();
+        self.installed.store(true, Ordering::SeqCst);
+        log::set_max_level(level_for(state.debug));
+        Ok(())
+    }
+
+    /// Subscribes `window`'s Log tab to this Application Log, immediately
+    /// queueing the session's history for replay on the event loop. Dropping
+    /// the returned [`LogAttachment`] detaches this subscriber.
+    pub(crate) fn attach(self: &Arc<Self>, window: &MainWindow) -> LogAttachment {
+        let window = window.as_weak();
+        self.attach_with_wake(move |subscriber| {
+            let window = window.clone();
+            let subscriber = subscriber.clone();
+            Box::new(move || {
+                let (window, subscriber) = (window.clone(), subscriber.clone());
+                // Fails only once the event loop is gone (or, headless, was
+                // never started); nothing could show the rows then.
+                let _ = slint::invoke_from_event_loop(move || drain(&window, &subscriber));
+            })
         })
     }
 
-    /// Makes this the process's `log` sink for the rest of its life and sets
-    /// the facade's max level to match.
-    ///
-    /// # Errors
-    /// [`log::SetLoggerError`] when a sink is already installed; this one is
-    /// then leaked unused.
-    pub(crate) fn install(self) -> Result<&'static Self, log::SetLoggerError> {
-        let sink: &'static Self = Box::leak(Box::new(self));
-        log::set_logger(sink)?;
-        // Under the lock, so a concurrent redirect cannot leave a stale level.
-        let state = sink.lock();
-        sink.installed.store(true, Ordering::SeqCst);
-        log::set_max_level(level_for(state.debug));
-        Ok(sink)
+    /// Attaches a subscriber whose wake callback is built from its own weak
+    /// reference, immediately queueing `history` as a reset and invoking wake
+    /// outside the sink lock.
+    fn attach_with_wake(
+        self: &Arc<Self>,
+        make_wake: impl FnOnce(&Weak<Subscriber>) -> Box<dyn Fn() + Send + Sync>,
+    ) -> LogAttachment {
+        let mut state = self.lock();
+        let history = state.history.clone();
+        let subscriber = Arc::new_cyclic(|weak| Subscriber {
+            pending: Mutex::new(Pending {
+                reset: true,
+                lines: history,
+            }),
+            wake: make_wake(weak),
+        });
+        state.subscriber = Some(Arc::clone(&subscriber));
+        drop(state);
+        (subscriber.wake)();
+        LogAttachment {
+            log: Arc::clone(self),
+            subscriber,
+        }
     }
 
-    /// Points the log at a Profile session's file and debug choice.
-    ///
-    /// A new path opens that file first; only then are the handle, layout and
-    /// level swapped, and the feed cleared. The same path keeps its handle, so
-    /// no header repeats.
+    /// Moves the Application Log to a fresh stamped file for `profile` at
+    /// `debug` verbosity, clearing session history and resetting the Log tab
+    /// when the path changes.
     ///
     /// # Errors
-    /// [`LogError::Open`] when a new path cannot be opened. Nothing is swapped,
-    /// and an Optimization Run must not start.
-    pub(crate) fn redirect(&self, path: &Path, debug: bool) -> Result<(), LogError> {
+    /// [`LogError::Open`] when the stamped file cannot be opened; only the
+    /// remembered Profile session path updates, leaving the previous live file,
+    /// debug setting, history, and Log tab intact so run start can retry it.
+    pub(crate) fn switch_profile(&self, profile: &str, debug: bool) -> Result<(), LogError> {
         let mut state = self.lock();
+        state.session_path = log_path(&self.app_dir, profile, (self.clock)());
+        let to_wake = self.apply_session_path(&mut state, debug)?;
+        drop(state);
+        wake(to_wake);
+        Ok(())
+    }
+
+    /// Ensures the current Profile session's Application Log file is open at
+    /// `debug` verbosity before an Optimization Run starts, retrying any
+    /// previously unopenable Profile session path.
+    ///
+    /// # Errors
+    /// [`LogError::Open`] when the Profile session's stamped file cannot be
+    /// opened; live state stays untouched so the run is refused cleanly.
+    pub(crate) fn redirect_for_run(&self, debug: bool) -> Result<(), LogError> {
+        let mut state = self.lock();
+        let to_wake = self.apply_session_path(&mut state, debug)?;
+        drop(state);
+        wake(to_wake);
+        Ok(())
+    }
+
+    /// Opens `state.session_path` when it differs from the live file, then
+    /// atomically swaps the file, clears history, resets the attached
+    /// subscriber, and applies `debug` (and `log::max_level` if installed).
+    fn apply_session_path(
+        &self,
+        state: &mut State,
+        debug: bool,
+    ) -> Result<Option<Arc<Subscriber>>, LogError> {
         let mut to_wake = None;
-        if state.file.path != path {
-            state.file = RollingFile::open(path)?;
+        if state.file.path != state.session_path {
+            state.file = RollingFile::open(&state.session_path)?;
             state.history.clear();
             if let Some(subscriber) = &state.subscriber
                 && subscriber.needs_wake_after(|pending| {
@@ -240,50 +369,24 @@ impl ApplicationLog {
         if self.installed.load(Ordering::SeqCst) {
             log::set_max_level(level_for(debug));
         }
-        drop(state);
-        wake(to_wake);
-        Ok(())
+        Ok(to_wake)
     }
 
-    /// The file the log is writing to.
-    pub fn path(&self) -> PathBuf {
-        self.lock().file.path.clone()
-    }
-
-    /// Attaches the Log tab's feed, replacing any earlier one, which then stops
-    /// receiving rows. The session's rows are queued at once as a reset.
-    ///
-    /// `wake` is called, from whichever thread logged, each time the feed's
-    /// queue goes from empty to non-empty; the GUI schedules a drain on its
-    /// event loop there. It runs outside the sink's locks, so it may log.
-    pub(crate) fn subscribe(&self, wake: impl Fn() + Send + Sync + 'static) -> LogFeed {
+    /// Switches debug logging on or off in the live file without reopening it,
+    /// modifying any pending Profile session path, or clearing the Log tab.
+    pub(crate) fn set_debug(&self, debug: bool) {
         let mut state = self.lock();
-        let subscriber = Arc::new(Subscriber {
-            pending: Mutex::new(Pending {
-                reset: true,
-                lines: state.history.clone(),
-            }),
-            wake: Box::new(wake),
-        });
-        state.subscriber = Some(Arc::clone(&subscriber));
-        drop(state);
-        (subscriber.wake)();
-        LogFeed { subscriber }
+        state.debug = debug;
+        if self.installed.load(Ordering::SeqCst) {
+            log::set_max_level(level_for(debug));
+        }
     }
 
-    /// A poisoned lock is recovered: the state is only ever replaced whole, so
-    /// a panic mid-record cannot leave it half-written, and `log` must not panic.
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Log for ApplicationLog {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() <= level_for(self.lock().debug)
     }
 
-    fn log(&self, record: &Record<'_>) {
+    fn record(&self, record: &Record<'_>) {
         if !self.enabled(record.metadata()) {
             return;
         }
@@ -294,12 +397,12 @@ impl Log for ApplicationLog {
         let _ = write!(message, "{}", record.args());
 
         let mut state = self.lock();
-        // Rechecked: a redirect may have lowered the level since `enabled`.
+        // Rechecked: a transition may have lowered the level since `enabled`.
         if record.level() > level_for(state.debug) {
             return;
         }
-        // The layout is applied under the lock, so a concurrent redirect cannot
-        // put one layout's line into the other's file.
+        // The layout is applied under the lock, so a concurrent transition
+        // cannot put one layout's line into the other's file.
         let line = LogLine {
             severity: record.level(),
             text: plain_text(state.debug, record, &message, (self.clock)()),
@@ -318,12 +421,15 @@ impl Log for ApplicationLog {
         wake(to_wake);
     }
 
-    /// Nothing to do: every record is one unbuffered write.
-    fn flush(&self) {}
+    /// A poisoned lock is recovered: the state is only ever replaced whole, so
+    /// a panic mid-record cannot leave it half-written, and `log` must not panic.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
-/// Calls a subscriber's wake callback, after the caller has released the
-/// sink's locks so a callback that logs cannot deadlock.
+/// Calls a subscriber's wake callback after the caller has released the sink's
+/// locks so a callback that logs cannot deadlock.
 fn wake(subscriber: Option<Arc<Subscriber>>) {
     if let Some(subscriber) = subscriber {
         (subscriber.wake)();
@@ -388,6 +494,112 @@ fn html_line(line: &LogLine) -> String {
     }
     html.push_str("</font>\n");
     html
+}
+
+/// Moves the subscriber's queued rows into the window's Log tab on the UI
+/// thread. Does nothing once the window or attachment is gone.
+fn drain(window: &slint::Weak<MainWindow>, subscriber: &Weak<Subscriber>) {
+    let (Some(window), Some(subscriber)) = (window.upgrade(), subscriber.upgrade()) else {
+        return;
+    };
+    let (reset, lines) = subscriber.drain();
+    with_rows(&window, |rows| apply(rows, reset, lines));
+}
+
+/// Runs `action` over the Log tab's model, first installing a [`VecModel`] in
+/// place of the empty default.
+fn with_rows<R>(window: &MainWindow, action: impl FnOnce(&VecModel<LogRow>) -> R) -> R {
+    let tab = window.global::<LogTab>();
+    let mut model = tab.get_rows();
+    if model.as_any().downcast_ref::<VecModel<LogRow>>().is_none() {
+        model = ModelRc::new(VecModel::<LogRow>::default());
+        tab.set_rows(model.clone());
+    }
+    let rows = model
+        .as_any()
+        .downcast_ref::<VecModel<LogRow>>()
+        .expect("the Log tab's model was just made a VecModel");
+    action(rows)
+}
+
+/// Applies one drain: a reset drops the log's rows first; the new rows go after
+/// the log's rows and before the Run Evidence rows; then the oldest log rows go
+/// beyond [`ApplicationLog::MAX_FEED_ROWS`].
+fn apply(rows: &VecModel<LogRow>, reset: bool, lines: Vec<LogLine>) {
+    let total = rows.row_count();
+    let logged = total - trailing_details(rows);
+    let new: Vec<LogRow> = lines.into_iter().map(row).collect();
+
+    if !reset && logged + new.len() <= ApplicationLog::MAX_FEED_ROWS {
+        for (offset, line) in new.into_iter().enumerate() {
+            rows.insert(logged + offset, line);
+        }
+        return;
+    }
+
+    // A reset, or past the cap: rebuild once rather than shift up to 10,000
+    // rows out of the front of the model one at a time.
+    let new = &new[new.len().saturating_sub(ApplicationLog::MAX_FEED_ROWS)..];
+    let kept = if reset {
+        0
+    } else {
+        logged.min(ApplicationLog::MAX_FEED_ROWS - new.len())
+    };
+    let mut all: Vec<LogRow> = (logged - kept..logged)
+        .filter_map(|row| rows.row_data(row))
+        .collect();
+    all.extend_from_slice(new);
+    all.extend((logged..total).filter_map(|row| rows.row_data(row)));
+    rows.set_vec(all);
+}
+
+/// Shows the latest Optimization Run's Run Evidence rows pinned below the Log
+/// tab's Application Log rows, replacing the previous run's. Rows only grow
+/// during a run, so only the new ones are appended; a run that has just begun
+/// has none, which clears the previous run's.
+pub(crate) fn show_details(window: &MainWindow, details: &[String]) {
+    with_rows(window, |rows| {
+        let total = rows.row_count();
+        let mut shown = trailing_details(rows);
+        if shown > details.len() {
+            for row in (total - shown..total).rev() {
+                rows.remove(row);
+            }
+            shown = 0;
+        }
+        for detail in &details[shown..] {
+            rows.push(LogRow {
+                text: detail.as_str().into(),
+                severity: LogSeverity::Detail,
+            });
+        }
+    });
+}
+
+/// How many Run Evidence rows end the model: they always come after every
+/// Application Log row.
+fn trailing_details(rows: &VecModel<LogRow>) -> usize {
+    (0..rows.row_count())
+        .rev()
+        .take_while(|&row| {
+            rows.row_data(row)
+                .is_some_and(|row| row.severity == LogSeverity::Detail)
+        })
+        .count()
+}
+
+/// A sink row as the Log tab shows it.
+fn row(line: LogLine) -> LogRow {
+    LogRow {
+        text: line.text.into(),
+        severity: match line.severity {
+            Level::Error => LogSeverity::Error,
+            Level::Warn => LogSeverity::Warn,
+            Level::Info => LogSeverity::Info,
+            Level::Debug => LogSeverity::Debug,
+            Level::Trace => LogSeverity::Trace,
+        },
+    }
 }
 
 /// The live log file and numbered chunk rotation over it.
@@ -497,7 +709,8 @@ impl RollingFile {
 mod tests {
     //! Deterministic Application Log sink tests driven through `log::Log` on a
     //! standalone sink (not installed globally), covering HTML formatting,
-    //! filtering, rotation, redirects, failure handling, and the Log tab feed.
+    //! filtering, rotation, Profile switches, run redirects, debug toggles,
+    //! failure handling, and subscriber attachment.
 
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -507,6 +720,12 @@ mod tests {
     use log::{Level, Log, Record};
 
     use super::*;
+
+    impl LogAttachment {
+        fn drain(&self) -> (bool, Vec<LogLine>) {
+            self.subscriber.drain()
+        }
+    }
 
     /// A fresh, empty scratch directory under the system temp directory for one
     /// unit test (`CARGO_TARGET_TMPDIR` is not defined for library unit tests).
@@ -520,7 +739,8 @@ mod tests {
         dir
     }
 
-    /// The fixed instant every record is stamped with: 2026-10-08 14:03:07.042.
+    /// The fixed instant every record and path is stamped with:
+    /// 2026-10-08 14:03:07.042.
     fn fixed_clock() -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 10, 8)
             .unwrap()
@@ -528,13 +748,14 @@ mod tests {
             .unwrap()
     }
 
-    fn open(path: &Path, debug: bool) -> ApplicationLog {
-        ApplicationLog::open_with_clock(path, debug, fixed_clock).unwrap()
+    fn open(app_dir: &Path, profile: &str, debug: bool) -> Arc<ApplicationLog> {
+        ApplicationLog::open_with_clock(app_dir, profile, debug, fixed_clock).unwrap()
     }
 
-    /// Sends one record from `cao_core::run`, line 42, as a `log!` macro there would.
-    fn emit(sink: &ApplicationLog, level: Level, message: &str) {
-        sink.log(
+    /// Sends one record from `cao_core::run`, line 42, through the same
+    /// `log::Log` adapter that `install` registers.
+    fn emit(sink: &Arc<ApplicationLog>, level: Level, message: &str) {
+        InstalledLogger(Arc::clone(sink)).log(
             &Record::builder()
                 .level(level)
                 .target("cao_core::run")
@@ -553,20 +774,22 @@ mod tests {
         lines.iter().map(|line| line.text.as_str()).collect()
     }
 
-    /// A subscriber whose wake callback only counts how often it was signalled.
-    fn counting_subscriber(sink: &ApplicationLog) -> (LogFeed, Arc<AtomicUsize>) {
+    /// An attachment whose wake callback counts how often it was signalled.
+    fn counting_attachment(sink: &Arc<ApplicationLog>) -> (LogAttachment, Arc<AtomicUsize>) {
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
-        let feed = sink.subscribe(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
+        let attachment = sink.attach_with_wake(move |_subscriber| {
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
         });
-        (feed, wakes)
+        (attachment, wakes)
     }
 
     #[test]
     fn the_info_layout_writes_escaped_html_with_a_newline_per_record() {
-        let path = scratch_dir("log-golden-info").join("26.10.08.14.03.html");
-        let sink = open(&path, false);
+        let app = scratch_dir("log-golden-info");
+        let sink = open(&app, "SSE", false);
 
         emit(&sink, Level::Error, "a < b & c > d");
         emit(&sink, Level::Warn, "careful");
@@ -579,13 +802,13 @@ mod tests {
             "<br><font color=Green>2026-10-08 14:03:07 [INFO] Profiles found: SSE</font>\n",
         ]
         .concat();
-        assert_eq!(read(&path), expected);
+        assert_eq!(read(&sink.current_path()), expected);
     }
 
     #[test]
     fn the_debug_layout_writes_escaped_html_with_the_module_path_and_line() {
-        let path = scratch_dir("log-golden-debug").join("26.10.08.14.03.html");
-        let sink = open(&path, true);
+        let app = scratch_dir("log-golden-debug");
+        let sink = open(&app, "SSE", true);
 
         emit(&sink, Level::Error, "failed");
         emit(&sink, Level::Warn, "careful");
@@ -603,33 +826,36 @@ mod tests {
             "<br><font color=Purple>2026-10-08 14:03:07.042 VERB {cao_core::run@42} x&lt;y&gt;</font>\n",
         ]
         .concat();
-        assert_eq!(read(&path), expected);
+        assert_eq!(read(&sink.current_path()), expected);
     }
 
     #[test]
     fn the_info_level_writes_neither_debug_nor_verbose_records() {
-        let path = scratch_dir("log-info-filter").join("log.html");
-        let sink = open(&path, false);
-        let (feed, _wakes) = counting_subscriber(&sink);
+        let app = scratch_dir("log-info-filter");
+        let sink = open(&app, "SSE", false);
+        let (attachment, _wakes) = counting_attachment(&sink);
 
         emit(&sink, Level::Debug, "hidden debug");
         emit(&sink, Level::Trace, "hidden verbose");
         emit(&sink, Level::Info, "shown");
 
-        let file = read(&path);
+        let file = read(&sink.current_path());
         assert!(!file.contains("hidden"), "{file}");
         assert!(file.contains("shown"), "{file}");
         assert_eq!(
-            texts(&feed.drain().lines),
+            texts(&attachment.drain().1),
             ["2026-10-08 14:03:07 [INFO] shown"]
         );
     }
 
     #[test]
     fn a_file_that_already_has_records_gets_no_second_header() {
-        let path = scratch_dir("log-append").join("log.html");
-        emit(&open(&path, false), Level::Info, "first launch");
-        emit(&open(&path, false), Level::Info, "second launch");
+        let app = scratch_dir("log-append");
+        let first = open(&app, "SSE", false);
+        emit(&first, Level::Info, "first launch");
+        let second = open(&app, "SSE", false);
+        emit(&second, Level::Info, "second launch");
+        assert_eq!(first.current_path(), second.current_path());
 
         let expected = [
             HEADER,
@@ -637,30 +863,28 @@ mod tests {
             "<br><font color=Green>2026-10-08 14:03:07 [INFO] second launch</font>\n",
         ]
         .concat();
-        assert_eq!(read(&path), expected);
+        assert_eq!(read(&second.current_path()), expected);
     }
 
     #[test]
     fn opening_creates_the_profile_log_folder() {
         let app = scratch_dir("log-creates-folder");
-        let path = log_path(&app, "SSE", fixed_clock());
-        assert_eq!(
-            path,
-            app.join("logs").join("SSE").join("26.10.08.14.03.html")
-        );
+        let expected_path = app.join("logs").join("SSE").join("26.10.08.14.03.html");
 
-        let sink = open(&path, false);
+        let sink = open(&app, "SSE", false);
+        assert_eq!(sink.current_path(), expected_path);
         emit(&sink, Level::Info, "hello");
 
-        assert!(read(&path).contains("hello"));
+        assert!(read(&expected_path).contains("hello"));
     }
 
     #[test]
     fn the_gui_stamps_the_profiles_log_path_with_the_current_minute() {
         let app = scratch_dir("log-stamp");
         let before = chrono::Local::now().naive_local();
-        let stamped = stamp_log_path(&app, "SSE");
+        let sink = ApplicationLog::open(&app, "SSE", false).unwrap();
         let after = chrono::Local::now().naive_local();
+        let stamped = sink.current_path();
 
         // The minute may turn between the two readings.
         assert!(
@@ -672,33 +896,37 @@ mod tests {
 
     #[test]
     fn a_session_that_logs_nothing_leaves_an_empty_file() {
-        let dir = scratch_dir("log-empty-session");
-        let startup = dir.join("startup.html");
-        let run = dir.join("run.html");
-        let sink = open(&startup, false);
+        let app = scratch_dir("log-empty-session");
+        let sink = open(&app, "SSE", false);
+        let startup = sink.current_path();
 
         // The header is written with a file's first record, not when it opens.
-        sink.redirect(&run, false).unwrap();
+        sink.switch_profile("FO4", false).unwrap();
+        let switched = sink.current_path();
+        assert_ne!(startup, switched);
 
         assert_eq!(read(&startup), "");
-        assert_eq!(read(&run), "");
+        assert_eq!(read(&switched), "");
     }
 
     #[test]
     fn reopening_an_oversized_file_rolls_only_after_its_first_record() {
-        let dir = scratch_dir("log-reopen-oversized");
-        let path = dir.join("log.html");
+        let app = scratch_dir("log-reopen-oversized");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
         let earlier = [HEADER, &"x".repeat(ApplicationLog::MAX_FILE_SIZE as usize)].concat();
         std::fs::write(&path, &earlier).unwrap();
 
         // The size check is skipped on the first write after opening a file.
-        let sink = open(&path, false);
+        let sink = open(&app, "SSE", false);
+        let chunk_one = folder.join("26.10.08.14.03.1.html");
         emit(&sink, Level::Info, "first");
-        assert!(!dir.join("log.1.html").exists());
+        assert!(!chunk_one.exists());
         emit(&sink, Level::Info, "second");
 
         assert_eq!(
-            read(&dir.join("log.1.html")),
+            read(&chunk_one),
             [
                 earlier.as_str(),
                 "<br><font color=Green>2026-10-08 14:03:07 [INFO] first</font>\n"
@@ -717,14 +945,16 @@ mod tests {
 
     #[test]
     fn the_log_rolls_past_the_size_limit_into_numbered_files() {
-        let dir = scratch_dir("log-rotation");
-        let path = dir.join("log.html");
+        let app = scratch_dir("log-rotation");
+        let path = log_path(&app, "SSE", fixed_clock());
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
         // Older chunks shift up by one; the oldest kept chunk (999) falls off.
-        std::fs::write(dir.join("log.1.html"), "chunk one").unwrap();
-        std::fs::write(dir.join("log.998.html"), "chunk 998").unwrap();
-        std::fs::write(dir.join("log.999.html"), "chunk 999").unwrap();
+        std::fs::write(folder.join("26.10.08.14.03.1.html"), "chunk one").unwrap();
+        std::fs::write(folder.join("26.10.08.14.03.998.html"), "chunk 998").unwrap();
+        std::fs::write(folder.join("26.10.08.14.03.999.html"), "chunk 999").unwrap();
 
-        let sink = open(&path, false);
+        let sink = open(&app, "SSE", false);
         let big = "x".repeat(10_000);
         // The size is checked before each write, so the record that passes the
         // limit still lands in the old chunk.
@@ -734,10 +964,10 @@ mod tests {
         let full = read(&path);
         emit(&sink, Level::Info, "after the roll");
 
-        assert_eq!(read(&dir.join("log.1.html")), full);
-        assert_eq!(read(&dir.join("log.2.html")), "chunk one");
-        assert_eq!(read(&dir.join("log.999.html")), "chunk 998");
-        assert!(!dir.join("log.998.html").exists());
+        assert_eq!(read(&folder.join("26.10.08.14.03.1.html")), full);
+        assert_eq!(read(&folder.join("26.10.08.14.03.2.html")), "chunk one");
+        assert_eq!(read(&folder.join("26.10.08.14.03.999.html")), "chunk 998");
+        assert!(!folder.join("26.10.08.14.03.998.html").exists());
         assert_eq!(
             read(&path),
             [
@@ -750,14 +980,15 @@ mod tests {
 
     #[test]
     fn toggling_debug_logging_between_runs_keeps_logging_to_the_same_file() {
-        let path = scratch_dir("log-debug-toggle").join("log.html");
-        let sink = open(&path, false);
+        let app = scratch_dir("log-debug-toggle");
+        let sink = open(&app, "SSE", false);
+        let path = sink.current_path();
         emit(&sink, Level::Info, "first run");
 
-        sink.redirect(&path, true).unwrap();
+        sink.redirect_for_run(true).unwrap();
         emit(&sink, Level::Debug, "second run");
 
-        sink.redirect(&path, false).unwrap();
+        sink.redirect_for_run(false).unwrap();
         emit(&sink, Level::Debug, "third run hidden");
         emit(&sink, Level::Info, "third run");
 
@@ -772,17 +1003,17 @@ mod tests {
     }
 
     #[test]
-    fn a_redirect_to_a_new_path_writes_there_and_leaves_the_old_file_alone() {
-        let app = scratch_dir("log-redirect");
-        let first = log_path(&app, "SSE", fixed_clock());
-        let second = app.join("logs").join("FO4").join("26.10.08.14.05.html");
-        let sink = open(&first, false);
+    fn switching_profile_writes_to_the_new_file_and_leaves_the_old_file_alone() {
+        let app = scratch_dir("log-switch-profile");
+        let sink = open(&app, "SSE", false);
+        let first = sink.current_path();
         emit(&sink, Level::Info, "startup");
 
-        sink.redirect(&second, false).unwrap();
+        sink.switch_profile("FO4", false).unwrap();
+        let second = log_path(&app, "FO4", fixed_clock());
         emit(&sink, Level::Info, "run");
 
-        assert_eq!(sink.path(), second);
+        assert_eq!(sink.current_path(), second);
         assert!(!read(&first).contains("run"));
         assert_eq!(
             read(&second),
@@ -796,44 +1027,45 @@ mod tests {
 
     #[test]
     fn a_log_file_that_cannot_be_opened_fails_the_bootstrap() {
-        let dir = scratch_dir("log-bootstrap-failure");
-        std::fs::write(dir.join("logs"), "a file where the folder should be").unwrap();
-        let path = dir.join("logs").join("SSE").join("log.html");
+        let app = scratch_dir("log-bootstrap-failure");
+        std::fs::write(app.join("logs"), "a file where the folder should be").unwrap();
 
-        let error = ApplicationLog::open(&path, false)
+        let error = ApplicationLog::open(&app, "SSE", false)
             .err()
             .expect("bootstrap must fail");
 
         let LogError::Open { path: failed, .. } = &error;
-        assert_eq!(failed, &path);
-        assert!(error.to_string().contains("log.html"), "{error}");
+        assert_eq!(
+            failed.parent(),
+            Some(app.join("logs").join("SSE").as_path())
+        );
+        assert!(error.to_string().contains(".html"), "{error}");
     }
 
     #[test]
-    fn a_redirect_that_cannot_open_its_file_refuses_and_keeps_the_current_log() {
-        let dir = scratch_dir("log-redirect-failure");
-        let path = dir.join("log.html");
-        std::fs::write(dir.join("blocked"), "a file where the folder should be").unwrap();
-        let unopenable = dir.join("blocked").join("log.html");
-        let sink = open(&path, false);
-        let (feed, _wakes) = counting_subscriber(&sink);
+    fn a_switch_that_cannot_open_its_file_refuses_and_keeps_the_current_log() {
+        let app = scratch_dir("log-switch-failure");
+        let sink = open(&app, "SSE", false);
+        let path = sink.current_path();
+        std::fs::write(app.join("logs").join("FO4"), "not a folder").unwrap();
+        let (attachment, _wakes) = counting_attachment(&sink);
         emit(&sink, Level::Info, "before");
 
         let error = sink
-            .redirect(&unopenable, true)
-            .expect_err("redirect must fail");
+            .switch_profile("FO4", true)
+            .expect_err("profile switch must fail");
 
-        assert!(error.to_string().contains("log.html"), "{error}");
+        assert!(error.to_string().contains("FO4"), "{error}");
         // Nothing was swapped: same file, same info layout, same Log tab rows.
         emit(&sink, Level::Debug, "still info level");
         emit(&sink, Level::Info, "after");
-        assert_eq!(sink.path(), path);
+        assert_eq!(sink.current_path(), path);
         let file = read(&path);
         assert!(file.contains("[INFO] after"), "{file}");
         assert!(!file.contains("still info level"), "{file}");
-        let update = feed.drain();
+        let (_reset, lines) = attachment.drain();
         assert_eq!(
-            texts(&update.lines),
+            texts(&lines),
             [
                 "2026-10-08 14:03:07 [INFO] before",
                 "2026-10-08 14:03:07 [INFO] after"
@@ -843,8 +1075,9 @@ mod tests {
 
     #[test]
     fn a_reader_opening_the_file_mid_run_sees_every_record_so_far() {
-        let path = scratch_dir("log-mid-run").join("log.html");
-        let sink = open(&path, false);
+        let app = scratch_dir("log-mid-run");
+        let sink = open(&app, "SSE", false);
+        let path = sink.current_path();
 
         for n in 0..20 {
             emit(&sink, Level::Info, &format!("record {n}"));
@@ -862,11 +1095,11 @@ mod tests {
                 panic!("a message that cannot be formatted")
             }
         }
-        let path = scratch_dir("log-poisoned").join("log.html");
-        let sink = open(&path, false);
+        let app = scratch_dir("log-poisoned");
+        let sink = open(&app, "SSE", false);
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sink.log(
+            InstalledLogger(Arc::clone(&sink)).log(
                 &Record::builder()
                     .level(Level::Info)
                     .args(format_args!("{}", Panics))
@@ -876,23 +1109,23 @@ mod tests {
         assert!(panicked.is_err());
         emit(&sink, Level::Info, "after the panic");
 
-        assert!(read(&path).ends_with("[INFO] after the panic</font>\n"));
+        assert!(read(&sink.current_path()).ends_with("[INFO] after the panic</font>\n"));
     }
 
     #[test]
     fn attaching_replays_startup_records_and_signals_once_until_drained() {
-        let path = scratch_dir("log-feed-replay").join("log.html");
-        let sink = open(&path, true);
+        let app = scratch_dir("log-feed-replay");
+        let sink = open(&app, "SSE", true);
         emit(&sink, Level::Info, "startup");
         emit(&sink, Level::Error, "startup error");
 
-        let (feed, wakes) = counting_subscriber(&sink);
+        let (attachment, wakes) = counting_attachment(&sink);
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
         emit(&sink, Level::Warn, "queued");
         assert_eq!(wakes.load(Ordering::SeqCst), 1, "already signalled");
 
-        let FeedUpdate { reset, lines } = feed.drain();
+        let (reset, lines) = attachment.drain();
         assert!(reset, "the replay replaces whatever the tab showed");
         assert_eq!(
             lines
@@ -917,22 +1150,23 @@ mod tests {
 
         emit(&sink, Level::Info, "after drain");
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
-        let update = feed.drain();
-        assert!(!update.reset);
+        let (reset, lines) = attachment.drain();
+        assert!(!reset);
         assert_eq!(
-            texts(&update.lines),
+            texts(&lines),
             ["2026-10-08 14:03:07.042 INFO {cao_core::run@42} after drain"]
         );
-        // Nothing new: an empty update, and no further signal.
-        let empty = feed.drain();
-        assert!(!empty.reset && empty.lines.is_empty());
+        // Nothing new: an empty drain, and no further signal.
+        let (reset, lines) = attachment.drain();
+        assert!(!reset && lines.is_empty());
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn the_feed_keeps_the_newest_rows_across_rotation_up_to_the_cap() {
-        let path = scratch_dir("log-feed-cap").join("log.html");
-        let sink = open(&path, false);
+        let app = scratch_dir("log-feed-cap");
+        let sink = open(&app, "SSE", false);
+        let path = sink.current_path();
         let total = ApplicationLog::MAX_FEED_ROWS + 5;
         for n in 0..total {
             emit(
@@ -941,10 +1175,13 @@ mod tests {
                 &format!("record {n} {}", "y".repeat(40)),
             );
         }
-        assert!(path.with_file_name("log.1.html").exists(), "the log rolled");
+        assert!(
+            path.with_file_name("26.10.08.14.03.1.html").exists(),
+            "the log rolled"
+        );
 
-        let (feed, _wakes) = counting_subscriber(&sink);
-        let lines = feed.drain().lines;
+        let (attachment, _wakes) = counting_attachment(&sink);
+        let (_reset, lines) = attachment.drain();
 
         assert_eq!(lines.len(), ApplicationLog::MAX_FEED_ROWS);
         assert!(lines[0].text.contains("record 5 "), "{}", lines[0].text);
@@ -956,35 +1193,224 @@ mod tests {
     }
 
     #[test]
-    fn a_redirect_to_a_new_path_clears_the_feed_but_the_same_path_does_not() {
-        let dir = scratch_dir("log-feed-redirect");
-        let path = dir.join("log.html");
-        let sink = open(&path, false);
+    fn a_switch_to_a_new_profile_clears_the_feed_but_toggling_debug_does_not() {
+        let app = scratch_dir("log-feed-switch");
+        let sink = open(&app, "SSE", false);
         emit(&sink, Level::Info, "startup");
-        let (feed, wakes) = counting_subscriber(&sink);
-        feed.drain();
+        let (attachment, wakes) = counting_attachment(&sink);
+        attachment.drain();
 
-        sink.redirect(&path, true).unwrap();
+        sink.set_debug(true);
         emit(&sink, Level::Info, "same file");
-        let update = feed.drain();
-        assert!(!update.reset);
-        assert_eq!(update.lines.len(), 1);
+        let (reset, lines) = attachment.drain();
+        assert!(!reset);
+        assert_eq!(lines.len(), 1);
 
-        sink.redirect(&dir.join("other.html"), false).unwrap();
+        sink.switch_profile("FO4", false).unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), 3, "the clear alone signals");
         emit(&sink, Level::Info, "new file");
-        let update = feed.drain();
-        assert!(update.reset);
-        assert_eq!(
-            texts(&update.lines),
-            ["2026-10-08 14:03:07 [INFO] new file"]
-        );
+        let (reset, lines) = attachment.drain();
+        assert!(reset);
+        assert_eq!(texts(&lines), ["2026-10-08 14:03:07 [INFO] new file"]);
 
         // A later subscriber replays only the new file's session.
-        let (late, _late_wakes) = counting_subscriber(&sink);
+        let (late, _late_wakes) = counting_attachment(&sink);
         assert_eq!(
-            texts(&late.drain().lines),
+            texts(&late.drain().1),
             ["2026-10-08 14:03:07 [INFO] new file"]
+        );
+    }
+
+    #[test]
+    fn failed_switch_profile_remembers_session_path_for_redirect_for_run_while_keeping_live_log() {
+        let app = scratch_dir("log-switch-remembers-session");
+        let sink = open(&app, "SSE", false);
+        let sse_path = sink.current_path();
+        let blocked = app.join("logs").join("FO4");
+        std::fs::write(&blocked, "not a folder").unwrap();
+        let (attachment, wakes) = counting_attachment(&sink);
+        attachment.drain();
+        emit(&sink, Level::Info, "before");
+        let (_reset, lines) = attachment.drain();
+        assert_eq!(texts(&lines), ["2026-10-08 14:03:07 [INFO] before"]);
+        let wakes_before = wakes.load(Ordering::SeqCst);
+
+        let err = sink
+            .switch_profile("FO4", true)
+            .expect_err("switch must fail while logs/FO4 is blocked");
+        let expected_target = log_path(&app, "FO4", fixed_clock());
+        let LogError::Open { path: failed, .. } = &err;
+        assert_eq!(failed, &expected_target);
+
+        // Live file, debug setting, subscriber, and history remain intact.
+        assert_eq!(sink.current_path(), sse_path);
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+        emit(&sink, Level::Debug, "hidden while still on SSE info");
+        emit(&sink, Level::Info, "still on SSE");
+        let (reset, lines) = attachment.drain();
+        assert!(!reset);
+        assert_eq!(texts(&lines), ["2026-10-08 14:03:07 [INFO] still on SSE"]);
+
+        // Run start retries the remembered FO4 session path and refuses while blocked.
+        let run_err = sink
+            .redirect_for_run(true)
+            .expect_err("run redirect must retry the blocked FO4 session path");
+        let LogError::Open {
+            path: run_failed, ..
+        } = &run_err;
+        assert_eq!(run_failed, &expected_target);
+
+        // Still untouched: SSE remains live and at info level with its full history.
+        assert_eq!(sink.current_path(), sse_path);
+        emit(
+            &sink,
+            Level::Debug,
+            "still hidden after failed run redirect",
+        );
+        let (late, _) = counting_attachment(&sink);
+        assert_eq!(
+            texts(&late.drain().1),
+            [
+                "2026-10-08 14:03:07 [INFO] before",
+                "2026-10-08 14:03:07 [INFO] still on SSE",
+            ]
+        );
+    }
+
+    #[test]
+    fn redirect_for_run_retries_remembered_session_path_and_applies_deferred_debug() {
+        let app = scratch_dir("log-redirect-for-run-recovery");
+        let sink = open(&app, "SSE", false);
+        let sse_path = sink.current_path();
+        let blocked = app.join("logs").join("FO4");
+        std::fs::write(&blocked, "not a folder").unwrap();
+        let (attachment, wakes) = counting_attachment(&sink);
+        attachment.drain();
+        emit(&sink, Level::Info, "before switch");
+        attachment.drain();
+
+        assert!(sink.switch_profile("FO4", false).is_err());
+
+        // Unblock FO4 and start a run with debug logging enabled.
+        std::fs::remove_file(&blocked).unwrap();
+        let wakes_before = wakes.load(Ordering::SeqCst);
+        sink.redirect_for_run(true)
+            .expect("unblocked session path must open on run redirect");
+
+        let fo4_path = log_path(&app, "FO4", fixed_clock());
+        assert_eq!(sink.current_path(), fo4_path);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            wakes_before + 1,
+            "file swap resets and wakes the attached subscriber"
+        );
+
+        emit(&sink, Level::Debug, "deferred debug enabled");
+        let (reset, lines) = attachment.drain();
+        assert!(reset);
+        assert_eq!(
+            texts(&lines),
+            ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} deferred debug enabled"]
+        );
+        assert!(!read(&sse_path).contains("deferred debug enabled"));
+        assert!(read(&fo4_path).contains("DEBUG{cao_core::run@42} deferred debug enabled"));
+
+        // History was cleared on swap: a later attachment sees only the FO4 run.
+        let (late, _) = counting_attachment(&sink);
+        assert_eq!(
+            texts(&late.drain().1),
+            ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} deferred debug enabled"]
+        );
+    }
+
+    #[test]
+    fn set_debug_updates_live_level_without_reopening_or_losing_pending_session_path() {
+        let app = scratch_dir("log-set-debug-preserves-pending");
+        let sink = open(&app, "SSE", false);
+        let sse_path = sink.current_path();
+        let blocked = app.join("logs").join("FO4");
+        std::fs::write(&blocked, "not a folder").unwrap();
+        let (attachment, _wakes) = counting_attachment(&sink);
+        attachment.drain();
+        emit(&sink, Level::Info, "before");
+        attachment.drain();
+
+        // Failed switch leaves SSE live and FO4 pending as session_path.
+        assert!(sink.switch_profile("FO4", false).is_err());
+
+        // Toggling debug updates the live SSE file infallibly without resetting
+        // the feed or discarding the pending FO4 session_path.
+        sink.set_debug(true);
+        assert_eq!(sink.current_path(), sse_path);
+        emit(&sink, Level::Debug, "live debug on SSE");
+        let (reset, lines) = attachment.drain();
+        assert!(!reset);
+        assert_eq!(
+            texts(&lines),
+            ["2026-10-08 14:03:07.042 DEBUG{cao_core::run@42} live debug on SSE"]
+        );
+        assert!(read(&sse_path).contains("DEBUG{cao_core::run@42} live debug on SSE"));
+
+        // Run start still targets the pending FO4 session path.
+        let err = sink
+            .redirect_for_run(true)
+            .expect_err("pending FO4 session path must still be retried");
+        let LogError::Open { path: failed, .. } = &err;
+        assert_eq!(failed, &log_path(&app, "FO4", fixed_clock()));
+    }
+
+    #[test]
+    fn dropping_log_attachment_detaches_its_subscriber() {
+        let app = scratch_dir("log-attachment-drop");
+        let sink = open(&app, "SSE", false);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let mut subscriber_weak = None;
+        let attachment = sink.attach_with_wake(|weak| {
+            subscriber_weak = Some(Weak::clone(weak));
+            let counter = Arc::clone(&wakes);
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        let subscriber_weak = subscriber_weak.unwrap();
+        attachment.drain();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        drop(attachment);
+
+        assert!(
+            subscriber_weak.upgrade().is_none(),
+            "sink must release the detached subscriber"
+        );
+        emit(&sink, Level::Info, "after window dropped");
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "detached subscriber must not be woken by later records"
+        );
+    }
+
+    #[test]
+    fn dropping_a_superseded_attachment_keeps_the_newer_subscriber_attached() {
+        let app = scratch_dir("log-attachment-superseded-drop");
+        let sink = open(&app, "SSE", false);
+        let (first, first_wakes) = counting_attachment(&sink);
+        first.drain();
+        let (second, second_wakes) = counting_attachment(&sink);
+        second.drain();
+        assert_eq!(first_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(second_wakes.load(Ordering::SeqCst), 1);
+
+        drop(first);
+
+        emit(&sink, Level::Info, "delivered to second");
+        assert_eq!(first_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(second_wakes.load(Ordering::SeqCst), 2);
+        let (reset, lines) = second.drain();
+        assert!(!reset);
+        assert_eq!(
+            texts(&lines),
+            ["2026-10-08 14:03:07 [INFO] delivered to second"]
         );
     }
 }

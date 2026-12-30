@@ -45,8 +45,12 @@ fn run() -> anyhow::Result<()> {
     let log =
         cao_gui::bootstrap_log(&app_dir).context("the Application Log could not be started")?;
     let service = cao_optimizers::run_service(&app_dir);
-    let app = cao_gui::App::new(&app_dir, Rc::new(cao_gui::NativeDesktop), service)?;
-    app.attach_log(log);
+    let app = cao_gui::App::new(
+        &app_dir,
+        Rc::new(cao_gui::NativeDesktop),
+        service,
+        Some(log),
+    )?;
     app.run()?;
     Ok(())
 }

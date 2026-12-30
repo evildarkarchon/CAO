@@ -1,6 +1,5 @@
 //! Bootstrapping the Application Log at startup (#511): a log that cannot be
-//! opened stops CAO before the window, with a critical box and exit code 1, as
-//! C++ `main`'s `displayError` did.
+//! opened stops CAO before the window, with a critical box and exit code 1.
 //!
 //! The successful bootstrap installs the process's `log` sink, which can happen
 //! once per process, so it is exercised by `log_tab.rs` instead.

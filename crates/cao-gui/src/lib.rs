@@ -4,7 +4,7 @@
 //!   loading settings, Optimization Run lifecycle, the menu, and modal dialogs.
 //! - [`ApplicationLog`] and [`LogError`] are the Application Log owned by
 //!   `cao-gui` (ADR-0005): the rolling HTML sink installed by [`bootstrap_log`]
-//!   and mirrored in the Log tab through [`App::attach_log`].
+//!   and attached to the Log tab by [`App::new`].
 //! - [`Desktop`] is the seam for native dialogs and shell calls;
 //!   [`NativeDesktop`] is the real one.
 //! - [`owned_window_attributes`] is the winit hook `main` installs so modal
@@ -18,7 +18,6 @@
 mod app;
 mod application_log;
 mod desktop;
-mod log_tab;
 mod modal;
 mod startup;
 

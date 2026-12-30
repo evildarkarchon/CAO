@@ -9,18 +9,12 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use cao_gui::ui::{LogRow, LogTab};
 use cao_gui::{App, ApplicationLog};
 use common::*;
 use slint::{ComponentHandle, Model};
-
-/// Runs the event loop until everything queued so far has run.
-fn pump() {
-    // First in, first out: the quit request is handled after the queued work.
-    slint::quit_event_loop().unwrap();
-    slint::run_event_loop().unwrap();
-}
 
 fn rows(app: &App) -> Vec<LogRow> {
     app.window().global::<LogTab>().get_rows().iter().collect()
@@ -36,8 +30,7 @@ fn the_log_tab_keeps_the_rows_from_before_the_log_file_rotated() {
     let app_dir = app_dir("log_tab_rotation");
     let log = cao_gui::bootstrap_log(&app_dir).unwrap();
     log::warn!("a startup record");
-    let (app, _desktop) = open(&app_dir);
-    app.attach_log(log);
+    let (app, _desktop) = open_with_log(&app_dir, Arc::clone(&log));
     pump();
 
     // Well past one file's worth, so the live file rolls at least once.
@@ -48,7 +41,7 @@ fn the_log_tab_keeps_the_rows_from_before_the_log_file_rotated() {
     }
     pump();
 
-    let live = log.path();
+    let live = log.current_path();
     let stem = live.file_stem().unwrap().to_str().unwrap();
     assert!(live.with_file_name(format!("{stem}.1.html")).exists());
     assert!(!read(&live).contains("a startup record"));

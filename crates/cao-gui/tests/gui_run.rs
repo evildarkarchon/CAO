@@ -4,7 +4,7 @@
 //!
 //! Each scenario inspects the real `MainWindow` properties (`status_text`,
 //! `progress_text`, `progress`, `progress_indeterminate`, `running`,
-//! `cancelling`), the Log tab's run-detail rows, and `FakeDesktop` outcome
+//! `cancelling`), the Log tab's Run Evidence rows, and `FakeDesktop` outcome
 //! message boxes. Slint's event-loop test backend initializes once per process,
 //! so one test walks through the scenarios in sequence.
 

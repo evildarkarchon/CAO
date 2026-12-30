@@ -7,9 +7,10 @@ mod input;
 mod profile_form;
 mod run_controller;
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use cao_core::run::OptimizationRunService;
 use cao_gui_ui::{
@@ -21,9 +22,8 @@ use slint::{
 };
 
 use self::profile_form::{ProfileForm, SaveScope};
-use crate::application_log::ApplicationLog;
+use crate::application_log::{ApplicationLog, LogAttachment};
 use crate::desktop::{Desktop, MessageLevel};
-use crate::log_tab::AttachedLog;
 use crate::modal::ModalSlot;
 
 const DOCUMENTATION_URL: &str = "https://www.nexusmods.com/skyrimspecialedition/mods/23316";
@@ -60,15 +60,16 @@ pub struct App {
     base_dialog: ModalSlot<ChoiceDialog>,
     about_slint_dialog: ModalSlot<AboutSlintDialog>,
     formats_dialog: ModalSlot<FormatsDialog>,
-    /// The Application Log, once `main` has attached it (#511).
-    log: OnceCell<AttachedLog>,
+    /// The window's attachment to the Application Log, if one was injected.
+    log: Option<LogAttachment>,
     /// Whether the current folder drop's first path has been handled (#512).
     drop_handled: std::cell::Cell<bool>,
 }
 
 impl App {
     /// Creates the main window over the CAO install in `app_dir`, using
-    /// `service` for Optimization Runs. The window is not shown yet.
+    /// `service` for Optimization Runs and optionally attaching `log` to the
+    /// Log tab. The window is not shown yet.
     ///
     /// Loads `common.ini`, selects its Profile (or SSE when that Profile is
     /// missing), shows the Profile's settings and, on the very first start, a
@@ -81,9 +82,11 @@ impl App {
         app_dir: &Path,
         desktop: Rc<dyn Desktop>,
         service: OptimizationRunService,
+        log: Option<Arc<ApplicationLog>>,
     ) -> Result<Rc<Self>, StartupError> {
         let profile_form = ProfileForm::open(app_dir)?;
         let window = MainWindow::new()?;
+        let log = log.map(|log| log.attach(&window));
         let app = Rc::new_cyclic(|me| Self {
             me: me.clone(),
             window,
@@ -94,7 +97,7 @@ impl App {
             base_dialog: ModalSlot::default(),
             about_slint_dialog: ModalSlot::default(),
             formats_dialog: ModalSlot::default(),
-            log: OnceCell::new(),
+            log,
             drop_handled: Default::default(),
         });
 
@@ -608,47 +611,16 @@ impl App {
 
 // ---- Application Log (#511)
 impl App {
-    /// Shows the process's Application Log in the Log tab, from the records
-    /// logged since [`bootstrap_log`](crate::bootstrap_log) on; from here on,
-    /// selecting a profile stamps a new log file, toggling debug logging
-    /// switches the level in the current one, and Tools → Open log file opens
-    /// it. `main` calls this once, right after [`App::new`]; later calls are
-    /// ignored.
-    ///
-    /// The rows arrive on the event loop's next turns, so they show once the
-    /// window runs.
-    pub fn attach_log(&self, log: &'static ApplicationLog) {
-        if self.log.get().is_some() {
-            return;
-        }
-        // `Profiles::new(app_dir)` keeps `<app_dir>/profiles`; the log goes
-        // beside it, under `<app_dir>/logs`.
-        let attached = AttachedLog::attach(&self.window, log, self.profile_form.app_dir());
-        // Fails only if the cell is already set, which the early return above
-        // rules out: the window lives on one thread, so nothing set it since.
-        let _ = self.log.set(attached);
-    }
-
-    /// The Application Log [`App::attach_log`] attached, if any; a run start
-    /// redirects it (#510).
-    pub fn application_log(&self) -> Option<&'static ApplicationLog> {
-        self.log.get().map(AttachedLog::sink)
-    }
-
     /// Moves the log to a fresh `logs/<profile>/yy.MM.dd.hh.mm.html` for the
-    /// newly selected `profile`, at its debug choice. The startup profile is
+    /// newly selected `profile`, at its debug choice. The startup Profile is
     /// not stamped here: `main` bootstrapped the log for it, and a second stamp
-    /// a minute later would drop the startup records from the tab.
+    /// a minute later would drop startup records from the tab.
     fn stamp_log(&self, profile: &str) {
-        let Some(log) = self.log.get() else {
+        let Some(log) = &self.log else {
             return;
         };
         let debug = self.profile_form.debug_log();
-        let path = log.stamp_path(profile);
-        // The profile session's runs log to this file even when it cannot be
-        // opened now: each run start retries it, and refuses to start without it.
-        log.remember_run_log(path.clone());
-        if let Err(error) = log.stamp(&path, debug) {
+        if let Err(error) = log.switch_profile(profile, debug) {
             self.error(
                 "Profile",
                 &format!("The profile's log file could not be opened: {error}"),
@@ -664,21 +636,16 @@ impl App {
         if self.runs.is_active() {
             return;
         }
-        if let Some(log) = self.log.get()
-            && let Err(error) = log.set_debug(debug)
-        {
-            self.error(
-                "Error",
-                &format!("The log file could not be reopened: {error}"),
-            );
+        if let Some(log) = &self.log {
+            log.set_debug(debug);
         }
     }
 
     /// Tools → Open log file: the file the log is writing to now. Every record
     /// is written unbuffered, so it holds everything up to the click.
     fn open_log(&self) {
-        if let Some(log) = self.log.get() {
-            self.desktop.open(&log.path().display().to_string());
+        if let Some(log) = &self.log {
+            self.desktop.open(&log.current_path().display().to_string());
         }
     }
 }

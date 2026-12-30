@@ -10,6 +10,7 @@ mod common;
 
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use cao_gui::ui::{LogRow, LogSeverity, LogTab};
 use cao_gui::{App, ApplicationLog};
@@ -17,15 +18,6 @@ use common::*;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use log::LevelFilter;
 use slint::{ComponentHandle, Model};
-
-/// Runs the event loop until everything queued so far, such as the Log tab's
-/// drain, has run.
-fn pump() {
-    // The testing backend's queue is first in, first out, so the quit request
-    // is handled after the work queued before it.
-    slint::quit_event_loop().unwrap();
-    slint::run_event_loop().unwrap();
-}
 
 /// The Log tab's rows, oldest first.
 fn rows(app: &App) -> Vec<LogRow> {
@@ -55,15 +47,14 @@ fn the_log_tab_mirrors_the_application_log() {
     let log = cao_gui::bootstrap_log(&app_dir).unwrap();
     assert_eq!(log::max_level(), LevelFilter::Trace);
     log::warn!("logged before the window existed");
-    let (app, desktop) = open(&app_dir);
-    app.attach_log(log);
+    let (app, desktop) = open_with_log(&app_dir, Arc::clone(&log));
     pump();
 
     startup_records_show_before_any_run(&app);
     records_from_other_threads_show_in_order(&app);
-    open_log_file_opens_the_current_file(&app, &desktop, log);
-    toggling_debug_logging_keeps_logging(&app, log);
-    selecting_a_profile_stamps_a_new_log(&app, &app_dir, log);
+    open_log_file_opens_the_current_file(&app, &desktop, &log);
+    toggling_debug_logging_keeps_logging(&app, &log);
+    selecting_a_profile_stamps_a_new_log(&app, &app_dir, &log);
 }
 
 fn startup_records_show_before_any_run(app: &App) {
@@ -124,7 +115,7 @@ fn records_from_other_threads_show_in_order(app: &App) {
 fn open_log_file_opens_the_current_file(
     app: &App,
     desktop: &Rc<FakeDesktop>,
-    log: &'static ApplicationLog,
+    log: &ApplicationLog,
 ) {
     log::info!("logged just before the click");
     click_menu(app.window(), "Tools");
@@ -140,13 +131,13 @@ fn open_log_file_opens_the_current_file(
             _ => None,
         })
         .expect("Open log file opened nothing");
-    assert_eq!(Path::new(&opened), log.path());
+    assert_eq!(Path::new(&opened), log.current_path());
     // Writes are unbuffered, so the file holds the record logged just before.
-    assert!(read(&log.path()).contains("logged just before the click"));
+    assert!(read(&log.current_path()).contains("logged just before the click"));
 }
 
-fn toggling_debug_logging_keeps_logging(app: &App, log: &'static ApplicationLog) {
-    let path = log.path();
+fn toggling_debug_logging_keeps_logging(app: &App, log: &ApplicationLog) {
+    let path = log.current_path();
 
     // Off: debug and verbose records stop, the installed max level drops to
     // Info, and info records keep going into the same file.
@@ -168,7 +159,7 @@ fn toggling_debug_logging_keeps_logging(app: &App, log: &'static ApplicationLog)
     log::trace!("verbose after debug logging is back on");
     pump();
 
-    assert_eq!(log.path(), path);
+    assert_eq!(log.current_path(), path);
     let file = read(&path);
     let module = module_path!();
     assert!(!file.contains("debug while debug logging is off"), "{file}");
@@ -225,7 +216,7 @@ fn toggling_debug_logging_keeps_logging(app: &App, log: &'static ApplicationLog)
     );
 }
 
-fn selecting_a_profile_stamps_a_new_log(app: &App, app_dir: &Path, log: &'static ApplicationLog) {
+fn selecting_a_profile_stamps_a_new_log(app: &App, app_dir: &Path, log: &ApplicationLog) {
     let ui = app.window();
     let index = ui
         .get_profiles()
@@ -236,7 +227,7 @@ fn selecting_a_profile_stamps_a_new_log(app: &App, app_dir: &Path, log: &'static
     pump();
 
     // `logs/<profile>/yy.MM.dd.hh.mm.html` under the app directory.
-    let path = log.path();
+    let path = log.current_path();
     assert_eq!(path.parent().unwrap(), app_dir.join("logs").join("SSE"));
     let name = path.file_name().unwrap().to_str().unwrap();
     let stamp = name.strip_suffix(".html").unwrap();
