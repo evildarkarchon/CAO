@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cao_core::CompletedMutation;
-use cao_core::execution::{AssetExecutionFailure, AssetExecutionResult, MutationState};
+use cao_core::execution::{
+    AssetBackendError, AssetExecutionFailure, AssetExecutionResult, LoadFailure, MutationState,
+};
 use cao_core::routing::{ExecutionMode, RequestedWork};
 use cao_core::run::{
     ArchiveExtractionFailure, ArchiveFinalizationFailure, ArchiveFinalizationMutationKind,
@@ -608,6 +610,130 @@ fn an_apply_run_extracts_and_finalizes_for_real() {
         packed.contains(&"textures/loose.dds".to_owned()),
         "{packed:?}"
     );
+}
+
+#[test]
+fn an_asset_hook_drives_every_asset_kind_through_the_asset_executor() {
+    let root = canonical(&scratch_dir("toolset-asset-hook"));
+    write_tree(
+        &root,
+        &[
+            "textures/corrupt.dds",
+            "textures/ok.dds",
+            "meshes/actor.nif",
+            "meshes/animations/walk.hkx",
+        ],
+    );
+    let toolset = Arc::new(ScriptedToolset::default().with_asset_hook(|path, target| {
+        if path.ends_with("corrupt.dds") {
+            return Err(AssetBackendError::Load(LoadFailure::Undecodable(
+                "bad dds".to_owned(),
+            )));
+        }
+        if let Some(staged) = target.stage()? {
+            std::fs::write(staged, b"optimized").unwrap();
+        }
+        Ok(())
+    }));
+
+    let result = execute(
+        &request(
+            ExecutionMode::Apply,
+            &root,
+            &[
+                RequestedWork::NativeTextureOptimization,
+                RequestedWork::StandardMeshOptimization,
+                RequestedWork::AnimationOptimization,
+            ],
+        ),
+        &ToolsetConfiguration::sse(Arc::clone(&toolset)),
+        &RecordingSink::default(),
+        &CancellationToken::new(),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::CompletedWithFailures);
+    assert_eq!(
+        toolset.attempted(),
+        [
+            root.join("textures").join("corrupt.dds"),
+            root.join("textures").join("ok.dds"),
+            root.join("meshes").join("actor.nif"),
+            root.join("meshes").join("animations").join("walk.hkx"),
+        ]
+    );
+    assert_eq!(result.asset_attempts().len(), 4);
+
+    let corrupt = &result.asset_attempts()[0];
+    assert_eq!(
+        corrupt.result.failure(),
+        Some(AssetExecutionFailure::LoadFailed)
+    );
+    assert_eq!(corrupt.result.operation(), "load_texture");
+    assert_eq!(corrupt.result.service_detail(), "bad dds");
+    assert_eq!(corrupt.result.mutation_state(), MutationState::Committed);
+    assert!(corrupt.result.safe_to_continue());
+    assert!(!root.join("textures/corrupt.dds").exists());
+    assert!(root.join("textures/corrupt.dds.caobad").exists());
+
+    for (attempt, rel) in result.asset_attempts()[1..].iter().zip([
+        "textures/ok.dds",
+        "meshes/actor.nif",
+        "meshes/animations/walk.hkx",
+    ]) {
+        assert!(attempt.result.succeeded(), "{rel}: {:?}", attempt.result);
+        assert_eq!(
+            attempt.result.mutation_state(),
+            MutationState::Committed,
+            "{rel}"
+        );
+        assert_eq!(
+            std::fs::read(root.join(rel)).unwrap(),
+            b"optimized",
+            "{rel}"
+        );
+    }
+}
+
+#[test]
+fn an_asset_hook_honors_cancelling_at_attempt() {
+    let root = canonical(&scratch_dir("toolset-asset-hook-cancel"));
+    write_tree(&root, &["textures/a.dds", "textures/b.dds"]);
+    let toolset = Arc::new(
+        ScriptedToolset::default()
+            .cancelling_at_attempt(1)
+            .with_asset_hook(|_, target| {
+                if let Some(staged) = target.stage()? {
+                    std::fs::write(staged, b"committed").unwrap();
+                }
+                Ok(())
+            }),
+    );
+
+    let result = execute(
+        &request(
+            ExecutionMode::Apply,
+            &root,
+            &[RequestedWork::NativeTextureOptimization],
+        ),
+        &ToolsetConfiguration::sse(Arc::clone(&toolset)),
+        &RecordingSink::default(),
+        &CancellationToken::new(),
+    );
+
+    assert_eq!(result.outcome(), RunOutcome::Cancelled);
+    assert!(result.cancellation_observed());
+    assert_eq!(toolset.attempted(), [root.join("textures").join("a.dds")]);
+    assert_eq!(result.asset_attempts().len(), 1);
+    assert!(result.asset_attempts()[0].result.succeeded());
+    assert_eq!(
+        result.asset_attempts()[0].result.mutation_state(),
+        MutationState::Committed
+    );
+    assert_eq!(
+        std::fs::read(root.join("textures/a.dds")).unwrap(),
+        b"committed"
+    );
+    assert!(result.archive_finalization().is_none());
 }
 
 /// The Apply or Dry Run request over native Textures and Archive extraction

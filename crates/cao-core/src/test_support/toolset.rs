@@ -9,13 +9,16 @@ use cao_archive_rules::{ArchiveRules, Game};
 
 use crate::CompletedMutation;
 use crate::Error;
-use crate::execution::AssetExecutionResult;
-use crate::routing::RoutedAsset;
+use crate::execution::{
+    AssetBackendError, AssetExecutionBackend, AssetExecutionResult, ExecutionTarget,
+};
+use crate::routing::{AssetOperations, MeshVariant, RoutedAsset, TextureVariant};
 use crate::run::{
     ArchiveSeams, AssetAttemptAdapter, AssetAttemptPort, AssetBackendFactory,
-    AssetInitializationCancelled, CancellationToken, OptimizationRunResult,
-    RunConfigurationProvider, RunDiagnostic, RunExecutor, RunObservationSink, RunRequest,
-    RunServices, RunToolset, SelectedProfile, TemporaryArtifactRegistry, create_run_id,
+    AssetInitializationCancelled, BackendCreation, BackendCreationError, CancellationToken,
+    OptimizationRunResult, RunConfigurationProvider, RunDiagnostic, RunExecutor,
+    RunObservationSink, RunRequest, RunServices, RunToolset, SelectedProfile,
+    TemporaryArtifactRegistry, create_run_id,
 };
 use crate::test_support::{
     FakeArchiveReader, FakeArchiveWriter, FakeBackendFactory, FakeVolumeProbe, sse_profile,
@@ -144,6 +147,25 @@ impl ScriptedToolset {
         }
     }
 
+    /// Drives Texture, Mesh, and Animation attempts through the real Asset
+    /// Executor seam, forwarding each attempt's execution path and
+    /// [`ExecutionTarget`] to `hook`.
+    ///
+    /// Unlike [`Self::with_assets`], this never bypasses staging, publication,
+    /// idempotency, abandonment, or Quarantine. It preserves
+    /// [`Self::attempted`] and [`Self::cancelling_at_attempt`], and may be
+    /// reused across multiple runs on the same `ScriptedToolset`.
+    pub fn with_asset_hook(
+        self,
+        hook: impl Fn(&Path, &mut ExecutionTarget<'_>) -> Result<(), AssetBackendError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let hook: Arc<AssetHook> = Arc::new(hook);
+        self.with_backend_factory(move || HookAssetBackendFactory(Arc::clone(&hook)))
+    }
+
     /// Cancels the run's token as the `attempt`-th Asset attempt (counting
     /// from 1) starts; see [`ScriptedToolset::cancel_at_attempt`].
     pub fn cancelling_at_attempt(self, attempt: usize) -> Self {
@@ -207,6 +229,62 @@ impl ScriptedToolset {
     pub fn attempted_roots(&self) -> Vec<PathBuf> {
         let attempts = self.attempts.lock().unwrap();
         attempts.iter().map(|(_, root)| root.clone()).collect()
+    }
+}
+
+/// Shared closure backing [`ScriptedToolset::with_asset_hook`].
+type AssetHook =
+    dyn Fn(&Path, &mut ExecutionTarget<'_>) -> Result<(), AssetBackendError> + Send + Sync;
+
+/// Lightweight [`AssetExecutionBackend`] forwarding Texture, Mesh, and
+/// Animation attempts to one caller-supplied hook.
+struct HookAssetBackend(Arc<AssetHook>);
+
+impl AssetExecutionBackend for HookAssetBackend {
+    fn optimize_texture(
+        &mut self,
+        path: &Path,
+        _variant: TextureVariant,
+        _operations: AssetOperations,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        (self.0)(path, target)
+    }
+
+    fn optimize_mesh(
+        &mut self,
+        path: &Path,
+        _variant: MeshVariant,
+        _operations: AssetOperations,
+        _mod_root: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        (self.0)(path, target)
+    }
+
+    fn optimize_animation(
+        &mut self,
+        path: &Path,
+        target: &mut ExecutionTarget<'_>,
+    ) -> Result<(), AssetBackendError> {
+        (self.0)(path, target)
+    }
+}
+
+/// Factory creating [`HookAssetBackend`] for [`ScriptedToolset::with_asset_hook`].
+struct HookAssetBackendFactory(Arc<AssetHook>);
+
+impl AssetBackendFactory for HookAssetBackendFactory {
+    type Backend = HookAssetBackend;
+
+    fn create(
+        &mut self,
+        _stop: &CancellationToken,
+    ) -> Result<BackendCreation<HookAssetBackend>, BackendCreationError> {
+        Ok(BackendCreation::Created {
+            backend: HookAssetBackend(Arc::clone(&self.0)),
+            diagnostics: Vec::new(),
+        })
     }
 }
 
