@@ -2,7 +2,7 @@
 //! TES3, TES4 (stored and compressed) and FO4 `GNRL`.
 //!
 //! Archives are built with `ba2` directly, so a manifest can hold raw names,
-//! unsafe ones included, that `cao-archive` would never write.
+//! unsafe ones included, that CAO's Archive writer would never write.
 
 mod common;
 
@@ -29,9 +29,9 @@ enum Format {
 /// Writes an Archive at `path` holding one entry named exactly `name`, whose
 /// payload is the single byte `B`.
 ///
-/// `ba2` stores names normalized (lowercase), so, as C++ did, each stored name
-/// is then overwritten in place with its original spelling. Lookups go by
-/// hash, which ignores case, so the Archive still reads.
+/// `ba2` stores names normalized (lowercase), so each stored name is then
+/// overwritten in place with its original spelling. Lookups go by hash, which
+/// ignores case, so the Archive still reads.
 fn raw_archive(path: &Path, format: Format, name: &str) {
     const PAYLOAD: &[u8] = b"B";
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

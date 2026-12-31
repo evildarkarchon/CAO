@@ -6,43 +6,17 @@ mod common;
 
 use std::path::Path;
 
-use cao_archive::write_archive;
-use cao_archive_rules::{ArchiveData, ArchiveRules, ArchiveType, Game};
 use cao_core::execution::MutationState;
 use cao_core::run::RunOutcome;
 use cao_optimizers::run_service;
 use cao_profiles::Options;
 use cao_winfs::canonical;
+use common::archive::{read_bsa_entries, write_fo4_dx10_ba2, write_fo4_gnrl_ba2, write_sse_bsa};
 use common::{app_dir, profile_options, serial, start_and_wait, write};
 use directxtex::{
     CP_FLAGS_NONE, DDS_FLAGS_NONE, DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC6H_UF16,
     DXGI_FORMAT_BC7_UNORM, ScratchImage, TexMetadata,
 };
-
-/// Writes an Archive of `game`'s `archive_type` at `out` holding `files`,
-/// each a game path with its bytes, packed from a scratch folder beside
-/// `out`'s directory, as Archive creation packs a Mod Root.
-fn write_test_archive(
-    out: &Path,
-    game: Game,
-    archive_type: ArchiveType,
-    compress: bool,
-    files: &[(&str, Vec<u8>)],
-) {
-    let input = out
-        .parent()
-        .unwrap()
-        .with_file_name(format!("input-{}", out.file_name().unwrap().display()));
-    // A missing folder is the expected case.
-    let _ = std::fs::remove_dir_all(&input);
-    let mut data = ArchiveData::new(&ArchiveRules::get(game), archive_type);
-    for (game_path, bytes) in files {
-        write(&input, game_path, bytes);
-        assert!(data.add_file(input.join(game_path), bytes.len() as u64));
-    }
-    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
-    write_archive(compress, &data, &input, out).unwrap();
-}
 
 /// Apply options over `mod_root` under `profile` with Archive extraction as
 /// the only work.
@@ -64,10 +38,9 @@ fn apply_extraction(app: &Path, profile: &str, mod_root: &Path, delete_backup: b
     options
 }
 
-/// Rust-only, through the production wiring: an SSE Apply run extracts an
-/// enabled BSA into the Effective Asset Tree, keeps the Loose Asset that
-/// shadows one entry, then backs the source up as `.bak` or deletes it,
-/// straight after extraction.
+/// Through the production wiring: an SSE Apply run extracts an enabled BSA into
+/// the Effective Asset Tree, keeps the Loose Asset that shadows one entry, then
+/// backs the source up as `.bak` or deletes it straight after extraction.
 #[test]
 fn an_sse_apply_extracts_a_bsa_then_backs_up_or_deletes_its_source() {
     let _serial = serial();
@@ -76,11 +49,8 @@ fn an_sse_apply_extracts_a_bsa_then_backs_up_or_deletes_its_source() {
         let mod_root = app.join("mods").join("Mod");
         write(&mod_root, "textures/shared.dds", b"loose bytes");
         let archive = mod_root.join("Mod.bsa");
-        write_test_archive(
+        write_sse_bsa(
             &archive,
-            Game::Sse,
-            ArchiveType::Standard,
-            true,
             &[
                 ("textures/shared.dds", b"archived texture".to_vec()),
                 ("meshes/armor/cuirass.nif", b"archived mesh".repeat(40)),
@@ -113,9 +83,9 @@ fn an_sse_apply_extracts_a_bsa_then_backs_up_or_deletes_its_source() {
     }
 }
 
-/// Rust-only, through the production wiring: an SSE Apply run extracts a BSA,
-/// deletes its source, then packs what extraction published, with the Loose
-/// Assets, into a new Archive at the source's own name.
+/// Through the production wiring: an SSE Apply run extracts a BSA, deletes its
+/// source, then packs what extraction published, with the Loose Assets, into a
+/// new Archive at the source's own name.
 ///
 /// Extraction and packing see the same Archive state: the reader that held
 /// the source mapped while extracting had released it, so the source could be
@@ -131,12 +101,9 @@ fn an_sse_apply_packs_what_it_extracted_into_an_archive_at_the_sources_name() {
     let mod_root = canonical(&mod_root).unwrap();
     let archive = mod_root.join("Mod.bsa");
     let archived_mesh = b"archived mesh".repeat(40);
-    write_test_archive(
+    write_sse_bsa(
         &archive,
-        Game::Sse,
-        ArchiveType::Standard,
-        true,
-        &[("meshes/armor/cuirass.nif", archived_mesh.clone())],
+        &[("meshes/armor/cuirass.nif", archived_mesh.as_slice())],
     );
 
     let mut options = apply_extraction(&app, "SSE", &mod_root, true);
@@ -160,14 +127,10 @@ fn an_sse_apply_packs_what_it_extracted_into_an_archive_at_the_sources_name() {
     };
     assert!(packing.succeeded(), "{:?}", packing.outcome);
     assert_eq!(packing.archive_path, archive, "the source's name is reused");
-    let read = cao_archive::ReadArchive::open(&archive).unwrap().unwrap();
-    let mut packed: Vec<_> = read
-        .archived_assets()
-        .unwrap()
+    let packed: Vec<_> = read_bsa_entries(&archive)
         .into_iter()
-        .map(|asset| (asset.name.to_lowercase(), asset.size))
+        .map(|entry| (entry.name, entry.decompressed_size))
         .collect();
-    packed.sort();
     assert_eq!(
         packed,
         [
@@ -205,11 +168,11 @@ fn load_dds(path: &Path) -> (TexMetadata, Vec<u8>) {
     (info, image.pixels().to_vec())
 }
 
-/// **Deviation 7:** FO4 DX10 cubemaps in BC7, BC6H and sRGB formats, which
-/// only the DX10 DDS header can describe, extract successfully with every
-/// face intact. A Main BA2 extracts beside the Textures BA2 in the same run.
+/// FO4 DX10 cubemaps in BC7, BC6H and sRGB formats, which only the DX10 DDS
+/// header can describe, extract with every face intact. A Main BA2 extracts
+/// beside the Textures BA2 in the same run.
 #[test]
-fn deviation_7_fo4_dx10_cubemaps_in_bc7_bc6h_and_srgb_extract() {
+fn fo4_dx10_cubemaps_in_bc7_bc6h_and_srgb_extract() {
     let _serial = serial();
     let app = app_dir("extract-fo4-cubemaps");
     let mod_root = app.join("mods").join("Mod");
@@ -222,18 +185,9 @@ fn deviation_7_fo4_dx10_cubemaps_in_bc7_bc6h_and_srgb_extract() {
         .iter()
         .map(|(game_path, format)| (*game_path, cubemap_dds(*format)))
         .collect();
-    write_test_archive(
-        &mod_root.join("Mod - Textures.ba2"),
-        Game::Fo4,
-        ArchiveType::Textures,
-        true,
-        &sources,
-    );
-    write_test_archive(
+    write_fo4_dx10_ba2(&mod_root.join("Mod - Textures.ba2"), &sources);
+    write_fo4_gnrl_ba2(
         &mod_root.join("Mod - Main.ba2"),
-        Game::Fo4,
-        ArchiveType::Standard,
-        true,
         &[("scripts/quest.pex", b"compiled script".repeat(20))],
     );
 

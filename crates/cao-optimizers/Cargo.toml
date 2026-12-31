@@ -17,9 +17,9 @@ publish.workspace = true
 unsafe_code = "deny"
 
 [dependencies]
-# The archive reader and writer core's extraction and finalization use (#497, #498).
-cao-archive.workspace = true
-# Pure per-game Archive Rules, passed from Profiles to `cao-core` and `cao-archive`.
+# Archive container reading and writing (TES3, TES4, FO4).
+ba2.workspace = true
+# Pure per-game Archive Rules, passed from Profiles to `cao-core` and Archive I/O.
 cao-archive-rules.workspace = true
 cao-core.workspace = true
 cao-profiles.workspace = true
@@ -34,6 +34,8 @@ flate2.workspace = true
 log.workspace = true
 # The Mesh backend (#504).
 nifly-sys.workspace = true
+# Parallel read and compression of an Archive's source files.
+rayon.workspace = true
 thiserror.workspace = true
 # `device`'s COM initialization and its D3D11 device for GPU BC7 (#459, #495).
 windows = { workspace = true, features = [
@@ -48,9 +50,8 @@ windows = { workspace = true, features = [
 embed-resource.workspace = true
 
 [dev-dependencies]
-# Builds raw TES3, TES4 and FO4 Archives with names `cao-archive` never writes,
-# as the C++ suite built them with `rsm-bsa` directly.
-ba2.workspace = true
+# Enables `ArchiveRules::for_test` for Archive Size Cap tests.
+cao-archive-rules = { workspace = true, features = ["test-support"] }
 # The shared fakes of `cao-core`'s run seams (#547); tests only, so no fake
 # reaches a release build.
 cao-core = { workspace = true, features = ["test-support"] }

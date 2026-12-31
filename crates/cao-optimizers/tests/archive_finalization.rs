@@ -7,22 +7,15 @@ mod common;
 
 use std::path::Path;
 
-use cao_archive::ReadArchive;
 use cao_archive_rules::{ArchiveRules, Game};
 use cao_core::run::{ArchiveFinalizationMutationKind, MutationKind, RunOutcome};
 use cao_optimizers::run_service;
+use common::archive::read_bsa_entries;
 use common::{app_dir, canonical, profile_options, serial, start_and_wait, write};
 
 /// The canonical Dummy Plugin of `game`.
 fn dummy(game: Game) -> Vec<u8> {
     ArchiveRules::get(game).dummy_plugin.to_vec()
-}
-
-/// Opens a real Archive this phase wrote.
-fn open(archive: &Path) -> ReadArchive {
-    ReadArchive::open(archive)
-        .unwrap()
-        .expect("a known Archive format")
 }
 
 /// Through the production wiring: an SSE Apply run that requests
@@ -90,8 +83,8 @@ fn an_sse_apply_packs_loose_assets_into_loadable_archives() {
     );
     let mut packed: Vec<_> = archives
         .iter()
-        .flat_map(|archive| open(archive).archived_assets().unwrap())
-        .map(|asset| asset.name.to_lowercase())
+        .flat_map(|archive| read_bsa_entries(archive))
+        .map(|entry| entry.name)
         .collect();
     packed.sort();
     assert_eq!(
@@ -174,9 +167,9 @@ fn one_service_finalizes_each_run_with_its_own_archive_finalization_choices() {
         assert_eq!(result.outcome(), RunOutcome::Succeeded, "{result:?}");
     }
     let packed = |archive: &Path| {
-        let assets = open(archive).archived_assets().unwrap();
-        assert_eq!(assets.len(), 1, "{}", archive.display());
-        (assets[0].name.to_lowercase(), assets[0].compressed)
+        let entries = read_bsa_entries(archive);
+        assert_eq!(entries.len(), 1, "{}", archive.display());
+        (entries[0].name.clone(), entries[0].compressed)
     };
     // The first run compressed its Archive and deleted the packed source.
     assert_eq!(

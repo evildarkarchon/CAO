@@ -2,7 +2,7 @@
 //!
 //! This crate wires `cao-core`'s Optimization Run Service to the production
 //! Texture (`directxtex`), Mesh (`nifly-sys`), Animation (`bin/hkxcmd.exe`),
-//! and Archive (`cao-archive`, `cao-winfs`) backends. Those backend modules
+//! and Archive (`ba2`, `cao-winfs`) backends. Those backend modules
 //! stay crate-private; external callers enter through [`run_service`], which
 //! builds the production Optimization Run Service for an install directory,
 //! backed by its `profiles/` directory and `bin/hkxcmd.exe`.

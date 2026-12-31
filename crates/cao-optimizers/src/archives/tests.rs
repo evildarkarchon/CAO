@@ -1,13 +1,15 @@
 //! White-box seam tests for [`ArchiveFileReader`], [`ArchiveFileWriter`], and
 //! [`VolumeProbes`] driven through `cao-core`'s [`ArchiveRunRequest`] seam.
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use cao_archive::{ArchiveFormat, Fo4Container, ReadArchive, write_archive};
+use ba2::fo4;
+use ba2::prelude::*;
 use cao_archive_rules::{ArchiveData, ArchiveRules, ArchiveType, Game};
 use cao_core::Error;
 use cao_core::execution::MutationState;
@@ -63,11 +65,11 @@ fn only_attempt(result: &OptimizationRunResult) -> &ArchiveExtractionResult {
 /// The lowercase, backslash-separated names stored in the real Archive at
 /// `archive`, which must open as a known format.
 fn archived_names(archive: &Path) -> Vec<String> {
-    open(archive)
-        .archived_assets()
+    ArchiveFileReader::default()
+        .list_entries(archive)
         .unwrap()
         .into_iter()
-        .map(|asset| asset.name.to_lowercase().replace('/', "\\"))
+        .map(|entry| entry.name.to_lowercase().replace('/', "\\"))
         .collect()
 }
 
@@ -93,7 +95,11 @@ fn write_test_archive(
         assert!(data.add_file(input.join(game_path), bytes.len() as u64));
     }
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
-    write_archive(compress, &data, &input, out).unwrap();
+    let mut handle = BufWriter::new(File::create(out).unwrap());
+    ArchiveFileWriter
+        .write(&data, compress, &input, out, &mut handle, &|| false)
+        .unwrap();
+    handle.flush().unwrap();
 }
 
 /// A canonical Mod Root `mod` under a fresh scratch folder.
@@ -190,13 +196,6 @@ fn dummy(game: Game) -> Vec<u8> {
 /// The size of the file at `path`.
 fn size(path: &Path) -> u64 {
     std::fs::metadata(path).unwrap().len()
-}
-
-/// Opens a real Archive this phase wrote.
-fn open(archive: &Path) -> ReadArchive {
-    ReadArchive::open(archive)
-        .unwrap()
-        .expect("a known Archive format")
 }
 
 /// Sets `path`'s modification time a day back and returns it.
@@ -699,7 +698,11 @@ fn a_plugin_appearing_at_another_recognized_name_is_reused() {
                 .iter()
                 .all(|mutation| mutation.kind != ArchiveFinalizationMutationKind::PluginCreation)
         );
-        assert!(open(&attempt.archive_path).archived_assets().is_ok());
+        assert!(
+            ArchiveFileReader::default()
+                .list_entries(&attempt.archive_path)
+                .is_ok()
+        );
         assert!(!root.join(source).exists());
         // The planned fallback name stays free.
         assert!(!root.join("mod.esp").exists());
@@ -732,18 +735,21 @@ fn fo4_textures_always_get_a_compressed_dx10_ba2() {
 
     assert_eq!(result.attempts.len(), 2);
     assert!(result.attempts.iter().all(|attempt| attempt.succeeded()));
-    let main = open(&root.join("mod - Main.ba2"));
-    assert_eq!(main.header().format, ArchiveFormat::Fo4);
-    assert_eq!(main.header().container, Some(Fo4Container::General));
-    let main_assets = main.archived_assets().unwrap();
-    assert_eq!(main_assets.len(), 1);
-    assert!(main_assets[0].name.to_lowercase().ends_with(".nif"));
-    assert!(!main_assets[0].compressed);
-    let textures = open(&root.join("mod - Textures.ba2"));
-    assert_eq!(textures.header().container, Some(Fo4Container::Dx10));
-    let texture_assets = textures.archived_assets().unwrap();
-    assert_eq!(texture_assets.len(), 1);
-    assert!(texture_assets[0].compressed);
+    let (main, main_options) = fo4::Archive::read(root.join("mod - Main.ba2").as_path()).unwrap();
+    assert_eq!(main_options.format(), fo4::Format::GNRL);
+    assert_eq!(main.len(), 1);
+    let (main_key, main_file) = main.iter().next().unwrap();
+    assert!(main_key.name().to_string().to_lowercase().ends_with(".nif"));
+    assert!(!main_file.is_empty());
+    assert!(main_file.iter().all(|chunk| !chunk.is_compressed()));
+
+    let (textures, texture_options) =
+        fo4::Archive::read(root.join("mod - Textures.ba2").as_path()).unwrap();
+    assert_eq!(texture_options.format(), fo4::Format::DX10);
+    assert_eq!(textures.len(), 1);
+    let (_, texture_file) = textures.iter().next().unwrap();
+    assert!(!texture_file.is_empty());
+    assert!(texture_file.iter().all(|chunk| chunk.is_compressed()));
     assert_eq!(
         std::fs::read(root.join("mod.esp")).unwrap(),
         dummy(Game::Fo4)
@@ -781,9 +787,9 @@ fn quarantined_files_are_never_packed() {
     }
 }
 
-/// `ArchiveFileWriter` forwards the logical planned `archive_path` to
-/// `cao-archive`, so write errors name the planned output Archive rather than
-/// an internal `.cao-staging` file.
+/// `ArchiveFileWriter` writes through `&mut dyn Write` (round-tripping its
+/// bytes) and names the logical planned `archive_path` in write errors rather
+/// than an internal `.cao-staging` file.
 #[test]
 fn archive_file_writer_errors_name_the_logical_planned_archive_path() {
     struct FailingWriter;
@@ -806,8 +812,31 @@ fn archive_file_writer_errors_name_the_logical_planned_archive_path() {
         assert!(data.add_file(source, 12));
         let planned = root.join(archive_name);
 
+        let mut buffer = Vec::new();
+        let sink: &mut dyn Write = &mut buffer;
+        ArchiveFileWriter
+            .write(&data, false, &root, &planned, sink, &|| false)
+            .unwrap();
+        std::fs::write(&planned, &buffer).unwrap();
+        let reader = ArchiveFileReader::default();
+        let entries = reader.list_entries(&planned).unwrap();
+        assert_eq!(entries.len(), 1, "{game:?}");
+        assert_eq!(
+            entries[0].name.to_lowercase(),
+            r"meshes\asset.nif",
+            "{game:?}"
+        );
+        let mut extracted = Vec::new();
+        reader
+            .extract_entry(&planned, &entries[0].name, &mut extracted)
+            .unwrap();
+        reader.release();
+        assert_eq!(extracted, b"mesh payload", "{game:?}");
+
+        let mut failing = FailingWriter;
+        let failing_sink: &mut dyn Write = &mut failing;
         let error = ArchiveFileWriter
-            .write(&data, false, &root, &planned, &mut FailingWriter, &|| false)
+            .write(&data, false, &root, &planned, failing_sink, &|| false)
             .unwrap_err();
         let Error::Archive(detail) = error else {
             panic!("expected Error::Archive, got {error:?}");

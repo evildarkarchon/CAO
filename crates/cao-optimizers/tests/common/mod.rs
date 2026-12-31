@@ -11,6 +11,7 @@ use cao_core::run::{OptimizationRunResult, OptimizationRunService};
 use cao_profiles::{Options, Profiles};
 use directxtex::{CP_FLAGS_NONE, DDS_FLAGS_NONE, DXGI_FORMAT, ScratchImage};
 
+pub mod archive;
 pub mod plugin;
 
 /// Serializes scenarios that start runs: one run may be active per process,

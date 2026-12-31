@@ -1,22 +1,31 @@
-//! Core's Archive seams over the real libraries (#497, #498).
+//! Core's Archive seams over `ba2` and `cao-winfs` (#497, #498).
 //!
-//! [`ArchiveFileReader`] is the archive reader over `cao-archive`,
-//! [`ArchiveFileWriter`] the archive writer over `cao-archive`, and
-//! [`VolumeProbes`] answers the volume probe's capacity and volume-identity
-//! questions through `cao-winfs`. `cao-core` owns everything they feed:
-//! discovery's preflight, the Capacity Check, extraction with source cleanup,
-//! and Archive Finalization.
+//! [`ArchiveFileReader`] is the archive reader over `ba2`,
+//! [`ArchiveFileWriter`] the archive writer over `ba2`, and [`VolumeProbes`]
+//! answers the volume probe's capacity and volume-identity questions through
+//! `cao-winfs`. `cao-core` owns everything they feed: discovery's preflight,
+//! the Capacity Check, extraction with source cleanup, and Archive
+//! Finalization.
 
+mod read;
+mod write;
+
+#[cfg(test)]
+mod round_trip_tests;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use cao_archive::ReadArchive;
-use cao_archive_rules::ArchiveData;
 use cao_core::Error;
-use cao_core::run::{ArchiveEntry, ArchiveReader, ArchiveWriter, VolumeProbe};
+use cao_core::run::{ArchiveEntry, ArchiveReader, VolumeProbe};
 
-/// The archive reader over `cao-archive`, for TES3, TES4 and FO4 Archives.
+use self::read::ReadArchive;
+
+/// The archive reader over `ba2`, for TES3, TES4 and FO4 Archives.
 ///
 /// `ba2` memory-maps an Archive, and Windows refuses to delete a mapped file.
 /// Listing therefore maps and unmaps its Archive within the call. Extraction
@@ -39,28 +48,11 @@ impl ArchiveFileReader {
     }
 }
 
-/// Opens `archive`, treating an unrecognized magic as unreadable.
-fn open(archive: &Path) -> Result<ReadArchive, Error> {
-    ReadArchive::open(archive)
-        .map_err(|error| Error::Archive(error.to_string()))?
-        .ok_or_else(|| Error::Archive("Unrecognized Archive format.".to_owned()))
-}
-
 impl ArchiveReader for ArchiveFileReader {
     /// Lists every entry with the size it extracts to, a DX10 texture's
     /// rebuilt DDS header included. The Archive is unmapped before returning.
     fn list_entries(&self, archive: &Path) -> Result<Vec<ArchiveEntry>, Error> {
-        let read = open(archive)?;
-        let assets = read
-            .archived_assets()
-            .map_err(|error| Error::Archive(error.to_string()))?;
-        Ok(assets
-            .into_iter()
-            .map(|asset| ArchiveEntry {
-                name: asset.name,
-                decompressed_size: asset.size,
-            })
-            .collect())
+        Ok(ReadArchive::open(archive)?.list_entries())
     }
 
     /// Writes one entry's decompressed bytes into `out`, keeping the Archive
@@ -71,11 +63,10 @@ impl ArchiveReader for ArchiveFileReader {
             // Unmap the previous Archive before mapping the next, so at most
             // one source is ever held.
             *held = None;
-            *held = Some(open(archive)?);
+            *held = Some(ReadArchive::open(archive)?);
         }
         let read = held.as_ref().expect("the Archive was just opened");
         read.extract(entry, out)
-            .map_err(|error| Error::Archive(error.to_string()))
     }
 
     /// Unmaps the Archive extraction held, so it can be deleted or renamed.
@@ -106,31 +97,14 @@ impl VolumeProbe for VolumeProbes {
     }
 }
 
-/// The Archive writer over `cao-archive`.
+/// The Archive writer over `ba2`.
 ///
-/// Stateless: each [`ArchiveData`] already carries its game's container format,
-/// size cap, and archive type from `cao-archive-rules`.
-pub struct ArchiveFileWriter;
+/// Stateless: each [`cao_archive_rules::ArchiveData`] already carries its
+/// game's container format, size cap, and archive type from
+/// `cao-archive-rules`.
+pub(crate) struct ArchiveFileWriter;
 
-impl ArchiveWriter for ArchiveFileWriter {
-    /// Writes `archive`'s planned files into `out`, reporting `archive_path`
-    /// in any error.
-    fn write(
-        &self,
-        archive: &ArchiveData,
-        compress: bool,
-        root: &Path,
-        archive_path: &Path,
-        out: &mut dyn Write,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(), Error> {
-        cao_archive::write_archive_into(compress, archive, root, out, archive_path, cancelled)
-            .map_err(|error| match error {
-                cao_archive::ArchiveError::Cancelled { .. } => Error::Cancelled,
-                error => Error::Archive(error.to_string()),
-            })
-    }
+/// Formats a `ba2` or I/O failure on `path` as [`Error::Archive`].
+fn archive_error(path: &Path, source: impl fmt::Display) -> Error {
+    Error::Archive(format!("`{}`: {source}", path.display()))
 }
-
-#[cfg(test)]
-mod tests;

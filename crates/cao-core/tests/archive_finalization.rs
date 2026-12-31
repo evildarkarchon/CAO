@@ -29,7 +29,7 @@
 //!   `cao-winfs`'s, whose `volumes.rs` covers long paths and mount points.
 //! - The SSE and FO4 rows of `finalizationRemovesOnlyExactDummyPlugins`: the
 //!   canonical bytes are per game, so the fake game's single row stands for
-//!   both; `cao-archive` pins each game's bytes.
+//!   both; `cao-archive-rules` pins each game's Dummy Plugin bytes.
 //! - The non-Windows branches of the linked Loading Plugin scenarios: the
 //!   port is Windows only.
 //! - `evidenceFailuresPropagateUnchanged`: every row ran the phase over Run
@@ -2443,11 +2443,11 @@ fn deviation_20_pruning_has_no_separator_rule() {
     assert!(run.cleaned_up());
 }
 
-/// Split points: sources over the size limit split into several Archives of
+/// Split points: sources over the Archive Limit split into several Archives of
 /// one kind, in sorted order. The first takes the plugin-derived name, the
 /// rest the next free counter names, and each gets its own Loading Plugin.
-/// A test cannot cheaply reach a real game's 2 GiB limit, so this pins the
-/// finalization side; `cao-archive` pins the exact split boundaries.
+/// A test cannot cheaply reach a real game's 2 GiB Archive Limit, so this pins
+/// the finalization side; `cao-archive-rules` pins the exact split boundaries.
 #[test]
 fn split_outputs_take_counter_names_and_their_own_plugins() {
     let root = scratch("split-points").join("mod");
