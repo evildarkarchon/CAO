@@ -62,8 +62,8 @@ fn switching_to_a_profile_with_an_out_of_set_texture_value_reports_it_and_never_
             "`profile.ini`: `Textures/texturesUnwantedFormats` is `abc`; expected each entry to \
              be one of 2 (R32G32B32A32_FLOAT), ",
         ),
-        // A one-element list cut short, which would read as empty and be saved
-        // back as `@Invalid()`.
+        // A one-element list cut short, which would read as empty and be
+        // overwritten as an empty value on the next save.
         (
             "texturesUnwantedFormats",
             r"@Variant(\0\0\0\t\0\0\0\x1\0\0\0\x2)",

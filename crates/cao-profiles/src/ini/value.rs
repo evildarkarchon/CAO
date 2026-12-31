@@ -34,25 +34,16 @@ const TYPE_VARIANT_LIST: u32 = 9;
 const TYPE_STRING: u32 = 10;
 
 impl Value {
-    /// The value Qt's `setValue` stores for a list of integers.
+    /// Encodes a list of integer IDs as an INI value.
     ///
-    /// Qt writes an empty list as `@Invalid()` and a one-element `QVariantList` as a
-    /// `@Variant(…)` QDataStream blob holding one `Int`; longer lists are plain
-    /// `a, b, c`. The C++ build reads all three back, so a list written here survives
-    /// a round trip through either build.
-    pub fn int_list(values: &[i32]) -> Self {
+    /// An empty list writes as an empty string (`key=`), a single element as a
+    /// plain decimal scalar (`key=85`), and two or more elements as a
+    /// comma-separated list (`key=85, 86, 115`). Legacy `@Invalid()` and
+    /// `@Variant(…)` encodings remain accepted on read.
+    pub fn int_list(values: &[u32]) -> Self {
         match values {
-            [] => Self::Invalid,
-            [value] => {
-                let mut blob = Vec::with_capacity(16);
-                for word in [TYPE_VARIANT_LIST, 1, TYPE_INT] {
-                    blob.extend_from_slice(&word.to_be_bytes());
-                }
-                blob.extend_from_slice(&value.to_be_bytes());
-                // The blob is a Latin-1 string to Qt: one char per byte.
-                let text: String = blob.iter().map(|&byte| char::from(byte)).collect();
-                Self::Encoded(format!("@Variant({text})"))
-            }
+            [] => Self::String(String::new()),
+            [value] => Self::String(value.to_string()),
             _ => Self::List(
                 values
                     .iter()

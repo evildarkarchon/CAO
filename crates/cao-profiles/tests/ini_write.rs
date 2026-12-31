@@ -83,14 +83,15 @@ fn a_one_element_unwanted_formats_list_survives_save_and_load() {
             .to_int_list(),
         [85]
     );
-    assert!(String::from_utf8(read(&path)).unwrap().contains(
-        "texturesUnwantedFormats=@Variant(\\0\\0\\0\\t\\0\\0\\0\\x1\\0\\0\\0\\x2\\0\\0\\0U)\r\n"
-    ));
+    let saved = String::from_utf8(read(&path)).unwrap();
+    assert!(saved.contains("texturesUnwantedFormats=85\r\n"), "{saved}");
 
-    // And an emptied list stays empty rather than becoming one empty element.
+    // And an emptied list writes an empty scalar and stays empty on reload.
     let mut ini = reloaded;
     ini.set("Textures/texturesUnwantedFormats", Value::int_list(&[]));
     ini.save(&path).unwrap();
+    let saved = String::from_utf8(read(&path)).unwrap();
+    assert!(saved.contains("texturesUnwantedFormats=\r\n"), "{saved}");
     let reloaded = IniFile::load(&path).unwrap();
     assert!(
         reloaded

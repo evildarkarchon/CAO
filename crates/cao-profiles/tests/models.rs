@@ -64,20 +64,44 @@ fn bsa_game_3_4_and_5_read_as_tes5_sse_and_fo4() {
 #[test]
 fn any_other_bsa_game_makes_the_profile_unreadable_naming_the_value() {
     // CAO has Archive Rules only for TES5 (3), SSE (4), and FO4 (5), so any
-    // other value (including 0, which non-numeric text also parses as) is
-    // refused rather than packed by another game's rules.
-    for text in ["0", "1", "2", "6", "-4", "SSE", "4.0"] {
-        let ini = IniFile::parse(format!("[BSA]\r\nbsaGame={text}\r\n").as_bytes());
+    // other value — including 64-bit wrap-around (`2^32 + 4`), list values,
+    // fractions, and non-numeric text — is refused rather than packed by
+    // another game's rules.
+    for text in ["0", "1", "2", "6", "-4", "SSE", "4.0", "4294967300", "3, 4"] {
+        // Include valid Mesh Target and Texture format keys so a broken
+        // wrapping `bsaGame` read cannot fail on a later key by coincidence.
+        let ini = IniFile::parse(
+            format!(
+                "[BSA]\r\nbsaGame={text}\r\n[Meshes]\r\nmeshesFileVersion=335675399\r\n\
+                 meshesStream=100\r\nmeshesUser=12\r\n[Textures]\r\ntexturesFormat=98\r\n"
+            )
+            .as_bytes(),
+        );
 
         let error = ProfileSettings::read(&ini).unwrap_err();
 
         assert!(
-            matches!(&error, ProfileError::UnsupportedBsaGame { value } if value == text),
+            matches!(
+                &error,
+                ProfileError::UnsupportedValue {
+                    file,
+                    key,
+                    value,
+                    accepted,
+                } if file == "profile.ini"
+                    && key == "BSA/bsaGame"
+                    && value.as_deref() == Some(text)
+                    && accepted == "one of 3 (Skyrim LE), 4 (Skyrim SE), 5 (Fallout 4)"
+            ),
             "{text}: {error:?}"
         );
-        assert!(
-            error.to_string().contains(&format!("bsaGame={text}")),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`profile.ini`: `BSA/bsaGame` is `{text}`; \
+                 expected one of 3 (Skyrim LE), 4 (Skyrim SE), 5 (Fallout 4)"
+            ),
+            "{text}"
         );
     }
 }
@@ -85,12 +109,32 @@ fn any_other_bsa_game_makes_the_profile_unreadable_naming_the_value() {
 #[test]
 fn a_missing_bsa_game_makes_the_profile_unreadable() {
     // A missing key reads as 0, which names no game CAO has rules for.
-    let ini = IniFile::parse(b"[BSA]\r\nbsaEnabled=true\r\n");
+    let ini = IniFile::parse(
+        b"[BSA]\r\nbsaEnabled=true\r\n[Meshes]\r\nmeshesFileVersion=335675399\r\n\
+          meshesStream=100\r\nmeshesUser=12\r\n[Textures]\r\ntexturesFormat=98\r\n",
+    );
 
-    assert!(matches!(
-        ProfileSettings::read(&ini),
-        Err(ProfileError::UnsupportedBsaGame { value }) if value.is_empty()
-    ));
+    let error = ProfileSettings::read(&ini).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            ProfileError::UnsupportedValue {
+                file,
+                key,
+                value: None,
+                accepted,
+            } if file == "profile.ini"
+                && key == "BSA/bsaGame"
+                && accepted == "one of 3 (Skyrim LE), 4 (Skyrim SE), 5 (Fallout 4)"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "`profile.ini`: `BSA/bsaGame` is missing; \
+         expected one of 3 (Skyrim LE), 4 (Skyrim SE), 5 (Fallout 4)"
+    );
 }
 
 #[test]
@@ -114,7 +158,6 @@ fn the_shipped_sse_settings_load_into_the_options_model() {
             // member default `true`, and the port keeps that.
             bsa_merge_incompressible: false,
             bsa_merge_textures: false,
-            bsa_process_content: false,
             bsa_create_dummies: true,
             bsa_compress: true,
             bsa_delete_source: true,
@@ -250,8 +293,9 @@ fn saving_an_unchanged_profile_ini_rewrites_the_shipped_bytes_but_the_fractional
 
 #[test]
 fn saving_options_writes_what_qt_writes_and_keeps_dead_keys() {
-    // Qt appends the two keys the shipped file lacks to the end of `[BSA]`, and
-    // leaves `bBsaLeastBSA`, which nothing reads, where it was (deviation 10).
+    // Appends the two keys the shipped file lacks to the end of `[BSA]`, and
+    // leaves `bBsaLeastBSA` and `bBsaProcessContent`, which nothing reads,
+    // where they were.
     let app_dir = common::copy_of_shipped("save-options-sse");
     let profile = Profiles::new(&app_dir).open("SSE");
     let mut options = profile.load_options(&Options::default()).unwrap();
@@ -318,16 +362,19 @@ fn saved_settings_load_back_including_a_one_element_unwanted_format_list() {
 
     assert_eq!(profile.load_settings().unwrap(), settings);
     let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
-    // Qt writes a one-element list as a QDataStream blob, which the C++ build reads.
-    assert!(
-        saved.contains(r"texturesUnwantedFormats=@Variant(\0\0\0\t\0\0\0\x1\0\0\0\x2\0\0\0U)"),
-        "{saved}"
-    );
+    assert!(saved.contains("texturesUnwantedFormats=85\r\n"), "{saved}");
     assert!(
         saved.contains("maxBsaUncompressedSize=2147483648\r\n"),
         "{saved}"
     );
     assert!(saved.contains("animationFormat=3\r\n"), "{saved}");
+
+    // An empty list writes as an empty scalar and loads back empty.
+    settings.textures_unwanted_formats.clear();
+    profile.save_settings(&settings).unwrap();
+    assert_eq!(profile.load_settings().unwrap(), settings);
+    let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    assert!(saved.contains("texturesUnwantedFormats=\r\n"), "{saved}");
 }
 
 #[test]
@@ -341,6 +388,8 @@ fn saving_options_creates_a_missing_settings_ini() {
         profile.load_options(&Options::default()).unwrap(),
         Options::default()
     );
+    let saved = String::from_utf8(common::read(&profile.settings_ini())).unwrap();
+    assert!(!saved.contains("bBsaProcessContent"), "{saved}");
 }
 
 #[test]

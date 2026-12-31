@@ -72,8 +72,6 @@ pub struct Options {
     pub bsa_merge_incompressible: bool,
     /// `[BSA] bBsaMergeTexture`: Textures go into the main Archive.
     pub bsa_merge_textures: bool,
-    /// `[BSA] bBsaProcessContent`.
-    pub bsa_process_content: bool,
     /// `[BSA] bBsaCreateDummies`.
     pub bsa_create_dummies: bool,
     /// `[BSA] bBsaCompress`.
@@ -125,7 +123,6 @@ impl Default for Options {
             bsa_delete_backup: false,
             bsa_merge_incompressible: true,
             bsa_merge_textures: false,
-            bsa_process_content: false,
             bsa_create_dummies: true,
             bsa_compress: true,
             bsa_delete_source: true,
@@ -172,7 +169,6 @@ impl Options {
             bsa_delete_backup: flag("BSA/bBsaDeleteBackup"),
             bsa_merge_incompressible: flag("BSA/bBsaMergeIncomp"),
             bsa_merge_textures: flag("BSA/bBsaMergeTexture"),
-            bsa_process_content: flag("BSA/bBsaProcessContent"),
             // On unless the file turns it off: without a Dummy Plugin a packed
             // Archive may have no plugin to load it, so Archive creation skips
             // it. A file written before the key existed keeps the default.
@@ -209,7 +205,6 @@ impl Options {
         ini.set("BSA/bBsaDeleteBackup", self.bsa_delete_backup);
         ini.set("BSA/bBsaMergeIncomp", self.bsa_merge_incompressible);
         ini.set("BSA/bBsaMergeTexture", self.bsa_merge_textures);
-        ini.set("BSA/bBsaProcessContent", self.bsa_process_content);
         ini.set("BSA/bBsaCreateDummies", self.bsa_create_dummies);
         ini.set("BSA/bBsaCompress", self.bsa_compress);
         ini.set("BSA/bBsaDeleteSource", self.bsa_delete_source);

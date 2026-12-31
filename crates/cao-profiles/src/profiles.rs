@@ -355,7 +355,9 @@ impl Profile {
     /// - [`ProfileError::Malformed`] for the first line QSettings rejects. This is
     ///   reported before any value error, since the values of a file that cannot be
     ///   read as a whole are not trusted.
-    /// - [`ProfileError::UnsupportedBsaGame`] when `bsaGame` is not 3, 4 or 5.
+    /// - [`ProfileError::UnsupportedValue`] when `bsaGame`, a Mesh Target axis,
+    ///   a Texture Target format, or the maximum Archive size is outside what
+    ///   CAO accepts.
     pub fn load_settings(&self) -> Result<ProfileSettings, ProfileError> {
         let ini = self.load_profile_ini()?;
         if let Some(&error) = ini.format_error() {
@@ -378,8 +380,8 @@ impl Profile {
     ///
     /// # Errors
     /// - [`ProfileError::Unavailable`], [`ProfileError::Ini`],
-    ///   [`ProfileError::Malformed`], [`ProfileError::UnsupportedBsaGame`], or
-    ///   [`ProfileError::UnsupportedValue`] when `profile.ini` cannot be read.
+    ///   [`ProfileError::Malformed`], or [`ProfileError::UnsupportedValue`] when
+    ///   `profile.ini` cannot be read.
     /// - [`ProfileError::AuxiliaryList`] when any of `ignoredMods.txt`,
     ///   `FilesToNotPack.txt`, or `customHeadparts.txt` exists but cannot be
     ///   read.

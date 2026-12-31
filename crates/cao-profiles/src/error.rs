@@ -20,18 +20,9 @@ pub enum ProfileError {
     /// both refuse the Profile rather than lose the line.
     #[error("`{}` cannot be read: {error}", path.display())]
     Malformed { path: PathBuf, error: FormatError },
-    /// `bsaGame` is not 3 (TES5), 4 (SSE) or 5 (FO4). `cao-archive-rules` has
-    /// Archive Rules for those games only, so packing by any other game's rules,
-    /// or by a guessed game, would write Archives that game cannot load; the
-    /// profile is unreadable instead. `value` is the text as written, empty when
-    /// the key is missing.
-    #[error(
-        "`bsaGame={value}` is not a supported game; use 3 (Skyrim LE), 4 (Skyrim SE) or 5 (Fallout 4)"
-    )]
-    UnsupportedBsaGame { value: String },
-    /// A key holds a value CAO does not accept, such as a Mesh Target axis
-    /// outside its closed set (see [`crate::ClosedSet`]), so the Profile is
-    /// unreadable.
+    /// A key holds a value CAO does not accept, such as a `bsaGame`, Mesh Target
+    /// axis, or Texture Target format outside its closed set (see
+    /// [`crate::ClosedSet`]), so the Profile is unreadable.
     ///
     /// `file` is the file's name (`profile.ini`) and `key` its `Section/key`.
     /// `value` is the text as written, `None` when the key is missing.

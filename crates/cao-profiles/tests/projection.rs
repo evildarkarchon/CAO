@@ -443,7 +443,8 @@ fn load_for_run_refuses_missing_malformed_or_unsupported_profile_ini() {
     edit_profile_ini(&bad_game, "bsaGame", "7");
     assert!(matches!(
         bad_game.load_for_run(),
-        Err(ProfileError::UnsupportedBsaGame { value }) if value == "7"
+        Err(ProfileError::UnsupportedValue { key, value, .. })
+            if key == "BSA/bsaGame" && value.as_deref() == Some("7")
     ));
 
     let bad_value_app = copy_of_shipped("load-for-run-bad-value");
@@ -499,7 +500,8 @@ fn load_for_run_reads_profile_ini_then_auxiliary_lists_in_order() {
     // 1. `profile.ini` is read first.
     assert!(matches!(
         fo4.load_for_run(),
-        Err(ProfileError::UnsupportedBsaGame { .. })
+        Err(ProfileError::UnsupportedValue { key, value, .. })
+            if key == "BSA/bsaGame" && value.as_deref() == Some("99")
     ));
 
     // Restore `profile.ini`: 2. `ignoredMods.txt` is read next.
