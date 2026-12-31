@@ -42,6 +42,38 @@ pub struct ArchiveName {
 }
 
 impl ArchiveName {
+    /// Parses `path` as a plugin or Archive name under `rules`, or `None` when
+    /// its extension is neither one of the game's plugin extensions nor its
+    /// Archive extension, or when its file name is missing, a leading-dot name
+    /// (`.esp`, `.bsa`), or not Unicode.
+    ///
+    /// Extensions match ignoring ASCII case, as Windows and the games do: mods
+    /// ship `Foo.ESP` and `Foo.BSA`. [`ArchiveName::ext`] keeps the spelling
+    /// on disk, so [`ArchiveName::full_path`] still names the file that was
+    /// parsed. Plugin extensions are checked first ([`NameKind::Plugin`]),
+    /// then the game's Archive extension ([`NameKind::Archive`]).
+    ///
+    /// Parsing strips trailing digits as a counter, then strips the text after
+    /// the last ` - ` when it matches one of the game's suffixes, then tries
+    /// trailing digits again if no counter was found yet. This never touches
+    /// the filesystem.
+    pub fn parse(path: &Path, rules: &ArchiveRules) -> Option<Self> {
+        let file_name = path.file_name()?.to_str()?;
+        let (stem, ext) = split_file_name(file_name);
+        let kind = if rules
+            .plugin_extensions
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ext))
+        {
+            NameKind::Plugin
+        } else if rules.extension.eq_ignore_ascii_case(ext) {
+            NameKind::Archive
+        } else {
+            return None;
+        };
+        Some(Self::from_parts(path, stem, ext, rules, kind))
+    }
+
     /// Parses `path` as a name of `kind` under `rules`, or `None` when its
     /// extension is not one of the game's, or its file name is missing or not
     /// Unicode.
@@ -69,20 +101,30 @@ impl ArchiveName {
         if !known {
             return None;
         }
+        Some(Self::from_parts(path, stem, ext, rules, kind))
+    }
+
+    fn from_parts(
+        path: &Path,
+        stem: &str,
+        ext: &str,
+        rules: &ArchiveRules,
+        kind: NameKind,
+    ) -> Self {
         let mut name = stem.to_owned();
         let mut counter = eat_digits(&mut name);
         let suffix = eat_suffix(&mut name, rules);
         if counter.is_none() {
             counter = eat_digits(&mut name);
         }
-        Some(Self {
+        Self {
             dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
             name,
             suffix,
             ext: ext.to_owned(),
             counter,
             kind,
-        })
+        }
     }
 
     /// The stem this name renders as: name, then counter, then ` - ` and the

@@ -2,7 +2,9 @@
 
 mod common;
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
 
 use cao_archive_rules::{ArchiveName, ArchiveRules, Game, NameKind, list_archives, list_plugins};
 
@@ -205,4 +207,133 @@ fn listing_skips_directories_and_names_of_other_kinds() {
     assert_eq!(archives.len(), 1);
     assert_eq!(archives[0].full_path(), dir.join("Mod - Textures.bsa"));
     assert_eq!(archives[0].kind, NameKind::Archive);
+}
+
+#[test]
+fn parse_classifies_plugins_and_archives_for_each_game() {
+    let sse = ArchiveRules::get(Game::Sse);
+    let tes5 = ArchiveRules::get(Game::Tes5);
+    let fo4 = ArchiveRules::get(Game::Fo4);
+
+    let plug = ArchiveName::parse(Path::new("C:/Mods/Requiem.esp"), &sse).unwrap();
+    assert_eq!(plug.dir, Path::new("C:/Mods"));
+    assert_eq!(plug.name, "Requiem");
+    assert_eq!(plug.suffix, "");
+    assert_eq!(plug.ext, ".esp");
+    assert_eq!(plug.counter, None);
+    assert_eq!(plug.kind, NameKind::Plugin);
+    assert_eq!(plug.full_path(), Path::new("C:/Mods/Requiem.esp"));
+
+    let esl = ArchiveName::parse(Path::new("C:/Mods/Light.EsL"), &sse).unwrap();
+    assert_eq!(esl.kind, NameKind::Plugin);
+    assert_eq!(esl.ext, ".EsL");
+    assert_eq!(esl.full_path(), Path::new("C:/Mods/Light.EsL"));
+
+    let bsa = ArchiveName::parse(Path::new("C:/Mods/Requiem - Textures02.BSA"), &sse).unwrap();
+    assert_eq!(bsa.dir, Path::new("C:/Mods"));
+    assert_eq!(bsa.name, "Requiem");
+    assert_eq!(bsa.suffix, "Textures");
+    assert_eq!(bsa.ext, ".BSA");
+    assert_eq!(bsa.counter, Some(2));
+    assert_eq!(bsa.kind, NameKind::Archive);
+    assert_eq!(bsa.full_name(), "Requiem2 - Textures");
+    assert_eq!(
+        bsa.full_path(),
+        Path::new("C:/Mods/Requiem2 - Textures.BSA")
+    );
+
+    // TES5 recognizes .esm/.esp/.bsa, not .esl or .ba2.
+    assert_eq!(
+        ArchiveName::parse(Path::new("C:/Mods/Skyrim.ESM"), &tes5).map(|n| (n.kind, n.ext)),
+        Some((NameKind::Plugin, ".ESM".to_owned()))
+    );
+    assert_eq!(
+        ArchiveName::parse(Path::new("C:/Mods/Skyrim.bsa"), &tes5).map(|n| n.kind),
+        Some(NameKind::Archive)
+    );
+    assert!(ArchiveName::parse(Path::new("C:/Mods/Light.esl"), &tes5).is_none());
+    assert!(ArchiveName::parse(Path::new("C:/Mods/Mod.ba2"), &tes5).is_none());
+
+    // FO4 recognizes .esl/.esm/.esp/.ba2, not .bsa.
+    let ba2 = ArchiveName::parse(Path::new("C:/Mods/Mod - Main.BA2"), &fo4).unwrap();
+    assert_eq!(ba2.kind, NameKind::Archive);
+    assert_eq!(ba2.suffix, "Main");
+    assert_eq!(ba2.ext, ".BA2");
+    assert!(ArchiveName::parse(Path::new("C:/Mods/Mod.bsa"), &fo4).is_none());
+
+    // Unrecognized extensions and empty paths return None.
+    assert!(ArchiveName::parse(Path::new("C:/Mods/readme.txt"), &sse).is_none());
+    assert!(ArchiveName::parse(Path::new("C:/Mods/NoExtension"), &sse).is_none());
+    assert!(ArchiveName::parse(Path::new(""), &sse).is_none());
+}
+
+#[test]
+fn parse_rejects_leading_dot_and_dot_directory_names() {
+    let sse = ArchiveRules::get(Game::Sse);
+    let fo4 = ArchiveRules::get(Game::Fo4);
+
+    for path in [
+        ".esp",
+        ".ESP",
+        ".esm",
+        ".esl",
+        ".bsa",
+        ".BSA",
+        "C:/Mods/.esp",
+        "C:/Mods/.ESP",
+        "C:/Mods/.bsa",
+        "C:/Mods/.BSA",
+        ".",
+        "..",
+        "C:/Mods/..",
+    ] {
+        assert!(
+            ArchiveName::parse(Path::new(path), &sse).is_none(),
+            "expected None for `{path}` under SSE"
+        );
+    }
+
+    for path in [".ba2", ".BA2", "C:/Mods/.ba2", "C:/Mods/.esp"] {
+        assert!(
+            ArchiveName::parse(Path::new(path), &fo4).is_none(),
+            "expected None for `{path}` under FO4"
+        );
+    }
+}
+
+#[test]
+fn parse_rejects_non_unicode_file_names() {
+    let sse = ArchiveRules::get(Game::Sse);
+
+    // Unpaired UTF-16 surrogates in the file name, with and without a matching extension.
+    let bad_plugin = OsString::from_wide(&[
+        b'm' as u16,
+        0xD800,
+        b'.' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b'p' as u16,
+    ]);
+    let bad_archive = OsString::from_wide(&[
+        b'm' as u16,
+        0xD800,
+        b'.' as u16,
+        b'b' as u16,
+        b's' as u16,
+        b'a' as u16,
+    ]);
+    let bad_bare = OsString::from_wide(&[b'x' as u16, 0xD800]);
+
+    assert!(ArchiveName::parse(Path::new(&bad_plugin), &sse).is_none());
+    assert!(ArchiveName::parse(&PathBuf::from("C:/Mods").join(&bad_plugin), &sse).is_none());
+    assert!(ArchiveName::parse(&PathBuf::from("C:/Mods").join(&bad_archive), &sse).is_none());
+    assert!(ArchiveName::parse(&PathBuf::from("C:/Mods").join(&bad_bare), &sse).is_none());
+
+    // A non-Unicode parent directory does not stop a valid Unicode file name from parsing.
+    let non_unicode_dir = PathBuf::from("C:/Mods").join(&bad_bare);
+    let parsed = ArchiveName::parse(&non_unicode_dir.join("Valid.esp"), &sse).unwrap();
+    assert_eq!(parsed.dir, non_unicode_dir);
+    assert_eq!(parsed.name, "Valid");
+    assert_eq!(parsed.ext, ".esp");
+    assert_eq!(parsed.kind, NameKind::Plugin);
 }

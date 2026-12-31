@@ -26,6 +26,7 @@
 mod attempt;
 mod planning;
 mod plugins;
+mod scan;
 #[cfg(test)]
 mod tests;
 

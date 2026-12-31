@@ -9,10 +9,10 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use cao_archive_rules::list_archives;
 use cao_winfs::compare_ordinal_ignore_case;
 
 use super::planning::{FinalizationOutput, FinalizationPlan, loading_plugin_names};
+use super::scan::{ModRootScanStop, scan_mod_root};
 use super::{
     ArchiveFinalizationAccount, ArchiveFinalizationFailure, ArchiveFinalizationMutation,
     ArchiveFinalizationMutationKind,
@@ -331,8 +331,15 @@ fn create_missing_dummy_plugins(
     cancelled: &dyn Fn() -> bool,
     account: &mut ArchiveFinalizationAccount,
 ) -> Result<bool, String> {
-    let archives = list_archives(root, &plan.rules).map_err(|error| error.to_string())?;
-    for archive in archives {
+    let inventory = match scan_mod_root(root, &plan.rules, cancelled) {
+        Ok(inventory) => inventory,
+        Err(ModRootScanStop::Cancelled) => {
+            account.cancelled = true;
+            return Ok(false);
+        }
+        Err(ModRootScanStop::Failed(detail)) => return Err(detail),
+    };
+    for archive in inventory.archives {
         if cancelled() {
             account.cancelled = true;
             return Ok(false);

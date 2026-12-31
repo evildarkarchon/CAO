@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use cao_archive_rules::{
     ArchiveData, ArchiveName, ArchiveRules, ArchiveType, MergeSettings, NameKind, PackSource,
-    SplitArchives, list_archives, list_plugins,
+    SplitArchives,
 };
 use cao_winfs::{OrdinalIgnoreCase, canonical, is_reparse_point};
 
@@ -15,6 +15,7 @@ use super::ArchiveFinalizationChoices;
 use super::plugins::{
     LoadingPluginStrength, existing_entry, find_loading_plugin, has_exact_dummy_bytes,
 };
+use super::scan::{ModRootScanStop, scan_mod_root};
 use crate::run::staging::has_staging_component;
 
 /// One frozen output and the complete source set its atomic attempt consumes.
@@ -191,23 +192,23 @@ pub(super) fn plan_finalization(
         let root = canonical(input_root).map_err(|error| failed(&error))?;
         let mut outputs = Vec::new();
         let mut unloadable = Vec::new();
-        let mut dummy_capacity = 0u64;
-        if create_dummies {
-            // Existing Archives can also need plugins in the final pass, even
-            // with no new outputs. Count each, without assuming plugin reuse.
-            check()?;
-            let existing = list_archives(&root, rules).map_err(|error| failed(&error))?;
-            dummy_capacity = (existing.len() as u64).saturating_mul(dummy_len);
-        }
-
-        check()?;
-        let case_twins = case_twins(&root, rules).map_err(|error| failed(&error))?;
-        let listed = list_plugins(&root, rules).map_err(|error| failed(&error))?;
+        let inventory = scan_mod_root(&root, rules, cancelled).map_err(|stop| match stop {
+            ModRootScanStop::Cancelled => PlanningStop::Cancelled,
+            ModRootScanStop::Failed(detail) => PlanningStop::Failed(detail),
+        })?;
+        // Existing Archives can also need plugins in the final pass, even
+        // with no new outputs. Count each, without assuming plugin reuse.
+        let dummy_capacity = if create_dummies {
+            (inventory.archives.len() as u64).saturating_mul(dummy_len)
+        } else {
+            0
+        };
+        let case_twins = inventory.case_twins;
         // Ignore only proven Dummy Plugin names while naming outputs; the
         // files themselves are never removed, so they keep loading the
         // Archives earlier runs packed.
-        let mut plugins = Vec::with_capacity(listed.len());
-        for plugin in listed {
+        let mut plugins = Vec::with_capacity(inventory.plugins.len());
+        for plugin in inventory.plugins {
             check()?;
             if !has_exact_dummy_bytes(&plugin.full_path(), rules.dummy_plugin) {
                 plugins.push(plugin);
@@ -556,54 +557,6 @@ pub(super) fn estimate_packed_capacity(
         estimate = estimate.saturating_add(size.saturating_mul(2).saturating_add(overhead));
     }
     Ok(estimate)
-}
-
-/// The groups of plugin and Archive file names directly in `root` that differ
-/// only in case, as `rules` recognise them: each group's names as on disk,
-/// in ordinal order, and the groups ordered by their first name. Empty on any
-/// case-insensitive directory, which cannot hold two such names.
-///
-/// The names are read from the directory itself rather than from parsed
-/// [`ArchiveName`]s, which re-render a counter and drop its leading zeros, so
-/// two different files never look alike.
-///
-/// # Errors
-/// `root` cannot be listed.
-fn case_twins(root: &Path, rules: &ArchiveRules) -> std::io::Result<Vec<Vec<String>>> {
-    let recognised = |name: &str| {
-        let extension = name.rfind('.').map_or("", |dot| &name[dot..]);
-        rules.extension.eq_ignore_ascii_case(extension)
-            || rules
-                .plugin_extensions
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(extension))
-    };
-    let mut groups: BTreeMap<OrdinalIgnoreCase<String>, Vec<String>> = BTreeMap::new();
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        // A directory is never a plugin or Archive, whatever its name.
-        if entry.file_type()?.is_dir() {
-            continue;
-        }
-        // A name that is not Unicode is no plugin or Archive name.
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if recognised(&name) {
-            groups
-                .entry(OrdinalIgnoreCase(name.clone()))
-                .or_default()
-                .push(name);
-        }
-    }
-    Ok(groups
-        .into_values()
-        .filter(|names| names.len() > 1)
-        .map(|mut names| {
-            names.sort();
-            names
-        })
-        .collect())
 }
 
 /// `groups` as one line for the log and the warning: each group's names
