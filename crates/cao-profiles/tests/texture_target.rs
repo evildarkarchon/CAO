@@ -6,6 +6,8 @@ mod common;
 
 use cao_profiles::{ClosedSet, Profile, ProfileError, Profiles, TextureFormat, UnwantedFormat};
 
+use common::profile_ini;
+
 /// A copy of the shipped SSE Profile in a fresh app directory named `name`.
 fn sse_copy(name: &str) -> Profile {
     Profiles::new(&common::copy_of_shipped(name)).open("SSE")
@@ -14,7 +16,7 @@ fn sse_copy(name: &str) -> Profile {
 /// Replaces the line starting `key=` in `profile`'s `profile.ini` with `line`, or
 /// drops it when `line` is empty, keeping every other byte.
 fn replace_line(profile: &Profile, key: &str, line: &str) {
-    let text = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let text = String::from_utf8(common::read(&profile_ini(profile))).unwrap();
     let prefix = format!("{key}=");
     assert!(
         text.lines().any(|existing| existing.starts_with(&prefix)),
@@ -32,12 +34,12 @@ fn replace_line(profile: &Profile, key: &str, line: &str) {
             }
         })
         .collect();
-    std::fs::write(profile.profile_ini(), replaced.join("\r\n")).unwrap();
+    std::fs::write(profile_ini(profile), replaced.join("\r\n")).unwrap();
 }
 
 /// The line `profile.ini` holds for `key`, such as `texturesFormat=98`.
 fn saved_line(profile: &Profile, key: &str) -> String {
-    let text = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let text = String::from_utf8(common::read(&profile_ini(profile))).unwrap();
     let prefix = format!("{key}=");
     text.lines()
         .find(|line| line.starts_with(&prefix))

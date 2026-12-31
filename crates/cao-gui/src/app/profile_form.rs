@@ -857,8 +857,8 @@ fn tab_enabled(tab: Tab, admission: &Admission, settings_read: bool) -> bool {
 }
 
 /// Reads the options model back from the window, over `current`: the options
-/// last loaded, which keep fields the window does not show (`bBsaProcessContent`,
-/// and the Mesh level when no level radio is checked).
+/// last loaded, which keep fields the window does not show (such as the Mesh
+/// level when no level radio is checked).
 ///
 /// The user's choices are read as the controls hold them. Neither a Dry Run,
 /// Several Mods, nor a missing Profile Capability changes what is saved.

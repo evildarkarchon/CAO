@@ -1,20 +1,19 @@
-//! The writing half of Qt 5.15's QSettings IniFormat (`qsettings.cpp`), unchanged
-//! from Qt, so CAO keeps writing the format its shipped profiles and users'
-//! existing settings files are in.
+//! QSettings-compatible INI serializer.
 //!
-//! Output is pure ASCII: anything else is `\x`- or `%`-escaped, as Qt writes when no
-//! INI codec is set.
+//! Output is pure ASCII with CRLF line endings: control characters and non-ASCII
+//! code units are `\x`- or `%`-escaped so written files stay in the same format as
+//! shipped profiles and existing users' INI files while preserving unknown keys.
 
 use super::value::Value;
 use super::{Entry, IniFile};
 
-/// Port of `writeIniFile`. Root keys go under `[General]` and a real `General` group
-/// under `[%General]`. Sections keep the order their first key had and keys their
-/// own order, so keys read from a file stay where they were and new ones are
-/// appended. Lines end in CRLF, with a blank line between sections.
+/// Serializes `ini` into QSettings-format INI bytes. Root keys go under `[General]`
+/// and a real `General` group under `[%General]`. Sections keep the order their
+/// first key had and keys their own order, so keys read from a file stay where they
+/// were and new ones are appended. Lines end in CRLF, with a blank line between
+/// sections.
 pub(super) fn serialize(ini: &IniFile) -> Vec<u8> {
-    // Sections in order of first appearance, keyed by their exact spelling as Qt's
-    // QMap<QString, …> is.
+    // Sections in order of first appearance, grouped by exact section spelling.
     let mut sections: Vec<(&str, Vec<&Entry>)> = Vec::new();
     for entry in &ini.entries {
         let section = entry.key.split_once('/').map_or("", |(section, _)| section);
@@ -84,8 +83,8 @@ fn write_value(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-/// Port of `variantToString` for a scalar. A string starting with `@` gains a second
-/// `@`, and one holding NUL is written as `@String(…)`.
+/// Converts a scalar value to its pre-escaped text. A string starting with `@`
+/// gains a second `@`, and one holding NUL is wrapped in `@String(…)`.
 fn variant_to_string(value: &Value) -> String {
     match value {
         Value::Invalid => "@Invalid()".to_owned(),
@@ -93,14 +92,13 @@ fn variant_to_string(value: &Value) -> String {
         Value::String(text) if text.starts_with('@') => format!("@{text}"),
         Value::String(text) => text.clone(),
         Value::Encoded(raw) => raw.clone(),
-        // Lists hold scalars only; Qt would write a nested list as a QDataStream blob,
-        // which nothing in CAO produces.
+        // Lists hold scalars only; nested lists are never produced.
         Value::List(_) => "@Invalid()".to_owned(),
     }
 }
 
-/// Port of `iniEscapedKey`: `[A-Za-z0-9_.-]` as is, `/` as `\`, other units up to
-/// 0xFF as `%XX` and the rest as `%UXXXX`, uppercase hex.
+/// Escapes a section or key name: `[A-Za-z0-9_.-]` as is, `/` as `\`, other units
+/// up to 0xFF as `%XX` and the rest as `%UXXXX`, uppercase hex.
 fn escape_key(key: &str, out: &mut Vec<u8>) {
     for unit in key.encode_utf16() {
         match unit {
@@ -116,11 +114,11 @@ fn escape_key(key: &str, out: &mut Vec<u8>) {
     }
 }
 
-/// Port of `iniEscapedString` with no codec.
+/// Escapes a scalar value as ASCII.
 ///
 /// Control characters get named escapes or `\x`, and so does every UTF-16 unit at or
 /// above 0x7F (lowercase hex, unpadded). After `\x…` or `\0`, a following hex-digit
-/// character is hex-escaped too, so Qt's greedy reader stops in the right place. The
+/// character is hex-escaped too, so the greedy reader stops in the right place. The
 /// value is quoted when it holds `;`, `,` or `=`, or starts or ends with a space.
 fn escape_string(text: &str, out: &mut Vec<u8>) {
     let start = out.len();

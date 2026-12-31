@@ -15,15 +15,15 @@ use crate::ini::IniFile;
 use crate::options::Options;
 use crate::settings::ProfileSettings;
 
-/// The profile C++ CAO falls back to: for a remembered or requested profile that does
+/// The default fallback profile for a remembered or requested profile that does
 /// not exist, and for auxiliary files a profile does not have.
-pub const DEFAULT_PROFILE: &str = "SSE";
+const DEFAULT_PROFILE: &str = "SSE";
 
 /// The `profiles/` directory of one CAO install.
 ///
 /// Every path resolves against the app directory given to [`Profiles::new`], never
-/// against the working directory (deviation 1: C++ CAO opened `profiles/` relative to
-/// the working directory, so a shortcut with another start-in folder lost them).
+/// against the working directory, so launching from another working directory still
+/// finds the install's profiles.
 #[derive(Debug, Clone)]
 pub struct Profiles {
     root: PathBuf,
@@ -45,15 +45,15 @@ impl Profiles {
     }
 
     /// The names of every profile: each subdirectory of `profiles/` that holds a
-    /// `profile.ini`, sorted by name ignoring case, as `QDir::entryList` sorts them.
-    /// A missing or unreadable `profiles/` has no profiles, as in C++.
+    /// `profile.ini`, sorted by name ignoring case. A missing or unreadable
+    /// `profiles/` has no profiles.
     pub fn list(&self) -> Vec<String> {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return Vec::new();
         };
-        // An entry that cannot be read is skipped, as `QDir::entryList` skips it. So is
-        // a name that is not valid Unicode (an unpaired surrogate), which no profile
-        // name CAO writes or matches can be.
+        // Entries that cannot be read or whose names are not valid Unicode (an
+        // unpaired surrogate) are skipped, since no profile name CAO writes or
+        // matches can be one.
         let mut names: Vec<String> = entries
             .filter_map(Result::ok)
             .filter(|entry| entry.path().is_dir() && entry.path().join("profile.ini").exists())
@@ -63,14 +63,13 @@ impl Profiles {
         names
     }
 
-    /// Whether `name` is a profile. The match is exact, as C++'s `QStringList::contains`
-    /// is, so `sse` is not the `SSE` profile.
+    /// Whether `name` is a profile. The match is exact (case-sensitive), so `sse` is
+    /// not the `SSE` profile.
     pub fn exists(&self, name: &str) -> bool {
         !name.is_empty() && self.list().iter().any(|profile| profile == name)
     }
 
-    /// `name` when it is a profile, otherwise [`DEFAULT_PROFILE`], as C++'s
-    /// `Profiles::loadProfile` resolves a remembered or requested profile.
+    /// `name` when it is a profile, otherwise `"SSE"`.
     pub fn resolve(&self, name: &str) -> String {
         if self.exists(name) {
             name
@@ -81,15 +80,15 @@ impl Profiles {
     }
 
     /// The path of `common.ini`.
-    pub fn common_ini(&self) -> PathBuf {
+    fn common_ini(&self) -> PathBuf {
         self.root.join("common.ini")
     }
 
     /// Loads `common.ini` into the common settings model. A missing file reads as
-    /// empty, as in QSettings.
+    /// empty.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file exists but cannot be read.
+    /// [`ProfileError::Read`] when the file exists but cannot be read.
     pub fn load_common(&self) -> Result<CommonSettings, ProfileError> {
         Ok(CommonSettings::read(&IniFile::load(&self.common_ini())?))
     }
@@ -98,8 +97,8 @@ impl Profiles {
     /// know, as [`Profile::save_options`] does.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file cannot be read or written. On error the
-    /// file is unchanged.
+    /// [`ProfileError::Read`] or [`ProfileError::Write`] when the file cannot be
+    /// read or written. On error the file is unchanged.
     pub fn save_common(&self, settings: &CommonSettings) -> Result<(), ProfileError> {
         update(&self.common_ini(), |ini| settings.write(ini))
     }
@@ -144,14 +143,14 @@ impl Profiles {
     }
 
     /// Creates the profile `name` as a copy of `base`, or of `profiles/SSE` when `base`
-    /// is not a profile, as C++'s `Profiles::create` does. Every file is copied,
-    /// subdirectories included, and then `isBase` is removed so the new profile is
-    /// editable. Dead data such as `customLandscape.txt` is copied unchanged.
+    /// is not a profile. Every file is copied, subdirectories included, and then
+    /// `isBase` is removed so the new profile is editable. Unrecognized files in the
+    /// base profile are copied unchanged.
     ///
     /// `name` is checked first ([`Profiles::check_new_name`]), and the profile's
     /// directory must not exist: it is created by this call, so `isBase` is only ever
-    /// removed from a copy, never from the profile a name collided with. Unlike
-    /// C++, a file that fails to copy is reported instead of skipped.
+    /// removed from a copy, never from the profile a name collided with. Any file that
+    /// fails to copy is reported as an error rather than skipped.
     ///
     /// # Errors
     /// [`ProfileError::InvalidName`] when `name` is refused, including when its
@@ -292,26 +291,24 @@ impl Profile {
     }
 
     /// The path of `profile.ini`.
-    pub fn profile_ini(&self) -> PathBuf {
+    fn profile_ini(&self) -> PathBuf {
         self.directory.join("profile.ini")
     }
 
     /// The path of `settings.ini`.
-    pub fn settings_ini(&self) -> PathBuf {
+    fn settings_ini(&self) -> PathBuf {
         self.directory.join("settings.ini")
     }
 
     /// Loads `settings.ini` into the options model over `current`, the options in use
-    /// before this profile was selected, as C++'s GUI reloads its one live
-    /// `OptionsCAO` on every profile switch. Pass [`Options::default`] for the first
-    /// load.
+    /// before this profile was selected. Pass [`Options::default`] for the first load.
     ///
     /// When the file does not exist, `current` is returned unchanged; otherwise
-    /// [`Options::read`] replaces it, keeping only `current`'s folder when the file's
+    /// loading the file replaces it, keeping only `current`'s folder when the file's
     /// `userPath` is empty.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file exists but cannot be read.
+    /// [`ProfileError::Read`] when the file exists but cannot be read.
     pub fn load_options(&self, current: &Options) -> Result<Options, ProfileError> {
         let path = self.settings_ini();
         if !path.exists() {
@@ -325,8 +322,8 @@ impl Profile {
     /// a missing file is created.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file cannot be read or written. On error the
-    /// file is unchanged.
+    /// [`ProfileError::Read`] or [`ProfileError::Write`] when the file cannot be
+    /// read or written. On error the file is unchanged.
     pub fn save_options(&self, options: &Options) -> Result<(), ProfileError> {
         update(&self.settings_ini(), |ini| options.write(ini))
     }
@@ -335,8 +332,8 @@ impl Profile {
     /// [`Profile::save_options`] does.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file cannot be read or written. On error the
-    /// file is unchanged.
+    /// [`ProfileError::Read`] or [`ProfileError::Write`] when the file cannot be
+    /// read or written. On error the file is unchanged.
     pub fn save_settings(&self, settings: &ProfileSettings) -> Result<(), ProfileError> {
         update(&self.profile_ini(), |ini| settings.write(ini))
     }
@@ -345,23 +342,26 @@ impl Profile {
     /// `profile.ini`: the GUI and Preparing both use it, so a Profile the run would
     /// refuse is reported when it is selected.
     ///
-    /// A line QSettings rejects makes the Profile unreadable. It is not skipped,
-    /// because [`Profile::save_settings`] rewrites the file from its parsed entries
-    /// and would silently delete the line.
+    /// A malformed INI line makes the Profile unreadable. It is not skipped, because
+    /// [`Profile::save_settings`] rewrites the file from its parsed entries and would
+    /// silently delete the line.
     ///
     /// # Errors
     /// - [`ProfileError::Unavailable`] when `profile.ini` does not exist.
-    /// - [`ProfileError::Ini`] when it exists but cannot be read.
-    /// - [`ProfileError::Malformed`] for the first line QSettings rejects. This is
+    /// - [`ProfileError::Read`] when it exists but cannot be read.
+    /// - [`ProfileError::Malformed`] for the first malformed INI line. This is
     ///   reported before any value error, since the values of a file that cannot be
     ///   read as a whole are not trusted.
-    /// - [`ProfileError::UnsupportedBsaGame`] when `bsaGame` is not 3, 4 or 5.
+    /// - [`ProfileError::UnsupportedValue`] when `bsaGame`, a Mesh Target axis,
+    ///   a Texture Target format, or the maximum Archive size is outside what
+    ///   CAO accepts.
     pub fn load_settings(&self) -> Result<ProfileSettings, ProfileError> {
         let ini = self.load_profile_ini()?;
         if let Some(&error) = ini.format_error() {
             return Err(ProfileError::Malformed {
                 path: self.profile_ini(),
-                error,
+                line: error.line,
+                reason: error.kind.reason(),
             });
         }
         ProfileSettings::read(&ini)
@@ -377,9 +377,9 @@ impl Profile {
     /// and Asset backends all see the same Profile facts.
     ///
     /// # Errors
-    /// - [`ProfileError::Unavailable`], [`ProfileError::Ini`],
-    ///   [`ProfileError::Malformed`], [`ProfileError::UnsupportedBsaGame`], or
-    ///   [`ProfileError::UnsupportedValue`] when `profile.ini` cannot be read.
+    /// - [`ProfileError::Unavailable`], [`ProfileError::Read`],
+    ///   [`ProfileError::Malformed`], or [`ProfileError::UnsupportedValue`] when
+    ///   `profile.ini` cannot be read.
     /// - [`ProfileError::AuxiliaryList`] when any of `ignoredMods.txt`,
     ///   `FilesToNotPack.txt`, or `customHeadparts.txt` exists but cannot be
     ///   read.
@@ -475,8 +475,7 @@ fn unusable_name(name: &str) -> Option<&'static str> {
 }
 
 /// Copies every file under `from` to the same relative path under `to`, keeping any
-/// file already at the destination, as C++'s `FilesystemOperations::copyDir` with
-/// `overwriteExisting = false` does. As there, a directory is created only to hold a
+/// file already at the destination. Directories are created only to hold a copied
 /// file, so empty directories are not copied.
 fn copy_missing(from: &Path, to: &Path) -> Result<(), ProfileError> {
     let create_error = |path: &Path| {
@@ -498,8 +497,7 @@ fn copy_missing(from: &Path, to: &Path) -> Result<(), ProfileError> {
 }
 
 /// Reads the INI file at `path`, applies `change` and rewrites the file atomically.
-/// Re-reading first is what QSettings' sync does: whatever else is in the file, such
-/// as dead keys (deviation 10) or a key a newer CAO added, survives.
+/// Re-reading first preserves any unknown or extra keys already in the file.
 fn update(path: &Path, change: impl FnOnce(&mut IniFile)) -> Result<(), ProfileError> {
     let mut ini = IniFile::load(path)?;
     change(&mut ini);

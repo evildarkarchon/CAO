@@ -72,8 +72,6 @@ pub struct Options {
     pub bsa_merge_incompressible: bool,
     /// `[BSA] bBsaMergeTexture`: Textures go into the main Archive.
     pub bsa_merge_textures: bool,
-    /// `[BSA] bBsaProcessContent`.
-    pub bsa_process_content: bool,
     /// `[BSA] bBsaCreateDummies`.
     pub bsa_create_dummies: bool,
     /// `[BSA] bBsaCompress`.
@@ -125,7 +123,6 @@ impl Default for Options {
             bsa_delete_backup: false,
             bsa_merge_incompressible: true,
             bsa_merge_textures: false,
-            bsa_process_content: false,
             bsa_create_dummies: true,
             bsa_compress: true,
             bsa_delete_source: true,
@@ -154,10 +151,10 @@ impl Options {
     /// folder follows the user between profiles: every shipped `settings.ini`
     /// has `userPath=`. When the file does not exist, all of `current` is
     /// kept instead; see [`crate::Profile::load_options`].
-    pub fn read(ini: &IniFile, current: &Self) -> Self {
+    pub(crate) fn read(ini: &IniFile, current: &Self) -> Self {
         let flag = |key| ini.value(key).to_bool();
         let number = |key| ini.value(key).to_u32();
-        let user_path = ini.value("userPath").to_qstring();
+        let user_path = ini.value("userPath").to_text();
         Self {
             dry_run: flag("bDryRun"),
             debug_log: flag("bDebugLog"),
@@ -172,7 +169,6 @@ impl Options {
             bsa_delete_backup: flag("BSA/bBsaDeleteBackup"),
             bsa_merge_incompressible: flag("BSA/bBsaMergeIncomp"),
             bsa_merge_textures: flag("BSA/bBsaMergeTexture"),
-            bsa_process_content: flag("BSA/bBsaProcessContent"),
             // On unless the file turns it off: without a Dummy Plugin a packed
             // Archive may have no plugin to load it, so Archive creation skips
             // it. A file written before the key existed keeps the default.
@@ -198,7 +194,7 @@ impl Options {
     /// Writes the model into `settings.ini`. Keys already in `ini` keep their
     /// place; missing keys are appended in the order below. Keys the model
     /// does not hold are left alone.
-    pub fn write(&self, ini: &mut IniFile) {
+    pub(crate) fn write(&self, ini: &mut IniFile) {
         ini.set("bDryRun", self.dry_run);
         ini.set("bDebugLog", self.debug_log);
         ini.set("mode", self.mode.number());
@@ -209,7 +205,6 @@ impl Options {
         ini.set("BSA/bBsaDeleteBackup", self.bsa_delete_backup);
         ini.set("BSA/bBsaMergeIncomp", self.bsa_merge_incompressible);
         ini.set("BSA/bBsaMergeTexture", self.bsa_merge_textures);
-        ini.set("BSA/bBsaProcessContent", self.bsa_process_content);
         ini.set("BSA/bBsaCreateDummies", self.bsa_create_dummies);
         ini.set("BSA/bBsaCompress", self.bsa_compress);
         ini.set("BSA/bBsaDeleteSource", self.bsa_delete_source);

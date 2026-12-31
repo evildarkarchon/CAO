@@ -3,35 +3,40 @@
 use std::io;
 use std::path::PathBuf;
 
-use crate::ini::{FormatError, IniError, Value};
+use crate::ini::{IniError, Value};
 
 /// Why a profile could not be loaded, saved or created.
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
-    /// The profile has no `profile.ini`, so it is not a profile (C++: "Selected
-    /// profile is unavailable").
+    /// The profile has no `profile.ini`, so it is not a profile.
     #[error("the profile has no `{}`", path.display())]
     Unavailable { path: PathBuf },
-    /// An INI file exists but could not be read, or could not be written.
-    #[error(transparent)]
-    Ini(#[from] IniError),
-    /// `profile.ini` has a line QSettings rejects, which a save would drop.
+    /// An INI file exists but could not be read.
+    #[error("cannot read `{}`: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// An INI file could not be written or replaced. The old file is unchanged.
+    #[error("cannot write `{}`: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// `profile.ini` has a malformed INI line that a save would drop.
     /// [`crate::Profile::load_settings`] reports this, so the GUI and Preparing
     /// both refuse the Profile rather than lose the line.
-    #[error("`{}` cannot be read: {error}", path.display())]
-    Malformed { path: PathBuf, error: FormatError },
-    /// `bsaGame` is not 3 (TES5), 4 (SSE) or 5 (FO4). `cao-archive-rules` has
-    /// Archive Rules for those games only, so packing by any other game's rules,
-    /// or by a guessed game, would write Archives that game cannot load; the
-    /// profile is unreadable instead. `value` is the text as written, empty when
-    /// the key is missing.
-    #[error(
-        "`bsaGame={value}` is not a supported game; use 3 (Skyrim LE), 4 (Skyrim SE) or 5 (Fallout 4)"
-    )]
-    UnsupportedBsaGame { value: String },
-    /// A key holds a value CAO does not accept, such as a Mesh Target axis
-    /// outside its closed set (see [`crate::ClosedSet`]), so the Profile is
-    /// unreadable.
+    #[error("`{}` cannot be read: line {line} {reason}", path.display())]
+    Malformed {
+        path: PathBuf,
+        line: usize,
+        reason: &'static str,
+    },
+    /// A key holds a value CAO does not accept, such as a `bsaGame`, Mesh Target
+    /// axis, or Texture Target format outside its closed set (see
+    /// [`crate::ClosedSet`]), so the Profile is unreadable.
     ///
     /// `file` is the file's name (`profile.ini`) and `key` its `Section/key`.
     /// `value` is the text as written, `None` when the key is missing.
@@ -69,6 +74,15 @@ pub enum ProfileError {
         #[source]
         source: io::Error,
     },
+}
+
+impl From<IniError> for ProfileError {
+    fn from(error: IniError) -> Self {
+        match error {
+            IniError::Read { path, source } => Self::Read { path, source },
+            IniError::Write { path, source } => Self::Write { path, source },
+        }
+    }
 }
 
 impl ProfileError {

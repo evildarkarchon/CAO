@@ -1,9 +1,9 @@
 //! Profiles and settings for Cathedral Assets Optimizer.
 //!
-//! Existing `profiles/` INI files load unchanged:
-//! - [`ini`] is the QSettings-compatible INI reader and writer (#481).
+//! Existing users' QSettings `profiles/` INI files load unchanged and unknown
+//! keys survive saves:
 //! - [`Profiles`] finds the profiles under an app directory and creates new ones from
-//!   a base; [`Profile`] loads and saves one profile's files (#482).
+//!   a base; [`Profile`] loads and saves one profile's files.
 //! - The models represent the three INI layers: [`CommonSettings`] (`common.ini`,
 //!   which selects the profile), [`Options`] (a profile's `settings.ini`) and
 //!   [`ProfileSettings`] (its `profile.ini`). The auxiliary text files fall back to
@@ -25,7 +25,7 @@ mod auxiliary;
 mod closed;
 mod common;
 mod error;
-pub mod ini;
+mod ini;
 mod mesh;
 mod options;
 mod profiles;
@@ -37,10 +37,9 @@ pub use archive_size::ArchiveSize;
 pub use closed::ClosedSet;
 pub use common::CommonSettings;
 pub use error::ProfileError;
-pub use ini::{FormatError, FormatErrorKind, IniError, IniFile, Value};
 pub use mesh::{MeshFileVersion, MeshStreamVersion, MeshUserVersion};
 pub use options::{OptimizationMode, Options};
-pub use profiles::{DEFAULT_PROFILE, PreparedProfile, Profile, Profiles};
+pub use profiles::{PreparedProfile, Profile, Profiles};
 pub use run_request::{RunRequestError, WorkGroup};
 pub use settings::ProfileSettings;
 pub use texture::{TextureFormat, UnwantedFormat};

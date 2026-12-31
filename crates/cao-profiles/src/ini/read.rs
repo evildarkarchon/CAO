@@ -1,8 +1,8 @@
-//! The reading half of Qt 5.15's QSettings IniFormat (`qsettings.cpp`).
+//! QSettings-compatible INI parser.
 //!
-//! Each function ports the Qt routine it names, over bytes, so that hand-edited files
-//! read the way Qt reads them. The recorded deviations (#476, items 13 and 14) are
-//! marked where they enter.
+//! Reads existing users' QSettings INI files unchanged (quoting, escapes,
+//! line continuations, multi-line quoted values, and `@`-encoded values) while
+//! also accepting `#` comments and UTF-8 (with or without a leading BOM).
 
 use super::value::Value;
 use super::{FormatError, FormatErrorKind, IniFile};
@@ -17,14 +17,10 @@ struct Line {
     equals: Option<usize>,
 }
 
-/// Parses a whole file. Port of `readIniFile` and `readIniSection`, done in one pass:
-/// Qt splits the file into sections first and parses each lazily, which gives the
-/// same keys in the same order.
+/// Parses a whole INI file in one pass, keeping keys in file order.
 pub(super) fn parse(data: &[u8]) -> IniFile {
-    // Qt reads Latin-1 unless the file starts with a UTF-8 BOM. Qt 5.15 also leaves
-    // the BOM bytes in its root section, which then reads with FormatError and can
-    // mangle the first key; skipping the BOM avoids both.
-    // Deviation 14: a file without a BOM is UTF-8 when the whole file is valid UTF-8.
+    // A leading UTF-8 BOM is skipped and selects UTF-8. Without a BOM, valid
+    // whole-file UTF-8 decodes as UTF-8, falling back to Latin-1 for legacy files.
     let (mut pos, utf8) = match data.strip_prefix(UTF8_BOM) {
         Some(_) => (UTF8_BOM.len(), true),
         None => (0, std::str::from_utf8(data).is_ok()),
@@ -33,7 +29,7 @@ pub(super) fn parse(data: &[u8]) -> IniFile {
     let mut ini = IniFile::new();
     // The current section as a key prefix: "" for [General], else "Name/".
     let mut prefix = String::new();
-    // Qt merges sections that differ only in case under the first spelling it saw.
+    // Sections differing only in case merge under the first spelling seen.
     let mut section_spellings: Vec<String> = Vec::new();
 
     while let Some(line) = read_line(data, &mut pos) {
@@ -90,12 +86,12 @@ pub(super) fn parse(data: &[u8]) -> IniFile {
     ini
 }
 
-/// `charTraits` Space: tab, LF, CR and space.
+/// Whitespace bytes skipped between lines and after comments.
 fn is_space(byte: u8) -> bool {
     matches!(byte, b'\t' | b'\n' | b'\r' | b' ')
 }
 
-/// `charTraits` Special: the bytes [`read_line`] stops on.
+/// Structural bytes that [`read_line`] stops on.
 fn is_special(byte: u8) -> bool {
     matches!(byte, b'\n' | b'\r' | b'"' | b';' | b'=' | b'\\')
 }
@@ -110,13 +106,13 @@ fn skip_comment(data: &[u8], i: &mut usize) {
     }
 }
 
-/// Port of `readIniLine`: finds the next logical line from `*pos` and moves `*pos`
-/// past it. Returns `None` at the end of the data.
+/// Finds the next logical line from `*pos` and moves `*pos` past it. Returns
+/// `None` at the end of the data.
 ///
 /// A line ends at CR or LF outside double quotes, so a quoted value can span physical
 /// lines, and `\` escapes the next byte (backslash-newline continues a line). A `;`
 /// starts a comment at the start of a line and ends the line anywhere else outside
-/// quotes.
+/// quotes; `#` starts a comment at the start of a line.
 fn read_line(data: &[u8], pos: &mut usize) -> Option<Line> {
     let len = data.len();
     let mut in_quotes = false;
@@ -129,8 +125,8 @@ fn read_line(data: &[u8], pos: &mut usize) -> Option<Line> {
 
     let mut i = start;
     'line: while i < len {
-        // Deviation 13: a `#` at the start of a line is a comment, like `;`. Handling
-        // it here, before quotes and escapes, keeps a `"` or `;` in it from leaking.
+        // A `#` at the start of a line is a comment, like `;`. Handling it here,
+        // before quotes and escapes, keeps a `"` or `;` inside it from leaking.
         if i == start && data[i] == b'#' {
             skip_comment(data, &mut i);
             start = i;
@@ -198,9 +194,9 @@ fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&byte| char::from(byte)).collect()
 }
 
-/// Port of `iniUnescapedKey`. Keys are always Latin-1, even in a UTF-8 file: `\`
-/// becomes `/`, `%XX` a Latin-1 char and `%UXXXX` a UTF-16 unit. A malformed `%`
-/// escape is kept as a literal `%`.
+/// Unescapes a QSettings INI key or section name. Keys are always Latin-1, even in
+/// a UTF-8 file: `\` becomes `/`, `%XX` a Latin-1 char and `%UXXXX` a UTF-16 unit.
+/// A malformed `%` escape is kept as a literal `%`.
 fn unescape_key(key: &[u8]) -> String {
     let mut units: Vec<u16> = Vec::with_capacity(key.len());
     let mut i = 0;
@@ -262,23 +258,21 @@ fn simple_escape(ch: u8) -> Option<u16> {
     }))
 }
 
-/// Removes trailing spaces and tabs from `text`, but not below `limit`
-/// (`iniChopTrailingSpaces`).
+/// Removes trailing spaces and tabs from `text`, but not below `limit`.
 fn chop_trailing_spaces(text: &mut Vec<u16>, limit: usize) {
     while text.len() > limit && matches!(text.last(), Some(&0x20 | &0x09)) {
         text.pop();
     }
 }
 
-/// Port of `iniUnescapedStringList`, a goto state machine in Qt. `'normal` is Qt's
-/// `StNormal` (it resets the trailing-space chop limit), `skip_spaces` its
-/// `StSkipSpaces`, and `break 'end` its `goto end`, which skips the final chop.
+/// Unescapes a QSettings INI value (or comma-separated list of values).
 ///
-/// Leading spaces and tabs are skipped; trailing ones are chopped unless quoted.
-/// `"` toggles quoting and is removed, and the spaces after a closing quote are
-/// skipped. An unquoted `,` makes the value a list. `\x` and octal escapes are greedy
-/// and accumulate into one 16-bit unit; any escape Qt does not know is dropped with
-/// its backslash.
+/// Leading spaces and tabs are skipped; trailing ones are chopped unless quoted or
+/// protected by an escape (`'normal` resets `chop_limit`, `skip_spaces` skips
+/// leading whitespace, and `break 'end` skips the final chop). `"` toggles quoting
+/// and is removed, and spaces after a closing quote are skipped. An unquoted `,`
+/// splits into a list. `\x` and octal escapes are greedy and accumulate into one
+/// 16-bit unit; any unrecognized escape is dropped with its backslash.
 fn unescape_value(s: &[u8], utf8: bool) -> Unescaped {
     let to = s.len();
     let mut is_list = false;
@@ -331,7 +325,7 @@ fn unescape_value(s: &[u8], utf8: bool) -> Unescaped {
                             None
                         };
                         if let Some((mut escaped, radix)) = greedy {
-                            // Accumulates into a 16-bit unit, as Qt's char16_t does.
+                            // Accumulates into a 16-bit UTF-16 code unit.
                             loop {
                                 let digit = s.get(i).and_then(|&b| char::from(b).to_digit(radix));
                                 match digit {
@@ -403,11 +397,12 @@ fn unescape_value(s: &[u8], utf8: bool) -> Unescaped {
     }
 }
 
-/// Port of `stringToVariant` for the forms CAO can meet.
+/// Decodes a scalar's `@`-prefix conventions from QSettings INI files.
 ///
-/// `@Invalid()` is [`Value::Invalid`] and `@@x` is the string `@x`. Qt's other
-/// encodings ending in `)` are kept verbatim as [`Value::Encoded`]. Anything else,
-/// including an unknown `@Foo(…)`, is a string, which Qt writes back as `@@Foo(…)`.
+/// `@Invalid()` is [`Value::Invalid`] and `@@x` is the string `@x`. Recognized
+/// QSettings encodings ending in `)` are kept verbatim as [`Value::Encoded`] so
+/// unknown keys survive saves unchanged. Anything else, including an unknown
+/// `@Foo(…)`, is a plain string (which serializes back as `@@Foo(…)`).
 fn string_to_value(text: String) -> Value {
     if text.starts_with('@') {
         if text.ends_with(')') {
@@ -434,9 +429,7 @@ fn string_to_value(text: String) -> Value {
     Value::String(text)
 }
 
-/// Port of `stringListToVariantList`: each element goes through
-/// [`string_to_value`]. In Qt only a list with a single-`@` element becomes a
-/// `QVariantList`, but a plain element converts the same either way.
+/// Decodes each element of a comma-separated list through [`string_to_value`].
 fn string_list_to_value(elements: Vec<String>) -> Value {
     Value::List(elements.into_iter().map(string_to_value).collect())
 }

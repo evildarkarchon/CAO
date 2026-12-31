@@ -16,10 +16,8 @@ use crate::texture::{TextureFormat, UnwantedFormat};
 /// 4 = SSE, 5 = FO4).
 ///
 /// Only these three exist because `cao-archive-rules` has Archive Rules only
-/// for them; any other number is refused rather than packed by another game's
-/// rules. `bsaGame` keeps its own read and error
-/// ([`ProfileError::UnsupportedBsaGame`]) rather than
-/// [`ProfileError::UnsupportedValue`].
+/// for them; any other number is refused with [`ProfileError::UnsupportedValue`]
+/// rather than packed by another game's rules.
 impl ClosedSet for Game {
     const ALL: &'static [Self] = &[Self::Tes5, Self::Sse, Self::Fo4];
 
@@ -31,32 +29,27 @@ impl ClosedSet for Game {
             Self::Fo4 => 5,
         }
     }
-}
 
-/// Reads `bsaGame` as `QVariant::toInt()` reads it, then rejects anything but
-/// 3, 4 or 5.
-///
-/// # Errors
-/// [`ProfileError::UnsupportedBsaGame`] for any other number, for text and for
-/// a missing key, which all read as a number no game has.
-fn read_game(value: &Value) -> Result<Game, ProfileError> {
-    match value.to_i32() {
-        3 => Ok(Game::Tes5),
-        4 => Ok(Game::Sse),
-        5 => Ok(Game::Fo4),
-        _ => Err(ProfileError::UnsupportedBsaGame {
-            value: value.to_qstring(),
-        }),
+    /// The stored number with its game's name, since a number such as `4` alone
+    /// does not say which game it is.
+    fn describe(self) -> String {
+        let name = match self {
+            Self::Tes5 => "Skyrim LE",
+            Self::Sse => "Skyrim SE",
+            Self::Fo4 => "Fallout 4",
+        };
+        format!("{} ({name})", self.number())
     }
 }
 
 /// A profile's `profile.ini`: the per-game settings for a profile.
 ///
-/// Bools read with `QVariant`'s conversions, so a missing one is `false`, never a
-/// default, and a missing maximum Archive size is not given; a Mesh Target axis and the Texture format are
-/// closed sets ([`crate::ClosedSet`]) that `0` is outside, so a missing one is
-/// unreadable. Keys this model does not hold, such as the dead
-/// `[Animations] animationFormat` (deviation 10), are never read and survive a save.
+/// Bools use lenient QSettings-compatible reading so a missing one is `false`,
+/// never a default, and a missing maximum Archive size is not given; `bsaGame`,
+/// each Mesh Target axis, and the Texture format are closed sets
+/// ([`crate::ClosedSet`]) that `0` is outside, so a missing one is unreadable.
+/// Keys this model does not hold, such as `[Animations] animationFormat`, are
+/// never read and survive a save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileSettings {
     /// The Profile Capability for Archive extraction and creation
@@ -103,25 +96,25 @@ pub struct ProfileSettings {
 }
 
 impl ProfileSettings {
-    /// Reads the model from `profile.ini`. Bools keep `QVariant`'s lenient
-    /// reading (a missing key is `false`), while every value with a closed set
-    /// or a unit is checked, so a value CAO cannot act on makes the Profile
-    /// unreadable instead of being replaced on the next save.
+    /// Reads the model from `profile.ini`. Bools use lenient
+    /// QSettings-compatible reading (a missing key is `false`), while every
+    /// value with a closed set or a unit is checked, so a value CAO cannot act
+    /// on makes the Profile unreadable instead of being replaced on the next
+    /// save.
     ///
     /// # Errors
-    /// [`ProfileError::UnsupportedBsaGame`] when `bsaGame` is not 3, 4 or 5, and
-    /// [`ProfileError::UnsupportedValue`] when a Mesh Target axis or the Texture
-    /// format is outside its closed set or missing, or an unwanted format is
-    /// outside its closed set.
+    /// [`ProfileError::UnsupportedValue`] when `bsaGame`, a Mesh Target axis, or
+    /// the Texture format is outside its closed set or missing, or an unwanted
+    /// format is outside its closed set.
     ///
     /// The maximum Archive size is also [`ProfileError::UnsupportedValue`] when
     /// it is neither a number of bytes nor a size with a unit, is `0`, or does
     /// not fit in whole bytes: see [`ArchiveSize`].
-    pub fn read(ini: &IniFile) -> Result<Self, ProfileError> {
+    pub(crate) fn read(ini: &IniFile) -> Result<Self, ProfileError> {
         Ok(Self {
             bsa_enabled: ini.value("BSA/bsaEnabled").to_bool(),
             max_bsa_uncompressed_size: ArchiveSize::read(ini, "BSA/maxBsaUncompressedSize")?,
-            bsa_game: read_game(ini.value("BSA/bsaGame"))?,
+            bsa_game: closed::read(ini, "BSA/bsaGame")?,
             meshes_enabled: ini.value("Meshes/meshesEnabled").to_bool(),
             meshes_file_version: closed::read(ini, "Meshes/meshesFileVersion")?,
             meshes_stream: closed::read(ini, "Meshes/meshesStream")?,
@@ -135,10 +128,10 @@ impl ProfileSettings {
         })
     }
 
-    /// Writes the model into `profile.ini` in the shipped files' key order, so a
-    /// missing key is appended in its section where QSettings appends it. Keys
-    /// the model does not hold are left alone.
-    pub fn write(&self, ini: &mut IniFile) {
+    /// Writes the model into `profile.ini` in the shipped files' key order,
+    /// appending missing keys to their section. Keys the model does not hold
+    /// are left alone.
+    pub(crate) fn write(&self, ini: &mut IniFile) {
         ini.set("BSA/bsaEnabled", self.bsa_enabled);
         self.max_bsa_uncompressed_size
             .write(ini, "BSA/maxBsaUncompressedSize");
@@ -154,13 +147,10 @@ impl ProfileSettings {
 
         ini.set("Animations/animationsEnabled", self.animations_enabled);
 
-        // `Value::int_list` writes the `Int` list QSettings reads back, including
-        // the `@Variant(…)` shape of a one-element list. Every unwanted format's
-        // number is at most 115, so it fits an `i32`.
-        let formats: Vec<i32> = self
+        let formats: Vec<u32> = self
             .textures_unwanted_formats
             .iter()
-            .map(|format| format.number() as i32)
+            .map(|format| format.number())
             .collect();
         ini.set("Textures/texturesEnabled", self.textures_enabled);
         ini.set("Textures/texturesFormat", self.textures_format.number());

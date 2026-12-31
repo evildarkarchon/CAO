@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use cao_profiles::{Options, ProfileError, Profiles};
-use common::shipped_app_dir;
+use common::{profile_ini, shipped_app_dir};
 
 #[test]
 fn discovers_the_shipped_fo4_sse_and_tes5_profiles() {
@@ -87,8 +87,8 @@ fn a_new_profile_with_an_unknown_base_copies_sse() {
     let mine = profiles.create("Mine", "Morrowind").unwrap();
 
     assert_eq!(
-        common::read(&mine.profile_ini()),
-        common::read(&profiles.open("SSE").profile_ini())
+        common::read(&profile_ini(&mine)),
+        common::read(&profile_ini(&profiles.open("SSE")))
     );
     assert!(mine.directory().join("ignoredMods.txt").exists());
 }
@@ -99,7 +99,7 @@ fn a_new_profile_with_an_unknown_base_copies_sse() {
 fn a_new_profile_never_takes_an_existing_name() {
     let app_dir = common::copy_of_shipped("create-existing-name");
     let profiles = Profiles::new(&app_dir);
-    let before = common::read(&profiles.open("SSE").profile_ini());
+    let before = common::read(&profile_ini(&profiles.open("SSE")));
 
     // `TES4` holds only `isBase`: not a profile, but its directory is taken.
     for name in ["SSE", "sse", "TES4"] {
@@ -114,7 +114,7 @@ fn a_new_profile_never_takes_an_existing_name() {
 
     assert!(profiles.open("SSE").is_base());
     assert!(profiles.open("TES4").is_base());
-    assert_eq!(common::read(&profiles.open("SSE").profile_ini()), before);
+    assert_eq!(common::read(&profile_ini(&profiles.open("SSE"))), before);
     assert_eq!(profiles.list(), ["FO4", "SSE", "TES5"]);
 }
 
