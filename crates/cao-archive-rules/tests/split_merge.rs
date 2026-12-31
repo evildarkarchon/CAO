@@ -165,9 +165,7 @@ fn an_asset_past_a_bsas_size_cap_is_an_error_naming_the_cap() {
         )
         .unwrap_err();
         let message = error.to_string();
-        let ArchiveRulesError::AssetTooLarge { path, size, cap } = error else {
-            panic!("expected AssetTooLarge, got {error:?}");
-        };
+        let ArchiveRulesError::AssetTooLarge { path, size, cap } = error;
         assert_eq!(path, Path::new(ROOT).join(r"meshes\b.nif"), "{game:?}");
         assert_eq!((size, cap), (1000, 1000), "{game:?}");
         assert!(

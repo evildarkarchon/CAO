@@ -133,6 +133,31 @@ pub fn junction(link: &Path, target: &Path) {
     );
 }
 
+/// Removes tracked files/junctions on drop so unpaired-surrogate entries and
+/// junction loops never remain in scratch directories after a test.
+#[derive(Default)]
+pub struct PathCleanup(Vec<PathBuf>);
+
+impl PathCleanup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn track(&mut self, path: PathBuf) -> PathBuf {
+        self.0.push(path.clone());
+        path
+    }
+}
+
+impl Drop for PathCleanup {
+    fn drop(&mut self) {
+        for path in self.0.iter().rev() {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
 /// The provider most scenarios use: the SSE-like profile, with a fresh
 /// default [`ScriptedToolset`] for each run, whose Asset attempts run through
 /// a no-op backend while Archive extraction and Archive Finalization are

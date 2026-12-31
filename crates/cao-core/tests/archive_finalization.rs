@@ -44,8 +44,10 @@
 
 mod common;
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -66,7 +68,7 @@ use cao_core::test_support::{
     Observed, RecordingSink, ScriptedToolset,
 };
 use cao_core::{Error, OperationFailure};
-use common::{archives_in, canonical, junction, scratch_dir};
+use common::{PathCleanup, archives_in, canonical, junction, scratch_dir};
 
 /// More bytes than any scenario needs.
 const UNLIMITED: u64 = u64::MAX;
@@ -2932,4 +2934,331 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
             }
         }
     }
+}
+
+/// Stray non-Unicode filenames (unpaired UTF-16 surrogates) in a Mod Root are
+/// skipped during both planning and post-output Loading Plugin maintenance.
+#[test]
+fn non_unicode_filename_in_mod_root_is_skipped_by_planning_and_maintenance() {
+    let root = scratch("non-unicode-mod-root").join("mod");
+    let mut cleanup = PathCleanup::new();
+    write_file(&root.join("meshes/asset.nif"), b"mesh bytes");
+    write_file(&root.join("existing.bsa"), b"existing archive");
+
+    let stray = cleanup.track(root.join(OsString::from_wide(&[b'x' as u16, 0xD800])));
+    let bad_plugin = cleanup.track(root.join(OsString::from_wide(&[
+        b'p' as u16,
+        0xD800,
+        b'.' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b'p' as u16,
+    ])));
+    std::fs::write(&stray, b"unrelated non-unicode file").unwrap();
+    std::fs::write(&bad_plugin, b"non-unicode plugin name").unwrap();
+
+    let run = Finalizer::default().run(std::slice::from_ref(&root));
+
+    assert_eq!(
+        run.result.outcome(),
+        RunOutcome::Succeeded,
+        "{:?}",
+        run.result.failures()
+    );
+    let finalization = run.finalization();
+    assert_eq!(finalization.failure, None);
+    assert!(finalization.safe_to_continue);
+    assert_eq!(finalization.attempts.len(), 1);
+    assert!(
+        finalization.attempts[0].succeeded(),
+        "{:?}",
+        finalization.attempts[0].outcome
+    );
+    assert_eq!(finalization.attempts[0].archive_path, root.join("mod.bsa"));
+
+    let created_plugins: Vec<_> = finalization
+        .mutations
+        .iter()
+        .filter(|mutation| mutation.kind == ArchiveFinalizationMutationKind::PluginCreation)
+        .map(|mutation| mutation.path.clone())
+        .collect();
+    assert!(
+        created_plugins.contains(&root.join("mod.esp")),
+        "{created_plugins:?}"
+    );
+    assert!(
+        created_plugins.contains(&root.join("existing.esp")),
+        "{created_plugins:?}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("existing.esp")).unwrap(),
+        sse_dummy_plugin()
+    );
+    assert!(run.cleaned_up());
+}
+
+/// Directory junctions named like a plugin or Archive are ignored across
+/// output naming, existing-Archive Loading Plugin maintenance, and
+/// `CaseTwinNames` diagnostics.
+#[test]
+fn directory_junctions_named_like_plugins_or_archives_are_ignored() {
+    let parent = scratch("junction-plugin-archive-names");
+    let root = parent.join("mod");
+    let target = parent.join("real-dir");
+    let mut cleanup = PathCleanup::new();
+    std::fs::create_dir_all(&target).unwrap();
+    write_file(&root.join("meshes/asset.nif"), b"mesh bytes");
+    junction(&cleanup.track(root.join("Folder.esp")), &target);
+    junction(&cleanup.track(root.join("Folder.bsa")), &target);
+
+    let run = Finalizer::default().run(std::slice::from_ref(&root));
+
+    assert_eq!(
+        run.result.outcome(),
+        RunOutcome::Succeeded,
+        "{:?}",
+        run.result.failures()
+    );
+    let finalization = run.finalization();
+    assert_eq!(finalization.failure, None);
+    assert_eq!(finalization.attempts.len(), 1);
+    assert!(
+        finalization.attempts[0].succeeded(),
+        "{:?}",
+        finalization.attempts[0].outcome
+    );
+    // Output falls back to Mod Root name rather than the junction `Folder.esp`.
+    assert_eq!(finalization.attempts[0].archive_path, root.join("mod.bsa"));
+    // Only `mod.esp` is created; junction `Folder.bsa` gets no Dummy Plugin.
+    let created_plugins: Vec<_> = finalization
+        .mutations
+        .iter()
+        .filter(|mutation| mutation.kind == ArchiveFinalizationMutationKind::PluginCreation)
+        .map(|mutation| mutation.path.clone())
+        .collect();
+    assert_eq!(created_plugins, [root.join("mod.esp")]);
+    assert!(run.cleaned_up());
+
+    // In a case-sensitive Mod Root, a junction sharing a name in different
+    // case with a real plugin or Archive must not produce `CaseTwinNames`.
+    if let Some(cs_root) = common::case_sensitive_dir("finalization-junction-case-twins") {
+        write_file(&cs_root.join("meshes/asset.nif"), b"mesh bytes");
+        write_file(&cs_root.join("Folder.esp"), b"a real plugin");
+        write_file(&cs_root.join("Old.bsa"), b"an existing archive");
+        junction(&cleanup.track(cs_root.join("folder.esp")), &target);
+        junction(&cleanup.track(cs_root.join("old.bsa")), &target);
+
+        let run = Finalizer::default().run(std::slice::from_ref(&cs_root));
+        let warnings: Vec<_> = run
+            .result
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == RunDiagnosticCode::CaseTwinNames)
+            .collect();
+        assert!(warnings.is_empty(), "unexpected case twins: {warnings:?}");
+        assert_eq!(run.result.outcome(), RunOutcome::Succeeded);
+        assert!(run.cleaned_up());
+    }
+}
+
+/// Leading-dot names (`.esp`, `.bsa`) are ignored across output naming,
+/// existing-Archive Loading Plugin maintenance, and `CaseTwinNames`.
+#[test]
+fn leading_dot_plugin_and_archive_names_are_ignored_everywhere() {
+    let root = scratch("leading-dot-names").join("mod");
+    write_file(&root.join("meshes/asset.nif"), b"mesh bytes");
+    write_file(&root.join(".esp"), b"not a plugin");
+    write_file(&root.join(".bsa"), b"not an archive");
+
+    let run = Finalizer::default().run(std::slice::from_ref(&root));
+
+    assert_eq!(
+        run.result.outcome(),
+        RunOutcome::Succeeded,
+        "{:?}",
+        run.result.failures()
+    );
+    let finalization = run.finalization();
+    assert_eq!(finalization.failure, None);
+    assert_eq!(finalization.attempts.len(), 1);
+    assert!(
+        finalization.attempts[0].succeeded(),
+        "{:?}",
+        finalization.attempts[0].outcome
+    );
+    assert_eq!(finalization.attempts[0].archive_path, root.join("mod.bsa"));
+    let created_plugins: Vec<_> = finalization
+        .mutations
+        .iter()
+        .filter(|mutation| mutation.kind == ArchiveFinalizationMutationKind::PluginCreation)
+        .map(|mutation| mutation.path.clone())
+        .collect();
+    assert_eq!(created_plugins, [root.join("mod.esp")]);
+    assert!(run.cleaned_up());
+
+    if let Some(cs_root) = common::case_sensitive_dir("finalization-leading-dot-case-twins") {
+        write_file(&cs_root.join("meshes/asset.nif"), b"mesh bytes");
+        for name in [".esp", ".ESP", ".bsa", ".BSA"] {
+            write_file(&cs_root.join(name), b"dot entry");
+        }
+        let run = Finalizer::default().run(std::slice::from_ref(&cs_root));
+        let warnings: Vec<_> = run
+            .result
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.code == RunDiagnosticCode::CaseTwinNames)
+            .collect();
+        assert!(warnings.is_empty(), "unexpected case twins: {warnings:?}");
+        assert_eq!(run.result.outcome(), RunOutcome::Succeeded);
+        assert!(run.cleaned_up());
+    }
+}
+
+/// An unresolvable reparse point whose name matches a plugin or Archive fails
+/// only its own Mod Root during planning, while an unrelated looping link in a
+/// sibling Mod Root is never stat'd and does not disrupt finalization.
+#[test]
+fn matching_unresolvable_link_fails_only_its_mod_root_while_unrelated_links_are_ignored() {
+    let parent = scratch("matching-vs-unrelated-link-loop");
+    let mods = parent.join("mods");
+    let bad_root = mods.join("bad-mod");
+    let good_root = mods.join("good-mod");
+    let mut cleanup = PathCleanup::new();
+
+    write_file(&bad_root.join("meshes/asset.nif"), b"bad mod mesh");
+    write_file(&bad_root.join("A.esp"), b"real plugin");
+    write_file(&good_root.join("meshes/asset.nif"), b"good mod mesh");
+
+    // `Loop.bsa` matches Archive naming; planning must fail on its unresolvable
+    // target instead of treating it as a regular Archive and publishing a
+    // Dummy Plugin for it.
+    let bad_link = cleanup.track(bad_root.join("Loop.bsa"));
+    let bad_hop = cleanup.track(parent.join("bad-hop"));
+    junction(&bad_link, &bad_hop);
+    junction(&bad_hop, &bad_link);
+
+    let unrelated_link = cleanup.track(good_root.join("UnrelatedLink"));
+    let unrelated_hop = cleanup.track(parent.join("unrelated-hop"));
+    junction(&unrelated_link, &unrelated_hop);
+    junction(&unrelated_hop, &unrelated_link);
+
+    let run = Finalizer::default().run(&[bad_root.clone(), good_root.clone()]);
+
+    assert_eq!(run.result.outcome(), RunOutcome::CompletedWithFailures);
+    let finalization = run.finalization();
+    assert_eq!(
+        finalization.failure_category(),
+        Some(ArchiveFinalizationFailure::PlanningFailed)
+    );
+    assert!(finalization.safe_to_continue);
+    let detail = finalization.failure.as_ref().unwrap().detail();
+    assert!(detail.contains(&bad_link.display().to_string()), "{detail}");
+
+    assert_eq!(finalization.attempts.len(), 1);
+    assert_eq!(finalization.attempts[0].mod_root, good_root);
+    assert!(
+        finalization.attempts[0].succeeded(),
+        "{:?}",
+        finalization.attempts[0].outcome
+    );
+    assert!(bad_root.join("meshes/asset.nif").exists());
+    assert!(!good_root.join("meshes/asset.nif").exists());
+    assert!(run.cleaned_up());
+}
+
+/// File symlinks pointing to regular plugins or Archives remain recognized
+/// during planning and existing-Archive maintenance, while dangling symlinks
+/// are skipped rather than naming outputs or triggering Dummy Plugins.
+#[test]
+fn file_symlinks_are_recognized_and_dangling_symlinks_are_skipped() {
+    let parent = scratch("file-and-dangling-symlinks");
+    let root = parent.join("mod");
+    let target_archive = parent.join("target-archive.bin");
+    let target_plugin = parent.join("target-plugin.bin");
+    let missing_target = parent.join("missing.bin");
+    let mut cleanup = PathCleanup::new();
+
+    write_file(&root.join("meshes/asset.nif"), b"mesh bytes");
+    write_file(&target_archive, b"linked archive bytes");
+    write_file(&target_plugin, b"linked real plugin bytes");
+
+    let linked_archive = cleanup.track(root.join("Linked.bsa"));
+    if !symlink(&target_archive, &linked_archive) {
+        eprintln!("skipped: file symlinks are unavailable on this host");
+        return;
+    }
+    let dangling_plugin = cleanup.track(root.join("Dangling.esp"));
+    let dangling_archive = cleanup.track(root.join("Dangling.bsa"));
+    assert!(symlink(&missing_target, &dangling_plugin));
+    assert!(symlink(&missing_target, &dangling_archive));
+
+    let run = Finalizer::default().run(std::slice::from_ref(&root));
+    assert_eq!(
+        run.result.outcome(),
+        RunOutcome::Succeeded,
+        "{:?}",
+        run.result.failures()
+    );
+    let finalization = run.finalization();
+    assert_eq!(finalization.attempts.len(), 1);
+    assert!(
+        finalization.attempts[0].succeeded(),
+        "{:?}",
+        finalization.attempts[0].outcome
+    );
+    // Dangling `Dangling.esp` was skipped, so the output took the Mod Root name.
+    assert_eq!(finalization.attempts[0].archive_path, root.join("mod.bsa"));
+
+    let mut created_plugins: Vec<_> = finalization
+        .mutations
+        .iter()
+        .filter(|mutation| mutation.kind == ArchiveFinalizationMutationKind::PluginCreation)
+        .map(|mutation| mutation.path.clone())
+        .collect();
+    created_plugins.sort();
+    // `Linked.bsa` received its Dummy Plugin; `Dangling.bsa` did not.
+    assert_eq!(
+        created_plugins,
+        [root.join("Linked.esp"), root.join("mod.esp")]
+    );
+    assert!(run.cleaned_up());
+
+    // A file symlink pointing to a real plugin names the output Archive and
+    // satisfies `LoadingPluginStrength::Present` when sources are kept.
+    let linked_root = parent.join("linked-plugin-mod");
+    write_file(&linked_root.join("meshes/asset.nif"), b"mesh bytes");
+    let linked_plugin = cleanup.track(linked_root.join("NamedByLink.esp"));
+    assert!(symlink(&target_plugin, &linked_plugin));
+
+    let run = Finalizer {
+        settings: ArchiveFinalizationChoices {
+            delete_sources: false,
+            ..ArchiveFinalizationChoices::default()
+        },
+        ..Finalizer::default()
+    }
+    .run(std::slice::from_ref(&linked_root));
+    assert_eq!(
+        run.result.outcome(),
+        RunOutcome::Succeeded,
+        "{:?}",
+        run.result.failures()
+    );
+    let finalization = run.finalization();
+    assert_eq!(finalization.attempts.len(), 1);
+    assert!(
+        finalization.attempts[0].succeeded(),
+        "{:?}",
+        finalization.attempts[0].outcome
+    );
+    assert_eq!(
+        finalization.attempts[0].archive_path,
+        linked_root.join("NamedByLink.bsa")
+    );
+    assert!(
+        finalization.mutations.is_empty(),
+        "{:?}",
+        finalization.mutations
+    );
+    assert!(run.cleaned_up());
 }
