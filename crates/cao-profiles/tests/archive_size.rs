@@ -6,7 +6,7 @@
 mod common;
 
 use cao_profiles::{ArchiveSize, Profile, ProfileError, Profiles};
-use common::size;
+use common::{profile_ini, size};
 
 /// A copy of the shipped `name` Profile in a fresh app directory named `dir`.
 fn shipped_copy(dir: &str, name: &str) -> Profile {
@@ -16,7 +16,7 @@ fn shipped_copy(dir: &str, name: &str) -> Profile {
 /// Replaces the `maxBsaUncompressedSize=` line in `profile`'s `profile.ini` with
 /// `line`, or drops it when `line` is empty, keeping every other byte.
 fn replace_size_line(profile: &Profile, line: &str) {
-    let text = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let text = String::from_utf8(common::read(&profile_ini(profile))).unwrap();
     let prefix = "maxBsaUncompressedSize=";
     assert!(
         text.lines().any(|existing| existing.starts_with(prefix)),
@@ -34,7 +34,7 @@ fn replace_size_line(profile: &Profile, line: &str) {
             }
         })
         .collect();
-    std::fs::write(profile.profile_ini(), replaced.join("\r\n")).unwrap();
+    std::fs::write(profile_ini(profile), replaced.join("\r\n")).unwrap();
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn a_fractional_size_loads_truncated_to_whole_bytes() {
 fn a_missing_size_loads_as_not_given_and_saves_without_the_key() {
     let profile = shipped_copy("archive-size-missing", "SSE");
     replace_size_line(&profile, "");
-    let before = common::read(&profile.profile_ini());
+    let before = common::read(&profile_ini(&profile));
 
     let settings = profile.load_settings().unwrap();
 
@@ -65,7 +65,7 @@ fn a_missing_size_loads_as_not_given_and_saves_without_the_key() {
 
     // A save leaves the key out, so the Profile keeps following the default.
     profile.save_settings(&settings).unwrap();
-    let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let saved = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
     assert!(!saved.contains("maxBsaUncompressedSize"), "{saved}");
     assert_eq!(saved, String::from_utf8(before).unwrap());
     assert_eq!(profile.load_settings().unwrap(), settings);
@@ -80,7 +80,7 @@ fn a_size_set_to_not_given_saves_by_removing_the_key() {
 
     profile.save_settings(&settings).unwrap();
 
-    let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let saved = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
     assert!(!saved.contains("maxBsaUncompressedSize"), "{saved}");
     // The rest of `[BSA]` is kept, in its order.
     assert!(
@@ -161,14 +161,14 @@ fn a_size_with_a_unit_loads_counted_in_1024s() {
 fn a_size_with_a_unit_saves_as_written_until_it_changes() {
     let profile = shipped_copy("archive-size-unit-kept", "FO4");
     replace_size_line(&profile, "maxBsaUncompressedSize=8 GB");
-    let before = common::read(&profile.profile_ini());
+    let before = common::read(&profile_ini(&profile));
 
     let mut settings = profile.load_settings().unwrap();
     profile.save_settings(&settings).unwrap();
 
     // The user's text survives a save of the unchanged size, and reloads as
     // the same size.
-    let saved = common::read(&profile.profile_ini());
+    let saved = common::read(&profile_ini(&profile));
     assert_eq!(
         String::from_utf8(saved).unwrap(),
         String::from_utf8(before).unwrap()
@@ -179,7 +179,7 @@ fn a_size_with_a_unit_saves_as_written_until_it_changes() {
     settings.max_bsa_uncompressed_size = size(6_442_450_944);
     profile.save_settings(&settings).unwrap();
 
-    let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let saved = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
     assert!(
         saved.contains("maxBsaUncompressedSize=6442450944\r\n"),
         "{saved}"
@@ -232,7 +232,7 @@ fn a_size_saves_as_whole_byte_integer_text_and_reloads_exactly() {
 
         profile.save_settings(&settings).unwrap();
 
-        let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+        let saved = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
         assert!(saved.contains(&format!("{line}\r\n")), "{saved}");
         assert_eq!(profile.load_settings().unwrap(), settings, "{bytes}");
     }

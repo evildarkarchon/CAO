@@ -5,11 +5,21 @@
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use cao_profiles::ArchiveSize;
+use cao_profiles::{ArchiveSize, Profile};
 
 /// The maximum Archive size of `bytes` bytes, which must not be `0`.
 pub fn size(bytes: u64) -> ArchiveSize {
     ArchiveSize::from_bytes(NonZeroU64::new(bytes).unwrap())
+}
+
+/// The path of `profile`'s `profile.ini`.
+pub fn profile_ini(profile: &Profile) -> PathBuf {
+    profile.directory().join("profile.ini")
+}
+
+/// The path of `profile`'s `settings.ini`.
+pub fn settings_ini(profile: &Profile) -> PathBuf {
+    profile.directory().join("settings.ini")
 }
 
 /// The repository's shipped `profiles/` directory.

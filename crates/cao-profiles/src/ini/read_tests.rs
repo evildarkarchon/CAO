@@ -1,7 +1,11 @@
-//! Reader behaviour the Qt differential cannot pin: the recorded deviations from
-//! Qt 5.15 (spec #476, items 12–14), UTF-8 BOM files, format errors and lookup.
+//! Reader behaviour: the recorded deviations from Qt 5.15 (spec #476, items
+//! 12–14), UTF-8 BOM files, format errors, and lookup.
 
-use cao_profiles::{FormatError, FormatErrorKind, IniFile, Value};
+use super::{FormatError, FormatErrorKind, IniFile, Value};
+
+fn keys(ini: &IniFile) -> Vec<&str> {
+    ini.entries.iter().map(|entry| entry.key.as_str()).collect()
+}
 
 #[test]
 fn deviation_12_a_scalar_where_a_list_is_expected_reads_as_one_element() {
@@ -9,8 +13,8 @@ fn deviation_12_a_scalar_where_a_list_is_expected_reads_as_one_element() {
     let ini = IniFile::parse(b"[Textures]\r\ntexturesUnwantedFormats=85\r\n");
 
     assert_eq!(
-        ini.value("Textures/texturesUnwantedFormats").to_int_list(),
-        [85]
+        ini.value("Textures/texturesUnwantedFormats").list_entries(),
+        Some(vec![Value::from("85")])
     );
 }
 
@@ -18,10 +22,9 @@ fn deviation_12_a_scalar_where_a_list_is_expected_reads_as_one_element() {
 fn deviation_12_does_not_turn_an_empty_value_into_a_list() {
     let ini = IniFile::parse(b"[Textures]\r\ntexturesUnwantedFormats=\r\n");
 
-    assert!(
-        ini.value("Textures/texturesUnwantedFormats")
-            .to_int_list()
-            .is_empty()
+    assert_eq!(
+        ini.value("Textures/texturesUnwantedFormats").list_entries(),
+        Some(Vec::new())
     );
 }
 
@@ -34,7 +37,7 @@ fn deviation_13_a_hash_line_is_a_comment() {
     );
 
     assert_eq!(ini.format_error(), None);
-    assert_eq!(ini.keys().collect::<Vec<_>>(), ["BSA/bsaGame"]);
+    assert_eq!(keys(&ini), ["BSA/bsaGame"]);
     assert_eq!(ini.value("BSA/bsaGame").to_i32(), 4);
 }
 
@@ -105,6 +108,10 @@ fn an_unclosed_section_header_is_a_format_error() {
             kind: FormatErrorKind::UnclosedSection
         })
     );
+    assert_eq!(
+        ini.format_error().unwrap().to_string(),
+        "line 4 opens a section with `[` but never closes it with `]`"
+    );
     // Qt uses the rest of the line as the section name.
     assert_eq!(ini.value("Meshes/meshesStream").to_u32(), 83);
 }
@@ -126,29 +133,25 @@ fn a_missing_key_reads_as_qts_invalid_variant() {
     let missing = ini.value("BSA/bsaEnabled");
 
     assert_eq!(missing, &Value::Invalid);
-    assert!(!ini.contains("BSA/bsaEnabled"));
+    assert!(ini.get("BSA/bsaEnabled").is_none());
     assert!(!missing.to_bool());
     assert_eq!(missing.to_i32(), 0);
     assert_eq!(missing.to_u32(), 0);
-    assert_eq!(missing.to_f64(), 0.0);
     assert_eq!(missing.to_qstring(), "");
-    assert!(missing.to_int_list().is_empty());
+    assert_eq!(missing.list_entries(), Some(Vec::new()));
 }
 
 #[test]
 fn lookup_ignores_case_and_writing_keeps_the_original_case_and_place() {
     let mut ini = IniFile::parse(b"[BSA]\r\nbsaGame=4\r\nbsaEnabled=true\r\n");
 
-    assert!(ini.contains("bsa/BSAGAME"));
+    assert!(ini.get("bsa/BSAGAME").is_some());
     assert_eq!(ini.value("bsa/BSAGAME").to_i32(), 4);
 
     ini.set("BSA/BSAGAME", 5);
     ini.set("bsa/bsaNew", 1);
 
-    assert_eq!(
-        ini.keys().collect::<Vec<_>>(),
-        ["BSA/bsaGame", "BSA/bsaEnabled", "bsa/bsaNew"]
-    );
+    assert_eq!(keys(&ini), ["BSA/bsaGame", "BSA/bsaEnabled", "bsa/bsaNew"]);
     // QSettings groups sections by their exact spelling, so the new key, set with a
     // lowercase section, gets a section of its own. Qt reads both back as one.
     assert_eq!(
@@ -168,7 +171,7 @@ fn the_last_duplicate_wins_but_keeps_the_first_place() {
 #[test]
 fn qvariant_conversions_are_lenient() {
     let ini = IniFile::parse(
-        b"[T]\r\nyes=True\r\nno=FALSE\r\nword=no\r\nnum= 12 \r\nneg=-3\r\nbad=12abc\r\nbig=4294967296\r\nd=4187593113.6\r\nlist=1, x, 3\r\n",
+        b"[T]\r\nyes=True\r\nno=FALSE\r\nword=no\r\nnum= 12 \r\nneg=-3\r\nbad=12abc\r\nbig=4294967296\r\nlist=1, x, 3\r\n",
     );
 
     assert!(ini.value("T/yes").to_bool());
@@ -182,7 +185,9 @@ fn qvariant_conversions_are_lenient() {
     // toInt truncates a 64-bit parse the way Qt's int(qlonglong) cast does.
     assert_eq!(ini.value("T/big").to_i32(), 0);
     assert_eq!(ini.value("T/big").to_i64(), 4294967296);
-    assert_eq!(ini.value("T/d").to_f64(), 4187593113.6);
-    assert_eq!(ini.value("T/list").to_int_list(), [1, 0, 3]);
+    assert_eq!(
+        ini.value("T/list").list_entries(),
+        Some(vec![Value::from("1"), Value::from("x"), Value::from("3")])
+    );
     assert_eq!(ini.value("T/list").to_qstring(), "");
 }

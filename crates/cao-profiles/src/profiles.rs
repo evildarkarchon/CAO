@@ -17,7 +17,7 @@ use crate::settings::ProfileSettings;
 
 /// The profile C++ CAO falls back to: for a remembered or requested profile that does
 /// not exist, and for auxiliary files a profile does not have.
-pub const DEFAULT_PROFILE: &str = "SSE";
+const DEFAULT_PROFILE: &str = "SSE";
 
 /// The `profiles/` directory of one CAO install.
 ///
@@ -69,7 +69,7 @@ impl Profiles {
         !name.is_empty() && self.list().iter().any(|profile| profile == name)
     }
 
-    /// `name` when it is a profile, otherwise [`DEFAULT_PROFILE`], as C++'s
+    /// `name` when it is a profile, otherwise `"SSE"`, as C++'s
     /// `Profiles::loadProfile` resolves a remembered or requested profile.
     pub fn resolve(&self, name: &str) -> String {
         if self.exists(name) {
@@ -81,7 +81,7 @@ impl Profiles {
     }
 
     /// The path of `common.ini`.
-    pub fn common_ini(&self) -> PathBuf {
+    fn common_ini(&self) -> PathBuf {
         self.root.join("common.ini")
     }
 
@@ -89,7 +89,7 @@ impl Profiles {
     /// empty, as in QSettings.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file exists but cannot be read.
+    /// [`ProfileError::Read`] when the file exists but cannot be read.
     pub fn load_common(&self) -> Result<CommonSettings, ProfileError> {
         Ok(CommonSettings::read(&IniFile::load(&self.common_ini())?))
     }
@@ -98,8 +98,8 @@ impl Profiles {
     /// know, as [`Profile::save_options`] does.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file cannot be read or written. On error the
-    /// file is unchanged.
+    /// [`ProfileError::Read`] or [`ProfileError::Write`] when the file cannot be
+    /// read or written. On error the file is unchanged.
     pub fn save_common(&self, settings: &CommonSettings) -> Result<(), ProfileError> {
         update(&self.common_ini(), |ini| settings.write(ini))
     }
@@ -292,12 +292,12 @@ impl Profile {
     }
 
     /// The path of `profile.ini`.
-    pub fn profile_ini(&self) -> PathBuf {
+    fn profile_ini(&self) -> PathBuf {
         self.directory.join("profile.ini")
     }
 
     /// The path of `settings.ini`.
-    pub fn settings_ini(&self) -> PathBuf {
+    fn settings_ini(&self) -> PathBuf {
         self.directory.join("settings.ini")
     }
 
@@ -307,11 +307,11 @@ impl Profile {
     /// load.
     ///
     /// When the file does not exist, `current` is returned unchanged; otherwise
-    /// [`Options::read`] replaces it, keeping only `current`'s folder when the file's
+    /// loading the file replaces it, keeping only `current`'s folder when the file's
     /// `userPath` is empty.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file exists but cannot be read.
+    /// [`ProfileError::Read`] when the file exists but cannot be read.
     pub fn load_options(&self, current: &Options) -> Result<Options, ProfileError> {
         let path = self.settings_ini();
         if !path.exists() {
@@ -325,8 +325,8 @@ impl Profile {
     /// a missing file is created.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file cannot be read or written. On error the
-    /// file is unchanged.
+    /// [`ProfileError::Read`] or [`ProfileError::Write`] when the file cannot be
+    /// read or written. On error the file is unchanged.
     pub fn save_options(&self, options: &Options) -> Result<(), ProfileError> {
         update(&self.settings_ini(), |ini| options.write(ini))
     }
@@ -335,8 +335,8 @@ impl Profile {
     /// [`Profile::save_options`] does.
     ///
     /// # Errors
-    /// [`ProfileError::Ini`] when the file cannot be read or written. On error the
-    /// file is unchanged.
+    /// [`ProfileError::Read`] or [`ProfileError::Write`] when the file cannot be
+    /// read or written. On error the file is unchanged.
     pub fn save_settings(&self, settings: &ProfileSettings) -> Result<(), ProfileError> {
         update(&self.profile_ini(), |ini| settings.write(ini))
     }
@@ -351,7 +351,7 @@ impl Profile {
     ///
     /// # Errors
     /// - [`ProfileError::Unavailable`] when `profile.ini` does not exist.
-    /// - [`ProfileError::Ini`] when it exists but cannot be read.
+    /// - [`ProfileError::Read`] when it exists but cannot be read.
     /// - [`ProfileError::Malformed`] for the first line QSettings rejects. This is
     ///   reported before any value error, since the values of a file that cannot be
     ///   read as a whole are not trusted.
@@ -363,7 +363,8 @@ impl Profile {
         if let Some(&error) = ini.format_error() {
             return Err(ProfileError::Malformed {
                 path: self.profile_ini(),
-                error,
+                line: error.line,
+                reason: error.kind.reason(),
             });
         }
         ProfileSettings::read(&ini)
@@ -379,7 +380,7 @@ impl Profile {
     /// and Asset backends all see the same Profile facts.
     ///
     /// # Errors
-    /// - [`ProfileError::Unavailable`], [`ProfileError::Ini`],
+    /// - [`ProfileError::Unavailable`], [`ProfileError::Read`],
     ///   [`ProfileError::Malformed`], or [`ProfileError::UnsupportedValue`] when
     ///   `profile.ini` cannot be read.
     /// - [`ProfileError::AuxiliaryList`] when any of `ignoredMods.txt`,

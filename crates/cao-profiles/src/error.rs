@@ -3,7 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use crate::ini::{FormatError, IniError, Value};
+use crate::ini::{IniError, Value};
 
 /// Why a profile could not be loaded, saved or created.
 #[derive(Debug, thiserror::Error)]
@@ -12,14 +12,29 @@ pub enum ProfileError {
     /// profile is unavailable").
     #[error("the profile has no `{}`", path.display())]
     Unavailable { path: PathBuf },
-    /// An INI file exists but could not be read, or could not be written.
-    #[error(transparent)]
-    Ini(#[from] IniError),
+    /// An INI file exists but could not be read.
+    #[error("cannot read `{}`: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// An INI file could not be written or replaced. The old file is unchanged.
+    #[error("cannot write `{}`: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     /// `profile.ini` has a line QSettings rejects, which a save would drop.
     /// [`crate::Profile::load_settings`] reports this, so the GUI and Preparing
     /// both refuse the Profile rather than lose the line.
-    #[error("`{}` cannot be read: {error}", path.display())]
-    Malformed { path: PathBuf, error: FormatError },
+    #[error("`{}` cannot be read: line {line} {reason}", path.display())]
+    Malformed {
+        path: PathBuf,
+        line: usize,
+        reason: &'static str,
+    },
     /// A key holds a value CAO does not accept, such as a `bsaGame`, Mesh Target
     /// axis, or Texture Target format outside its closed set (see
     /// [`crate::ClosedSet`]), so the Profile is unreadable.
@@ -60,6 +75,15 @@ pub enum ProfileError {
         #[source]
         source: io::Error,
     },
+}
+
+impl From<IniError> for ProfileError {
+    fn from(error: IniError) -> Self {
+        match error {
+            IniError::Read { path, source } => Self::Read { path, source },
+            IniError::Write { path, source } => Self::Write { path, source },
+        }
+    }
 }
 
 impl ProfileError {

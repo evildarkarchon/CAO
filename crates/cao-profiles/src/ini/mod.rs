@@ -12,7 +12,7 @@
 //! Three recorded deviations from Qt (#476, items 12–14) change only how hand-edited
 //! files read, never what is written:
 //! - a plain scalar where a list is expected reads as a one-element list
-//!   ([`Value::to_int_list`]);
+//!   ([`Value::list_entries`]);
 //! - a line starting with `#` is a comment;
 //! - a file without a BOM decodes as UTF-8 when the whole file is valid UTF-8, and
 //!   as Latin-1 otherwise.
@@ -24,8 +24,12 @@
 //! writes a BOM, so only hand-edited files can tell the difference.
 
 mod read;
+#[cfg(test)]
+mod read_tests;
 mod value;
 mod write;
+#[cfg(test)]
+mod write_tests;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -33,14 +37,14 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use value::Value;
+pub(crate) use value::Value;
 
 /// The settings of one INI file, in file order.
 ///
 /// Holds what QSettings would hold after reading the file: every key with its value,
 /// including keys CAO does not know, so a save keeps them.
 #[derive(Debug, Clone, Default)]
-pub struct IniFile {
+pub(crate) struct IniFile {
     entries: Vec<Entry>,
     /// Lowercased key → index into `entries`.
     index: HashMap<String, usize>,
@@ -59,39 +63,40 @@ struct Entry {
 /// The rest of the file is still read, as in Qt. A `profile.ini` with a format error
 /// is unreadable, in the GUI and in Preparing alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FormatError {
+pub(crate) struct FormatError {
     /// The 1-based physical line the error starts on.
-    pub line: usize,
-    pub kind: FormatErrorKind,
+    pub(crate) line: usize,
+    pub(crate) kind: FormatErrorKind,
 }
 
 /// The two lines QSettings rejects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FormatErrorKind {
+pub(crate) enum FormatErrorKind {
     /// A `[` section header with no `]` on its line.
     UnclosedSection,
     /// A line with no `=` that is not a `;` or `#` comment.
     MissingEquals,
 }
 
+impl FormatErrorKind {
+    /// How this format error is described after `line {line} `.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::UnclosedSection => "opens a section with `[` but never closes it with `]`",
+            Self::MissingEquals => "has no `=` and is not a comment",
+        }
+    }
+}
+
 impl std::fmt::Display for FormatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.kind {
-            FormatErrorKind::UnclosedSection => write!(
-                f,
-                "line {} opens a section with `[` but never closes it with `]`",
-                self.line
-            ),
-            FormatErrorKind::MissingEquals => {
-                write!(f, "line {} has no `=` and is not a comment", self.line)
-            }
-        }
+        write!(f, "line {} {}", self.line, self.kind.reason())
     }
 }
 
 /// Why an INI file could not be loaded or saved.
 #[derive(Debug, thiserror::Error)]
-pub enum IniError {
+pub(crate) enum IniError {
     /// The file exists but could not be read.
     #[error("cannot read `{}`: {source}", path.display())]
     Read {
@@ -110,13 +115,13 @@ pub enum IniError {
 
 impl IniFile {
     /// Empty settings, as QSettings has for a file that does not exist.
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::default()
     }
 
     /// Reads INI bytes the way QSettings does. Never fails: a line Qt rejects is
     /// recorded in [`IniFile::format_error`] and the rest of the file is still read.
-    pub fn parse(bytes: &[u8]) -> Self {
+    fn parse(bytes: &[u8]) -> Self {
         read::parse(bytes)
     }
 
@@ -125,7 +130,7 @@ impl IniFile {
     ///
     /// # Errors
     /// [`IniError::Read`] when the file exists but cannot be read.
-    pub fn load(path: &Path) -> Result<Self, IniError> {
+    pub(crate) fn load(path: &Path) -> Result<Self, IniError> {
         match fs::read(path) {
             Ok(bytes) => Ok(Self::parse(&bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::new()),
@@ -137,23 +142,12 @@ impl IniFile {
     }
 
     /// The first line Qt would have rejected, if any (QSettings' `FormatError`).
-    pub fn format_error(&self) -> Option<&FormatError> {
+    pub(crate) fn format_error(&self) -> Option<&FormatError> {
         self.format_error.as_ref()
     }
 
-    /// Every key, in the order a save writes them within their sections, with the
-    /// spelling it was first read or set with.
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().map(|entry| entry.key.as_str())
-    }
-
-    /// Whether `key` is present, ignoring case.
-    pub fn contains(&self, key: &str) -> bool {
-        self.index.contains_key(&key.to_lowercase())
-    }
-
     /// The value of `key`, ignoring case, or `None` when it is missing.
-    pub fn get(&self, key: &str) -> Option<&Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
         self.index
             .get(&key.to_lowercase())
             .map(|&i| &self.entries[i].value)
@@ -162,21 +156,21 @@ impl IniFile {
     /// `QSettings::value(key)`: the value of `key`, ignoring case, or
     /// [`Value::Invalid`] when it is missing, which converts to `false`, `0`, `""`
     /// and `[]`.
-    pub fn value(&self, key: &str) -> &Value {
+    pub(crate) fn value(&self, key: &str) -> &Value {
         self.get(key).unwrap_or(&value::INVALID)
     }
 
     /// `QSettings::setValue(key, value)`. An existing key, matched ignoring case,
     /// keeps its spelling and place and takes the new value; a new key is appended to
     /// its section, and a new section to the file.
-    pub fn set(&mut self, key: &str, value: impl Into<Value>) {
+    pub(crate) fn set(&mut self, key: &str, value: impl Into<Value>) {
         self.insert(key.to_owned(), value.into());
     }
 
     /// `QSettings::remove(key)` for a single key: drops `key`, matched ignoring
     /// case, so a save leaves it out. Every other key keeps its place. Nothing
     /// happens when `key` is missing.
-    pub fn remove(&mut self, key: &str) {
+    pub(crate) fn remove(&mut self, key: &str) {
         let Some(removed) = self.index.remove(&key.to_lowercase()) else {
             return;
         };
@@ -205,7 +199,7 @@ impl IniFile {
 
     /// The whole file as QSettings writes it: ASCII, CRLF, sections in order.
     /// Comments and the original formatting are not kept, as in Qt.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    fn to_bytes(&self) -> Vec<u8> {
         write::serialize(self)
     }
 
@@ -220,7 +214,7 @@ impl IniFile {
     ///
     /// # Errors
     /// [`IniError::Write`] when the directory, the temporary file or the rename fails.
-    pub fn save(&self, path: &Path) -> Result<(), IniError> {
+    pub(crate) fn save(&self, path: &Path) -> Result<(), IniError> {
         let error = |source| IniError::Write {
             path: path.to_owned(),
             source,

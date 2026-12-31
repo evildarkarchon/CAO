@@ -8,7 +8,7 @@ use cao_core::routing::{ProfileCapabilities, ProfileCapability};
 use cao_profiles::{
     ArchiveSize, PreparedProfile, Profile, ProfileError, ProfileSettings, Profiles,
 };
-use common::{copy_of_shipped, scratch_dir, shipped_app_dir, size};
+use common::{copy_of_shipped, profile_ini, scratch_dir, shipped_app_dir, size};
 
 /// The shipped SSE Profile's settings as a valid baseline for tweaking
 /// individual fields in tests.
@@ -351,12 +351,13 @@ fn load_for_run_loads_every_shipped_profile_consistently() {
 
 /// Replaces one `key=value` line in `profile`'s `profile.ini`.
 fn edit_profile_ini(profile: &Profile, key: &str, value: &str) {
-    let text = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let path = profile_ini(profile);
+    let text = String::from_utf8(common::read(&path)).unwrap();
     let prefix = format!("{key}=");
     assert!(
         text.lines().any(|line| line.starts_with(&prefix)),
         "{key} not found in {}",
-        profile.profile_ini().display()
+        path.display()
     );
     let edited: Vec<String> = text
         .split("\r\n")
@@ -368,7 +369,7 @@ fn edit_profile_ini(profile: &Profile, key: &str, value: &str) {
             }
         })
         .collect();
-    std::fs::write(profile.profile_ini(), edited.join("\r\n")).unwrap();
+    std::fs::write(&path, edited.join("\r\n")).unwrap();
 }
 
 #[test]
@@ -425,17 +426,17 @@ fn load_for_run_refuses_missing_malformed_or_unsupported_profile_ini() {
     let missing = Profiles::new(&missing_app).open("MissingProfile");
     assert!(matches!(
         missing.load_for_run(),
-        Err(ProfileError::Unavailable { path }) if path == missing.profile_ini()
+        Err(ProfileError::Unavailable { path }) if path == profile_ini(&missing)
     ));
 
     let malformed_app = copy_of_shipped("load-for-run-malformed");
     let malformed = Profiles::new(&malformed_app).open("SSE");
-    let mut bytes = common::read(&malformed.profile_ini());
+    let mut bytes = common::read(&profile_ini(&malformed));
     bytes.extend_from_slice(b"not a key value line\r\n");
-    std::fs::write(malformed.profile_ini(), &bytes).unwrap();
+    std::fs::write(profile_ini(&malformed), &bytes).unwrap();
     assert!(matches!(
         malformed.load_for_run(),
-        Err(ProfileError::Malformed { path, .. }) if path == malformed.profile_ini()
+        Err(ProfileError::Malformed { path, .. }) if path == profile_ini(&malformed)
     ));
 
     let bad_game_app = copy_of_shipped("load-for-run-bad-game");
@@ -494,7 +495,7 @@ fn load_for_run_reads_profile_ini_then_auxiliary_lists_in_order() {
     ] {
         std::fs::create_dir(fo4.directory().join(name)).unwrap();
     }
-    let original_ini = common::read(&fo4.profile_ini());
+    let original_ini = common::read(&profile_ini(&fo4));
     edit_profile_ini(&fo4, "bsaGame", "99");
 
     // 1. `profile.ini` is read first.
@@ -505,7 +506,7 @@ fn load_for_run_reads_profile_ini_then_auxiliary_lists_in_order() {
     ));
 
     // Restore `profile.ini`: 2. `ignoredMods.txt` is read next.
-    std::fs::write(fo4.profile_ini(), &original_ini).unwrap();
+    std::fs::write(profile_ini(&fo4), &original_ini).unwrap();
     assert!(matches!(
         fo4.load_for_run(),
         Err(ProfileError::AuxiliaryList { path, .. }) if path.ends_with("FO4/ignoredMods.txt")

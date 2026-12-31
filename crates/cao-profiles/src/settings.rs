@@ -109,7 +109,7 @@ impl ProfileSettings {
     /// The maximum Archive size is also [`ProfileError::UnsupportedValue`] when
     /// it is neither a number of bytes nor a size with a unit, is `0`, or does
     /// not fit in whole bytes: see [`ArchiveSize`].
-    pub fn read(ini: &IniFile) -> Result<Self, ProfileError> {
+    pub(crate) fn read(ini: &IniFile) -> Result<Self, ProfileError> {
         Ok(Self {
             bsa_enabled: ini.value("BSA/bsaEnabled").to_bool(),
             max_bsa_uncompressed_size: ArchiveSize::read(ini, "BSA/maxBsaUncompressedSize")?,
@@ -130,7 +130,7 @@ impl ProfileSettings {
     /// Writes the model into `profile.ini` in the shipped files' key order, so a
     /// missing key is appended in its section where QSettings appends it. Keys
     /// the model does not hold are left alone.
-    pub fn write(&self, ini: &mut IniFile) {
+    pub(crate) fn write(&self, ini: &mut IniFile) {
         ini.set("BSA/bsaEnabled", self.bsa_enabled);
         self.max_bsa_uncompressed_size
             .write(ini, "BSA/maxBsaUncompressedSize");

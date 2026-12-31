@@ -1,9 +1,9 @@
 //! The auxiliary text files a profile may carry beside its INI files:
 //! `customHeadparts.txt`, `FilesToNotPack.txt` and `ignoredMods.txt`.
 //!
-//! Each is looked up per file in the selected profile, then in `profiles/SSE`
-//! ([`crate::DEFAULT_PROFILE`]). `customLandscape.txt` and the profile's
-//! `DummyPlugin.esp` are dead data (deviation 10): nothing here reads them.
+//! Each is looked up per file in the selected profile, then in `profiles/SSE`.
+//! `customLandscape.txt` and the profile's `DummyPlugin.esp` are dead data
+//! (deviation 10): nothing here reads them.
 
 use std::fs;
 use std::io;

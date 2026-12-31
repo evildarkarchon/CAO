@@ -5,11 +5,10 @@ mod common;
 
 use cao_archive_rules::Game;
 use cao_profiles::{
-    CommonSettings, FormatErrorKind, IniFile, MeshFileVersion, MeshStreamVersion, MeshUserVersion,
-    OptimizationMode, Options, ProfileError, ProfileSettings, Profiles, TextureFormat,
-    UnwantedFormat,
+    CommonSettings, MeshFileVersion, MeshStreamVersion, MeshUserVersion, OptimizationMode, Options,
+    Profile, ProfileError, ProfileSettings, Profiles, TextureFormat, UnwantedFormat,
 };
-use common::{shipped_app_dir, size};
+use common::{profile_ini, settings_ini, shipped_app_dir, size};
 
 /// The shipped profiles, with the repository root as their app directory.
 fn shipped() -> Profiles {
@@ -40,12 +39,23 @@ fn the_shipped_tes5_profile_loads_into_the_settings_model() {
     );
 }
 
+/// Writes `contents` as `profiles/Test/profile.ini` in a fresh scratch app
+/// directory and returns that `Profile`.
+fn profile_with_ini(dir: &str, contents: &[u8]) -> Profile {
+    let app_dir = common::scratch_dir(dir);
+    let profile = Profiles::new(&app_dir).open("Test");
+    std::fs::create_dir_all(profile.directory()).unwrap();
+    std::fs::write(profile_ini(&profile), contents).unwrap();
+    profile
+}
+
 #[test]
 fn bsa_game_3_4_and_5_read_as_tes5_sse_and_fo4() {
     for (text, game) in [("3", Game::Tes5), ("4", Game::Sse), ("5", Game::Fo4)] {
         // A Mesh Target and Texture format too, whose missing keys would make the
         // Profile unreadable.
-        let ini = IniFile::parse(
+        let profile = profile_with_ini(
+            &format!("bsa-game-valid-{text}"),
             format!(
                 "[BSA]\r\nbsaGame={text}\r\n[Meshes]\r\nmeshesFileVersion=335675399\r\n\
                  meshesStream=100\r\nmeshesUser=12\r\n[Textures]\r\ntexturesFormat=98\r\n"
@@ -53,11 +63,7 @@ fn bsa_game_3_4_and_5_read_as_tes5_sse_and_fo4() {
             .as_bytes(),
         );
 
-        assert_eq!(
-            ProfileSettings::read(&ini).unwrap().bsa_game,
-            game,
-            "{text}"
-        );
+        assert_eq!(profile.load_settings().unwrap().bsa_game, game, "{text}");
     }
 }
 
@@ -67,10 +73,14 @@ fn any_other_bsa_game_makes_the_profile_unreadable_naming_the_value() {
     // other value — including 64-bit wrap-around (`2^32 + 4`), list values,
     // fractions, and non-numeric text — is refused rather than packed by
     // another game's rules.
-    for text in ["0", "1", "2", "6", "-4", "SSE", "4.0", "4294967300", "3, 4"] {
+    for (index, text) in ["0", "1", "2", "6", "-4", "SSE", "4.0", "4294967300", "3, 4"]
+        .into_iter()
+        .enumerate()
+    {
         // Include valid Mesh Target and Texture format keys so a broken
         // wrapping `bsaGame` read cannot fail on a later key by coincidence.
-        let ini = IniFile::parse(
+        let profile = profile_with_ini(
+            &format!("bsa-game-invalid-{index}"),
             format!(
                 "[BSA]\r\nbsaGame={text}\r\n[Meshes]\r\nmeshesFileVersion=335675399\r\n\
                  meshesStream=100\r\nmeshesUser=12\r\n[Textures]\r\ntexturesFormat=98\r\n"
@@ -78,7 +88,7 @@ fn any_other_bsa_game_makes_the_profile_unreadable_naming_the_value() {
             .as_bytes(),
         );
 
-        let error = ProfileSettings::read(&ini).unwrap_err();
+        let error = profile.load_settings().unwrap_err();
 
         assert!(
             matches!(
@@ -109,12 +119,13 @@ fn any_other_bsa_game_makes_the_profile_unreadable_naming_the_value() {
 #[test]
 fn a_missing_bsa_game_makes_the_profile_unreadable() {
     // A missing key reads as 0, which names no game CAO has rules for.
-    let ini = IniFile::parse(
+    let profile = profile_with_ini(
+        "bsa-game-missing",
         b"[BSA]\r\nbsaEnabled=true\r\n[Meshes]\r\nmeshesFileVersion=335675399\r\n\
           meshesStream=100\r\nmeshesUser=12\r\n[Textures]\r\ntexturesFormat=98\r\n",
     );
 
-    let error = ProfileSettings::read(&ini).unwrap_err();
+    let error = profile.load_settings().unwrap_err();
 
     assert!(
         matches!(
@@ -274,14 +285,14 @@ fn saving_an_unchanged_profile_ini_rewrites_the_shipped_bytes_but_the_fractional
     ] {
         let app_dir = common::copy_of_shipped(&format!("save-settings-{name}"));
         let profile = Profiles::new(&app_dir).open(name);
-        let original = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+        let original = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
         assert_eq!(original.matches(shipped_size).count(), 1, "{name}");
         let expected = original.replace(shipped_size, saved_size);
         let loaded = profile.load_settings().unwrap();
 
         profile.save_settings(&loaded).unwrap();
 
-        let saved = common::read(&profile.profile_ini());
+        let saved = common::read(&profile_ini(&profile));
         assert!(
             saved == expected.as_bytes(),
             "{name}:\n{}",
@@ -344,7 +355,7 @@ fn saving_options_writes_what_qt_writes_and_keeps_dead_keys() {
         "[Animations]\r\n",
         "bAnimationsOptimization=false\r\n",
     );
-    let saved = common::read(&profile.settings_ini());
+    let saved = common::read(&settings_ini(&profile));
     assert!(saved == expected.as_bytes(), "{}", common::show(&saved));
     assert_eq!(profile.load_options(&Options::default()).unwrap(), options);
 }
@@ -361,7 +372,7 @@ fn saved_settings_load_back_including_a_one_element_unwanted_format_list() {
     profile.save_settings(&settings).unwrap();
 
     assert_eq!(profile.load_settings().unwrap(), settings);
-    let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let saved = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
     assert!(saved.contains("texturesUnwantedFormats=85\r\n"), "{saved}");
     assert!(
         saved.contains("maxBsaUncompressedSize=2147483648\r\n"),
@@ -373,7 +384,7 @@ fn saved_settings_load_back_including_a_one_element_unwanted_format_list() {
     settings.textures_unwanted_formats.clear();
     profile.save_settings(&settings).unwrap();
     assert_eq!(profile.load_settings().unwrap(), settings);
-    let saved = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let saved = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
     assert!(saved.contains("texturesUnwantedFormats=\r\n"), "{saved}");
 }
 
@@ -388,7 +399,7 @@ fn saving_options_creates_a_missing_settings_ini() {
         profile.load_options(&Options::default()).unwrap(),
         Options::default()
     );
-    let saved = String::from_utf8(common::read(&profile.settings_ini())).unwrap();
+    let saved = String::from_utf8(common::read(&settings_ini(&profile))).unwrap();
     assert!(!saved.contains("bBsaProcessContent"), "{saved}");
 }
 
@@ -399,34 +410,114 @@ fn a_profile_without_profile_ini_is_unavailable() {
 
     assert!(matches!(
         profile.load_settings(),
-        Err(ProfileError::Unavailable { path }) if path == profile.profile_ini()
+        Err(ProfileError::Unavailable { path }) if path == profile_ini(&profile)
     ));
 }
 
 /// Appends `line` to `profile`'s `profile.ini`, keeping every byte before it.
-fn append_line(profile: &cao_profiles::Profile, line: &[u8]) {
-    let mut bytes = common::read(&profile.profile_ini());
+fn append_line(profile: &Profile, line: &[u8]) {
+    let mut bytes = common::read(&profile_ini(profile));
     bytes.extend_from_slice(line);
-    std::fs::write(profile.profile_ini(), &bytes).unwrap();
+    std::fs::write(profile_ini(profile), &bytes).unwrap();
 }
 
 #[test]
 fn a_format_error_makes_the_profile_unreadable() {
     // The GUI and Preparing share this read, so a line a save would drop is reported
     // when the Profile is selected rather than silently lost.
-    let app_dir = common::copy_of_shipped("settings-format-error");
-    let profile = Profiles::new(&app_dir).open("SSE");
-    append_line(&profile, b"stray words\r\n");
+    for (label, bad_line, expected_reason) in [
+        (
+            "missing-equals",
+            &b"stray words\r\n"[..],
+            "has no `=` and is not a comment",
+        ),
+        (
+            "unclosed-section",
+            &b"[Broken\r\n"[..],
+            "opens a section with `[` but never closes it with `]`",
+        ),
+    ] {
+        let app_dir = common::copy_of_shipped(&format!("settings-format-error-{label}"));
+        let profile = Profiles::new(&app_dir).open("SSE");
+        append_line(&profile, bad_line);
+
+        let error = profile.load_settings().unwrap_err();
+        let expected_path = profile.directory().join("profile.ini");
+        assert!(
+            matches!(
+                &error,
+                ProfileError::Malformed { path, line, reason }
+                    if *path == expected_path && *line == 22 && *reason == expected_reason
+            ),
+            "{label}: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{}` cannot be read: line 22 {expected_reason}",
+                expected_path.display()
+            ),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_ini_reports_a_read_error() {
+    let app_dir = common::scratch_dir("ini-read-error");
+    let profile = Profiles::new(&app_dir).open("Broken");
+    let profile_ini = profile.directory().join("profile.ini");
+    std::fs::create_dir_all(&profile_ini).unwrap();
 
     let error = profile.load_settings().unwrap_err();
+
     assert!(
         matches!(
             &error,
-            ProfileError::Malformed { path, error }
-                if *path == profile.profile_ini()
-                    && error.kind == FormatErrorKind::MissingEquals
+            ProfileError::Read { path, source }
+                if *path == profile_ini && std::error::Error::source(&error).is_some() && !source.to_string().is_empty()
         ),
         "{error:?}"
+    );
+    let ProfileError::Read { path, source } = &error else {
+        unreachable!();
+    };
+    assert_eq!(
+        error.to_string(),
+        format!("cannot read `{}`: {source}", path.display())
+    );
+}
+
+#[test]
+fn an_unwritable_ini_reports_a_write_error() {
+    let app_dir = common::copy_of_shipped("ini-write-error");
+    let profile = Profiles::new(&app_dir).open("SSE");
+    let settings_ini = profile.directory().join("settings.ini");
+    let original_permissions = std::fs::metadata(&settings_ini).unwrap().permissions();
+    let mut readonly = original_permissions.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&settings_ini, readonly).unwrap();
+
+    let result = profile.save_options(&Options::default());
+
+    // Restore original permissions before asserting so scratch cleanup always succeeds.
+    std::fs::set_permissions(&settings_ini, original_permissions).unwrap();
+
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ProfileError::Write { path, .. }
+                if *path == settings_ini && std::error::Error::source(&error).is_some()
+        ),
+        "{error:?}"
+    );
+    let ProfileError::Write { path, source } = &error else {
+        unreachable!();
+    };
+    assert_eq!(
+        error.to_string(),
+        format!("cannot write `{}`: {source}", path.display())
     );
 }
 
@@ -434,10 +525,10 @@ fn a_format_error_makes_the_profile_unreadable() {
 fn a_format_error_is_reported_before_an_unsupported_bsa_game() {
     let app_dir = common::copy_of_shipped("settings-format-error-first");
     let profile = Profiles::new(&app_dir).open("SSE");
-    let text = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+    let text = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
     let text = text.replace("bsaGame=4", "bsaGame=99");
     assert!(text.contains("bsaGame=99"));
-    std::fs::write(profile.profile_ini(), text).unwrap();
+    std::fs::write(profile_ini(&profile), text).unwrap();
     append_line(&profile, b"stray words\r\n");
 
     let error = profile.load_settings().unwrap_err();
@@ -462,9 +553,9 @@ fn a_format_error_is_reported_before_an_out_of_set_mesh_or_texture_value() {
     {
         let app_dir = common::copy_of_shipped(&format!("settings-format-error-first-{index}"));
         let profile = Profiles::new(&app_dir).open("SSE");
-        let text = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+        let text = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
         assert!(text.contains(from), "{from}");
-        std::fs::write(profile.profile_ini(), text.replace(from, to)).unwrap();
+        std::fs::write(profile_ini(&profile), text.replace(from, to)).unwrap();
         append_line(&profile, b"stray words\r\n");
 
         let error = profile.load_settings().unwrap_err();
@@ -500,7 +591,7 @@ fn a_missing_capability_or_texture_switch_loads_as_false() {
         let mut expected = profile.load_settings().unwrap();
         assert!(*field(&mut expected), "SSE ships {key}=true");
         *field(&mut expected) = false;
-        let text = String::from_utf8(common::read(&profile.profile_ini())).unwrap();
+        let text = String::from_utf8(common::read(&profile_ini(&profile))).unwrap();
         let prefix = format!("{key}=");
         let kept: Vec<&str> = text
             .split("\r\n")
@@ -511,7 +602,7 @@ fn a_missing_capability_or_texture_switch_loads_as_false() {
             text.split("\r\n").count(),
             "{key} is in the file"
         );
-        std::fs::write(profile.profile_ini(), kept.join("\r\n")).unwrap();
+        std::fs::write(profile_ini(&profile), kept.join("\r\n")).unwrap();
 
         assert_eq!(profile.load_settings().unwrap(), expected, "{key}");
     }
@@ -523,7 +614,7 @@ fn a_missing_capability_or_texture_switch_loads_as_false() {
 fn a_missing_create_dummies_key_leaves_dummy_plugins_on() {
     let app_dir = common::copy_of_shipped("settings-missing-create-dummies");
     let profile = Profiles::new(&app_dir).open("SSE");
-    let text = String::from_utf8(common::read(&profile.settings_ini())).unwrap();
+    let text = String::from_utf8(common::read(&settings_ini(&profile))).unwrap();
     let without: Vec<&str> = text
         .split("\r\n")
         .filter(|line| !line.starts_with("bBsaCreateDummies="))
@@ -533,7 +624,7 @@ fn a_missing_create_dummies_key_leaves_dummy_plugins_on() {
         text.split("\r\n").count(),
         "the key is shipped"
     );
-    std::fs::write(profile.settings_ini(), without.join("\r\n")).unwrap();
+    std::fs::write(settings_ini(&profile), without.join("\r\n")).unwrap();
     assert!(Options::default().bsa_create_dummies);
     assert!(
         profile
@@ -543,7 +634,7 @@ fn a_missing_create_dummies_key_leaves_dummy_plugins_on() {
     );
 
     let off = text.replace("bBsaCreateDummies=true", "bBsaCreateDummies=false");
-    std::fs::write(profile.settings_ini(), off).unwrap();
+    std::fs::write(settings_ini(&profile), off).unwrap();
     assert!(
         !profile
             .load_options(&Options::default())
@@ -608,16 +699,30 @@ fn a_missing_common_ini_is_dark_shows_tutorials_and_is_a_first_start() {
 
 #[test]
 fn an_explicit_light_theme_choice_is_honoured() {
-    let ini = IniFile::parse(b"[General]\r\nbDarkMode=false\r\n");
+    let app_dir = common::scratch_dir("common-light-theme");
+    let profiles = Profiles::new(&app_dir);
+    std::fs::create_dir_all(profiles.root()).unwrap();
+    std::fs::write(
+        profiles.root().join("common.ini"),
+        b"[General]\r\nbDarkMode=false\r\n",
+    )
+    .unwrap();
 
-    assert!(!CommonSettings::read(&ini).dark_mode);
+    assert!(!profiles.load_common().unwrap().dark_mode);
 }
 
 #[test]
 fn a_common_ini_without_a_theme_key_is_dark() {
-    let ini = IniFile::parse(b"[General]\r\nprofile=SSE\r\n");
+    let app_dir = common::scratch_dir("common-without-theme");
+    let profiles = Profiles::new(&app_dir);
+    std::fs::create_dir_all(profiles.root()).unwrap();
+    std::fs::write(
+        profiles.root().join("common.ini"),
+        b"[General]\r\nprofile=SSE\r\n",
+    )
+    .unwrap();
 
-    assert!(CommonSettings::read(&ini).dark_mode);
+    assert!(profiles.load_common().unwrap().dark_mode);
 }
 
 #[test]

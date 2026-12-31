@@ -151,7 +151,7 @@ impl Options {
     /// folder follows the user between profiles: every shipped `settings.ini`
     /// has `userPath=`. When the file does not exist, all of `current` is
     /// kept instead; see [`crate::Profile::load_options`].
-    pub fn read(ini: &IniFile, current: &Self) -> Self {
+    pub(crate) fn read(ini: &IniFile, current: &Self) -> Self {
         let flag = |key| ini.value(key).to_bool();
         let number = |key| ini.value(key).to_u32();
         let user_path = ini.value("userPath").to_qstring();
@@ -194,7 +194,7 @@ impl Options {
     /// Writes the model into `settings.ini`. Keys already in `ini` keep their
     /// place; missing keys are appended in the order below. Keys the model
     /// does not hold are left alone.
-    pub fn write(&self, ini: &mut IniFile) {
+    pub(crate) fn write(&self, ini: &mut IniFile) {
         ini.set("bDryRun", self.dry_run);
         ini.set("bDebugLog", self.debug_log);
         ini.set("mode", self.mode.number());

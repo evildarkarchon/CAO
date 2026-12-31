@@ -24,7 +24,7 @@ pub struct CommonSettings {
 impl CommonSettings {
     /// Reads the model from `common.ini` as C++'s GUI reads it. A missing file reads
     /// like an empty one.
-    pub fn read(ini: &IniFile) -> Self {
+    pub(crate) fn read(ini: &IniFile) -> Self {
         Self {
             profile: ini.value("profile").to_qstring(),
             show_advanced_settings: ini.value("bShowAdvancedSettings").to_bool(),
@@ -40,7 +40,7 @@ impl CommonSettings {
     /// Writes the model into `common.ini`, in the order C++ first writes the keys, so
     /// a new file matches the shipped one. Keys the model does not hold are left
     /// alone.
-    pub fn write(&self, ini: &mut IniFile) {
+    pub(crate) fn write(&self, ini: &mut IniFile) {
         ini.set("profile", self.profile.as_str());
         ini.set("bShowAdvancedSettings", self.show_advanced_settings);
         ini.set("bDarkMode", self.dark_mode);

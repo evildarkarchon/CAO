@@ -157,13 +157,12 @@ fn a_malformed_profile_ini_is_reported_on_selection_and_never_rewritten() {
     };
     assert_eq!(title, "Profile");
     // The shipped file has 21 lines, so the appended one is line 22.
-    let path = Profiles::new(&app_dir).open("SSE").profile_ini();
     assert_eq!(
         *text,
         format!(
             "The profile `SSE` could not be read: `{}` cannot be read: \
              line 22 has no `=` and is not a comment",
-            path.display()
+            profile_ini.display()
         )
     );
     for tab in ["BSA", "Meshes", "Textures", "Animations"] {
