@@ -1,15 +1,14 @@
-//! Plugin and Archive names: parsing a name into its stem, counter and suffix,
-//! and rendering it back.
+//! Plugin and Archive names: purely in-process parsing of a name into its stem,
+//! counter and suffix, and rendering it back.
 
 use std::path::{Path, PathBuf};
 
-use crate::error::ArchiveRulesError;
 use crate::settings::ArchiveRules;
 
 /// What separates a name from its suffix: `Name - Textures`.
 const SUFFIX_SEPARATOR: &str = " - ";
 
-/// Which names an [`ArchiveName`] parses: plugins or Archives.
+/// Which kind of name an [`ArchiveName`] parsed: a plugin or an Archive.
 ///
 /// [`ArchiveName`]'s derived ordering compares this field last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -71,60 +70,20 @@ impl ArchiveName {
         } else {
             return None;
         };
-        Some(Self::from_parts(path, stem, ext, rules, kind))
-    }
-
-    /// Parses `path` as a name of `kind` under `rules`, or `None` when its
-    /// extension is not one of the game's, or its file name is missing or not
-    /// Unicode.
-    ///
-    /// Extensions match ignoring ASCII case, as Windows and the games do: mods
-    /// ship `Foo.ESP` and `Foo.BSA`. [`ArchiveName::ext`] keeps the spelling
-    /// on disk, so [`ArchiveName::full_path`] still names the file that was
-    /// parsed.
-    ///
-    /// Parsing strips trailing digits as a counter, then strips the text after
-    /// the last ` - ` when it matches one of the game's suffixes, then tries
-    /// trailing digits again if no counter was found yet. This never touches
-    /// the filesystem; [`list_plugins`] and [`list_archives`] skip
-    /// directories.
-    pub fn make(path: &Path, rules: &ArchiveRules, kind: NameKind) -> Option<Self> {
-        let file_name = path.file_name()?.to_str()?;
-        let (stem, ext) = split_file_name(file_name);
-        let known = match kind {
-            NameKind::Plugin => rules
-                .plugin_extensions
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(ext)),
-            NameKind::Archive => rules.extension.eq_ignore_ascii_case(ext),
-        };
-        if !known {
-            return None;
-        }
-        Some(Self::from_parts(path, stem, ext, rules, kind))
-    }
-
-    fn from_parts(
-        path: &Path,
-        stem: &str,
-        ext: &str,
-        rules: &ArchiveRules,
-        kind: NameKind,
-    ) -> Self {
         let mut name = stem.to_owned();
         let mut counter = eat_digits(&mut name);
         let suffix = eat_suffix(&mut name, rules);
         if counter.is_none() {
             counter = eat_digits(&mut name);
         }
-        Self {
+        Some(Self {
             dir: path.parent().map(Path::to_path_buf).unwrap_or_default(),
             name,
             suffix,
             ext: ext.to_owned(),
             counter,
             kind,
-        }
+        })
     }
 
     /// The stem this name renders as: name, then counter, then ` - ` and the
@@ -147,62 +106,6 @@ impl ArchiveName {
     pub fn full_path(&self) -> PathBuf {
         self.dir.join(self.full_name() + &self.ext)
     }
-}
-
-/// Lists the plugins directly in `dir` (not recursively) under `rules`, in
-/// directory order.
-///
-/// # Errors
-///
-/// [`ArchiveRulesError::Io`] when `dir` cannot be listed, and
-/// [`ArchiveRulesError::NonUnicodeName`] for any non-directory entry whose
-/// name is not Unicode.
-pub fn list_plugins(
-    dir: &Path,
-    rules: &ArchiveRules,
-) -> Result<Vec<ArchiveName>, ArchiveRulesError> {
-    list(dir, rules, NameKind::Plugin)
-}
-
-/// Lists the Archives directly in `dir` (not recursively) under `rules`, in
-/// directory order.
-///
-/// # Errors
-///
-/// As [`list_plugins`].
-pub fn list_archives(
-    dir: &Path,
-    rules: &ArchiveRules,
-) -> Result<Vec<ArchiveName>, ArchiveRulesError> {
-    list(dir, rules, NameKind::Archive)
-}
-
-/// Lists the non-directory entries of `dir` that parse as names of `kind`.
-fn list(
-    dir: &Path,
-    rules: &ArchiveRules,
-    kind: NameKind,
-) -> Result<Vec<ArchiveName>, ArchiveRulesError> {
-    let io_error = |source| ArchiveRulesError::Io {
-        path: dir.to_path_buf(),
-        source,
-    };
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(io_error)? {
-        let path = entry.map_err(io_error)?.path();
-        // `is_dir` follows links; a broken link is not a directory and is
-        // parsed like a file. Directories are skipped before checking Unicode.
-        if path.is_dir() {
-            continue;
-        }
-        if path.file_name().and_then(|name| name.to_str()).is_none() {
-            return Err(ArchiveRulesError::NonUnicodeName { path });
-        }
-        if let Some(name) = ArchiveName::make(&path, rules, kind) {
-            names.push(name);
-        }
-    }
-    Ok(names)
 }
 
 /// Moves the trailing ASCII digits of `name` into the returned counter.
