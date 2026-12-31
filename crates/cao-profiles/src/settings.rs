@@ -44,11 +44,11 @@ impl ClosedSet for Game {
 
 /// A profile's `profile.ini`: the per-game settings for a profile.
 ///
-/// Bools read with `QVariant`'s conversions, so a missing one is `false`, never a
-/// default, and a missing maximum Archive size is not given; `bsaGame`, each
-/// Mesh Target axis, and the Texture format are closed sets ([`crate::ClosedSet`])
-/// that `0` is outside, so a missing one is unreadable. Keys this model does not
-/// hold, such as the dead `[Animations] animationFormat` (deviation 10), are
+/// Bools use lenient QSettings-compatible reading so a missing one is `false`,
+/// never a default, and a missing maximum Archive size is not given; `bsaGame`,
+/// each Mesh Target axis, and the Texture format are closed sets
+/// ([`crate::ClosedSet`]) that `0` is outside, so a missing one is unreadable.
+/// Keys this model does not hold, such as `[Animations] animationFormat`, are
 /// never read and survive a save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileSettings {
@@ -96,10 +96,11 @@ pub struct ProfileSettings {
 }
 
 impl ProfileSettings {
-    /// Reads the model from `profile.ini`. Bools keep `QVariant`'s lenient
-    /// reading (a missing key is `false`), while every value with a closed set
-    /// or a unit is checked, so a value CAO cannot act on makes the Profile
-    /// unreadable instead of being replaced on the next save.
+    /// Reads the model from `profile.ini`. Bools use lenient
+    /// QSettings-compatible reading (a missing key is `false`), while every
+    /// value with a closed set or a unit is checked, so a value CAO cannot act
+    /// on makes the Profile unreadable instead of being replaced on the next
+    /// save.
     ///
     /// # Errors
     /// [`ProfileError::UnsupportedValue`] when `bsaGame`, a Mesh Target axis, or
@@ -127,9 +128,9 @@ impl ProfileSettings {
         })
     }
 
-    /// Writes the model into `profile.ini` in the shipped files' key order, so a
-    /// missing key is appended in its section where QSettings appends it. Keys
-    /// the model does not hold are left alone.
+    /// Writes the model into `profile.ini` in the shipped files' key order,
+    /// appending missing keys to their section. Keys the model does not hold
+    /// are left alone.
     pub(crate) fn write(&self, ini: &mut IniFile) {
         ini.set("BSA/bsaEnabled", self.bsa_enabled);
         self.max_bsa_uncompressed_size

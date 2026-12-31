@@ -8,8 +8,7 @@ use crate::ini::{IniError, Value};
 /// Why a profile could not be loaded, saved or created.
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
-    /// The profile has no `profile.ini`, so it is not a profile (C++: "Selected
-    /// profile is unavailable").
+    /// The profile has no `profile.ini`, so it is not a profile.
     #[error("the profile has no `{}`", path.display())]
     Unavailable { path: PathBuf },
     /// An INI file exists but could not be read.
@@ -26,7 +25,7 @@ pub enum ProfileError {
         #[source]
         source: io::Error,
     },
-    /// `profile.ini` has a line QSettings rejects, which a save would drop.
+    /// `profile.ini` has a malformed INI line that a save would drop.
     /// [`crate::Profile::load_settings`] reports this, so the GUI and Preparing
     /// both refuse the Profile rather than lose the line.
     #[error("`{}` cannot be read: line {line} {reason}", path.display())]

@@ -1,27 +1,21 @@
-//! A port of Qt 5.15's QSettings INI reader and writer (IniFormat on Windows).
+//! QSettings-compatible INI reader and writer.
 //!
-//! CAO keeps every setting in QSettings INI files: `profiles/common.ini` and each
-//! profile's `settings.ini` and `profile.ini`. This module reads them the way Qt
-//! does, so existing profiles load unchanged, and writes exactly what Qt writes, so
-//! the C++ build can read every file Rust saves.
+//! CAO keeps settings in QSettings-format INI files: `profiles/common.ini` and each
+//! profile's `settings.ini` and `profile.ini`. This module reads existing users'
+//! QSettings INI files unchanged (including legacy `@Variant(…)` and `@Invalid()`
+//! values, quoting, escapes, line continuations, and multi-line quoted values) and
+//! preserves unknown keys across atomic saves.
 //!
-//! Keys are full paths as QSettings names them: `"Textures/texturesFormat"`, or
-//! `"profile"` for a root key under `[General]`. Lookup ignores case; writing keeps
-//! each key's original spelling and place.
+//! Keys are full paths (`"Textures/texturesFormat"`, or `"profile"` for a root key
+//! under `[General]`). Lookup ignores case; writing keeps each key's original
+//! spelling and place.
 //!
-//! Three recorded deviations from Qt (#476, items 12–14) change only how hand-edited
-//! files read, never what is written:
-//! - a plain scalar where a list is expected reads as a one-element list
+//! For hand-edited files, the reader also accepts:
+//! - a plain scalar where a list is expected, read as a one-element list
 //!   ([`Value::list_entries`]);
-//! - a line starting with `#` is a comment;
-//! - a file without a BOM decodes as UTF-8 when the whole file is valid UTF-8, and
-//!   as Latin-1 otherwise.
-//!
-//! One more difference is not on that list yet: a file that starts with a UTF-8 BOM
-//! reads as UTF-8 with the BOM skipped, as the spec's "BOM-UTF-8 reading" describes.
-//! Qt 5.15 itself leaves the BOM bytes in its root section, so it reports
-//! `FormatError` for such a file and can read its first key as `ï»¿key`. Qt never
-//! writes a BOM, so only hand-edited files can tell the difference.
+//! - a line starting with `#` as a comment;
+//! - UTF-8 with a leading BOM (BOM skipped) or without a BOM when the whole file is
+//!   valid UTF-8, falling back to Latin-1 otherwise.
 
 mod read;
 #[cfg(test)]
@@ -41,8 +35,8 @@ pub(crate) use value::Value;
 
 /// The settings of one INI file, in file order.
 ///
-/// Holds what QSettings would hold after reading the file: every key with its value,
-/// including keys CAO does not know, so a save keeps them.
+/// Holds every key with its value, including keys CAO does not know, so a save
+/// preserves them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IniFile {
     entries: Vec<Entry>,
@@ -58,10 +52,10 @@ struct Entry {
     value: Value,
 }
 
-/// A line QSettings cannot read, which sets its `FormatError` status.
+/// A malformed line encountered while parsing an INI file.
 ///
-/// The rest of the file is still read, as in Qt. A `profile.ini` with a format error
-/// is unreadable, in the GUI and in Preparing alike.
+/// The rest of the file is still read. A `profile.ini` with a format error is
+/// refused as unreadable, in the GUI and in Preparing alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FormatError {
     /// The 1-based physical line the error starts on.
@@ -69,7 +63,7 @@ pub(crate) struct FormatError {
     pub(crate) kind: FormatErrorKind,
 }
 
-/// The two lines QSettings rejects.
+/// The two syntax errors rejected while parsing an INI file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FormatErrorKind {
     /// A `[` section header with no `]` on its line.
@@ -114,19 +108,18 @@ pub(crate) enum IniError {
 }
 
 impl IniFile {
-    /// Empty settings, as QSettings has for a file that does not exist.
+    /// Empty settings, as for a file that does not exist.
     fn new() -> Self {
         Self::default()
     }
 
-    /// Reads INI bytes the way QSettings does. Never fails: a line Qt rejects is
+    /// Parses QSettings-compatible INI bytes. Never fails: a malformed line is
     /// recorded in [`IniFile::format_error`] and the rest of the file is still read.
     fn parse(bytes: &[u8]) -> Self {
         read::parse(bytes)
     }
 
-    /// Reads the INI file at `path`. A missing file gives empty settings, as in
-    /// QSettings.
+    /// Reads the INI file at `path`. A missing file gives empty settings.
     ///
     /// # Errors
     /// [`IniError::Read`] when the file exists but cannot be read.
@@ -141,7 +134,7 @@ impl IniFile {
         }
     }
 
-    /// The first line Qt would have rejected, if any (QSettings' `FormatError`).
+    /// The first malformed line encountered during parsing, if any.
     pub(crate) fn format_error(&self) -> Option<&FormatError> {
         self.format_error.as_ref()
     }
@@ -153,23 +146,21 @@ impl IniFile {
             .map(|&i| &self.entries[i].value)
     }
 
-    /// `QSettings::value(key)`: the value of `key`, ignoring case, or
-    /// [`Value::Invalid`] when it is missing, which converts to `false`, `0`, `""`
-    /// and `[]`.
+    /// The value of `key`, ignoring case, or [`Value::Invalid`] when it is missing,
+    /// which converts to `false`, `0`, `""` and `[]`.
     pub(crate) fn value(&self, key: &str) -> &Value {
         self.get(key).unwrap_or(&value::INVALID)
     }
 
-    /// `QSettings::setValue(key, value)`. An existing key, matched ignoring case,
-    /// keeps its spelling and place and takes the new value; a new key is appended to
-    /// its section, and a new section to the file.
+    /// Sets `key` to `value`. An existing key, matched ignoring case, keeps its
+    /// spelling and place and takes the new value; a new key is appended to its
+    /// section, and a new section to the file.
     pub(crate) fn set(&mut self, key: &str, value: impl Into<Value>) {
         self.insert(key.to_owned(), value.into());
     }
 
-    /// `QSettings::remove(key)` for a single key: drops `key`, matched ignoring
-    /// case, so a save leaves it out. Every other key keeps its place. Nothing
-    /// happens when `key` is missing.
+    /// Removes `key`, matched ignoring case, so a save leaves it out. Every other
+    /// key keeps its place. Nothing happens when `key` is missing.
     pub(crate) fn remove(&mut self, key: &str) {
         let Some(removed) = self.index.remove(&key.to_lowercase()) else {
             return;
@@ -184,9 +175,8 @@ impl IniFile {
     }
 
     /// Stores `value` under `key`, matching an existing key ignoring case. A match
-    /// keeps its first spelling and its place and takes the new value, which is how
-    /// the reader gets Qt's "last duplicate wins, in the first one's place"; a new key
-    /// goes at the end.
+    /// keeps its first spelling and its place and takes the new value (so duplicate
+    /// keys take the last value in the first key's place); a new key goes at the end.
     fn insert(&mut self, key: String, value: Value) {
         match self.index.get(&key.to_lowercase()) {
             Some(&i) => self.entries[i].value = value,
@@ -197,20 +187,16 @@ impl IniFile {
         }
     }
 
-    /// The whole file as QSettings writes it: ASCII, CRLF, sections in order.
-    /// Comments and the original formatting are not kept, as in Qt.
+    /// Serializes the file as ASCII with CRLF line endings and sections in order.
+    /// Comments and original formatting are not kept.
     fn to_bytes(&self) -> Vec<u8> {
         write::serialize(self)
     }
 
-    /// Rewrites the file at `path` atomically, as QSettings does through `QSaveFile`:
-    /// the bytes go to a temporary file in the same directory, which is flushed to
-    /// disk and then renamed over `path`. Missing parent directories are created,
-    /// as QSettings does. On failure `path` is untouched and the temporary file is
-    /// removed.
-    ///
-    /// Qt also takes a `<file>.lock` file; there is one CAO process per user, so this
-    /// does not.
+    /// Rewrites the file at `path` atomically: the bytes go to a temporary file in
+    /// the same directory, which is flushed to disk and then renamed over `path`.
+    /// Missing parent directories are created. On failure `path` is untouched and
+    /// the temporary file is removed.
     ///
     /// # Errors
     /// [`IniError::Write`] when the directory, the temporary file or the rename fails.

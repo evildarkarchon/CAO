@@ -1,8 +1,9 @@
 //! Profiles and settings for Cathedral Assets Optimizer.
 //!
-//! Existing `profiles/` INI files load unchanged:
+//! Existing users' QSettings `profiles/` INI files load unchanged and unknown
+//! keys survive saves:
 //! - [`Profiles`] finds the profiles under an app directory and creates new ones from
-//!   a base; [`Profile`] loads and saves one profile's files (#482).
+//!   a base; [`Profile`] loads and saves one profile's files.
 //! - The models represent the three INI layers: [`CommonSettings`] (`common.ini`,
 //!   which selects the profile), [`Options`] (a profile's `settings.ini`) and
 //!   [`ProfileSettings`] (its `profile.ini`). The auxiliary text files fall back to

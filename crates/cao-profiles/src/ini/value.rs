@@ -1,24 +1,23 @@
-//! INI values and the `QVariant` conversions CAO's C++ code relies on.
+//! INI values and QSettings-compatible scalar and list conversions.
 
-/// One INI value, as QSettings holds it after reading a file.
+/// One INI value read from or written to a QSettings-format file.
 ///
-/// Numbers and bools are not typed: QSettings reads every scalar as a string and
-/// converts it when asked, so they are [`Value::String`]. The getters copy
-/// `QVariant`'s conversions, including its leniency: text that does not parse reads
-/// as `0` or `false` rather than as an error.
+/// Numbers and bools are not typed on disk: every scalar reads as a string and
+/// converts on demand, so they are stored as [`Value::String`]. Lenient getters
+/// convert unparseable text to `0` or `false` rather than failing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
-    /// `@Invalid()`, an invalid `QVariant`. A missing key reads as this too, and Qt
-    /// writes an empty list this way.
+    /// `@Invalid()`, a missing key, or a legacy empty QSettings list.
     Invalid,
-    /// A string (`QString`). Qt reads `true`, `3` and `2104533975.04` as strings.
+    /// A string scalar (including numbers and bools such as `true`, `3`, and
+    /// `2104533975.04`).
     String(String),
-    /// A list split on unquoted commas (`QStringList`, or a `QVariantList` when an
-    /// element is `@`-encoded). Elements are never lists themselves.
+    /// A list split on unquoted commas. Elements are never lists themselves.
     List(Vec<Value>),
-    /// Any other `@…)` encoding (`@Variant(…)`, `@String(…)`, `@ByteArray(…)`, …),
-    /// kept as Qt's unescaped text so it is written back verbatim. Qt writes a
-    /// one-element list as `@Variant(…)`; [`Value::list_entries`] decodes that shape.
+    /// A QSettings `@…)` encoding (`@Variant(…)`, `@String(…)`, `@ByteArray(…)`, …),
+    /// kept verbatim so unknown keys survive saves unchanged. Legacy QSettings files
+    /// encode a one-element list as `@Variant(…)`; [`Value::list_entries`] decodes
+    /// that shape.
     Encoded(String),
 }
 
@@ -53,16 +52,14 @@ impl Value {
         }
     }
 
-    /// `QVariant::toString()`: a string as is, anything else as `""`.
-    ///
-    /// `@String(…)` is a string too. Lists read from a file always have two or more
-    /// elements, which Qt converts to `""`.
+    /// A string scalar as is (including `@String(…)`), or `""` for lists and other
+    /// non-string values.
     pub(crate) fn to_qstring(&self) -> String {
         self.as_str().unwrap_or_default().to_owned()
     }
 
-    /// `QVariant::toBool()`: a string is false only when it is empty, `0` or `false`
-    /// in any case, so `no` and `1` are true. Anything that is not a string is false.
+    /// Lenient boolean conversion: a string is false only when it is empty, `0`, or
+    /// `false` in any case, so `no` and `1` are true. Non-strings are false.
     pub(crate) fn to_bool(&self) -> bool {
         self.as_str().is_some_and(|text| {
             let lower = text.to_lowercase();
@@ -70,20 +67,19 @@ impl Value {
         })
     }
 
-    /// `QVariant::toLongLong()`: a base-10 integer with surrounding whitespace allowed,
-    /// or `0` when the text does not parse.
+    /// Base-10 64-bit integer parse with surrounding whitespace allowed, or `0`
+    /// when the text does not parse.
     pub(crate) fn to_i64(&self) -> i64 {
         self.as_str().map_or(0, parse_i64)
     }
 
-    /// `QVariant::toInt()`: [`Value::to_i64`] truncated to 32 bits, as Qt's
-    /// `int(qlonglong)` cast does, so `4294967297` reads as `1`.
+    /// [`Value::to_i64`] truncated to 32 bits, so `4294967297` reads as `1`.
     pub(crate) fn to_i32(&self) -> i32 {
         self.to_i64() as i32
     }
 
-    /// `QVariant::toUInt()`: an unsigned 64-bit parse truncated to 32 bits. A negative
-    /// number does not parse, so it reads as `0`.
+    /// Unsigned 64-bit parse truncated to 32 bits. Negative or unparseable text
+    /// reads as `0`.
     pub(crate) fn to_u32(&self) -> u32 {
         self.as_str()
             .map_or(0, |text| text.trim().parse::<u64>().unwrap_or(0) as u32)
@@ -92,8 +88,8 @@ impl Value {
     /// Each entry of a list value, unconverted, so a strict reader can check
     /// every entry at full width and quote it as written.
     ///
-    /// A comma list gives its elements, a plain scalar gives itself (deviation
-    /// 12), and `@Invalid()`, a missing key or an empty scalar give `[]`. A
+    /// A comma list gives its elements, a plain scalar gives itself, and
+    /// `@Invalid()`, a missing key, or an empty scalar give `[]`. A legacy
     /// `@Variant(…)` list's integers become their decimal text, untruncated.
     ///
     /// Returns `None` for something that is not empty and cannot be read as a
@@ -124,7 +120,8 @@ impl Value {
         super::write::value_text(self)
     }
 
-    /// The text Qt converts from: a plain string, or the inside of `@String(…)`.
+    /// The text scalar conversions read from: a plain string, or the inside of
+    /// `@String(…)`.
     fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(text) => Some(text),
@@ -139,20 +136,19 @@ fn parse_i64(text: &str) -> i64 {
     text.trim().parse().unwrap_or(0)
 }
 
-/// Decodes the payload of `@Variant(…)` as a `QVariantList` of integers, the shape
-/// Qt writes for a one-element list. `payload` is Qt's unescaped text, one Latin-1
-/// char per byte; the trailing `)` is ignored because the stream stops before it.
+/// Decodes the payload of a legacy QSettings `@Variant(…)` `QVariantList` of
+/// integers or strings so existing users' one-element lists still load unchanged.
+/// `payload` is the unescaped text, one Latin-1 char per byte; the trailing `)` is
+/// ignored because the stream stops before it.
 ///
 /// Each element is a [`Value::String`]: a `QString` as is, an integer as its
 /// decimal text at full width, so the caller picks how to convert it.
 ///
-/// Returns `None` when the payload is not a `QVariantList`, when Qt would fail to
-/// read its elements (Qt's QDataStream then clears the container, so Qt itself
-/// reads `[]`), or when an element has a type CAO never writes (anything but the
-/// integer types and `QString`). [`Value::list_entries`] reports all of these as
+/// Returns `None` when the payload is not a `QVariantList`, is truncated, or holds an
+/// unsupported element type. [`Value::list_entries`] reports all of these as
 /// unreadable.
 fn decode_variant_list(payload: &str) -> Option<Vec<Value>> {
-    // `QString::toLatin1` turns anything above U+00FF into `?`.
+    // Non-Latin-1 code units map to `?`, matching QSettings' Latin-1 payload bytes.
     let bytes: Vec<u8> = payload
         .encode_utf16()
         .map(|unit| u8::try_from(unit).unwrap_or(b'?'))
@@ -166,8 +162,7 @@ fn decode_variant_list(payload: &str) -> Option<Vec<Value>> {
     for _ in 0..count {
         // Qt_4_0 streams carry no null flag after the type id.
         let element = match stream.u32()? {
-            // The bits as Qt's `QVariant::toInt()` would see them: `Int` signed,
-            // `UInt` unsigned, and the 64-bit types at their own signedness.
+            // Decode each integer type at its own signedness and width.
             TYPE_INT => (stream.u32()? as i32).to_string(),
             TYPE_UINT => stream.u32()?.to_string(),
             TYPE_LONGLONG => (stream.u64()? as i64).to_string(),
@@ -229,7 +224,7 @@ impl From<String> for Value {
 }
 
 impl From<bool> for Value {
-    /// Qt writes bools as `true` and `false`.
+    /// Booleans serialize as `true` and `false`.
     fn from(value: bool) -> Self {
         Self::String(if value { "true" } else { "false" }.to_owned())
     }
