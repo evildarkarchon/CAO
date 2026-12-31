@@ -47,13 +47,13 @@ impl ReadArchive {
         let inner = match format {
             FileFormat::TES3 => tes3::Archive::read(&file)
                 .map(Inner::Tes3)
-                .map_err(|source| Error::Archive(format!("`{}`: {source}", path.display())))?,
+                .map_err(|source| super::archive_error(path, source))?,
             FileFormat::TES4 => tes4::Archive::read(&file)
                 .map(|(archive, options)| Inner::Tes4(archive, options))
-                .map_err(|source| Error::Archive(format!("`{}`: {source}", path.display())))?,
+                .map_err(|source| super::archive_error(path, source))?,
             FileFormat::FO4 => fo4::Archive::read(&file)
                 .map(|(archive, options)| Inner::Fo4(archive, options))
-                .map_err(|source| Error::Archive(format!("`{}`: {source}", path.display())))?,
+                .map_err(|source| super::archive_error(path, source))?,
         };
         Ok(Self {
             path: path.to_path_buf(),
@@ -145,9 +145,8 @@ impl ReadArchive {
                 let file = stored_names(name)
                     .find_map(|stored| archive.get(&tes3::ArchiveKey::from(stored)))
                     .ok_or_else(missing)?;
-                file.write(out).map_err(|source| {
-                    Error::Archive(format!("`{}`: {source}", self.path.display()))
-                })
+                file.write(out)
+                    .map_err(|source| super::archive_error(&self.path, source))
             }
             Inner::Tes4(archive, options) => {
                 let normalized = name.replace('/', "\\");
@@ -159,17 +158,15 @@ impl ReadArchive {
                             .find_map(|stored| directory.get(&tes4::DirectoryKey::from(stored)))
                     })
                     .ok_or_else(missing)?;
-                file.write(out, &options.into()).map_err(|source| {
-                    Error::Archive(format!("`{}`: {source}", self.path.display()))
-                })
+                file.write(out, &options.into())
+                    .map_err(|source| super::archive_error(&self.path, source))
             }
             Inner::Fo4(archive, options) => {
                 let file = stored_names(name)
                     .find_map(|stored| archive.get(&fo4::ArchiveKey::from(stored)))
                     .ok_or_else(missing)?;
-                file.write(out, &options.into()).map_err(|source| {
-                    Error::Archive(format!("`{}`: {source}", self.path.display()))
-                })
+                file.write(out, &options.into())
+                    .map_err(|source| super::archive_error(&self.path, source))
             }
         }
     }

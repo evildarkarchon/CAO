@@ -156,13 +156,9 @@ fn assert_same_texture(actual: &[u8], expected: &[u8]) {
 }
 
 /// The version, flags, and archive types of a TES4 archive, read with `ba2`.
-fn tes4_header(path: &Path) -> (tes4::Version, u32, u16) {
+fn tes4_header(path: &Path) -> (tes4::Version, tes4::ArchiveFlags, tes4::ArchiveTypes) {
     let (_, options) = tes4::Archive::read(path).unwrap();
-    (
-        options.version(),
-        options.flags().bits(),
-        options.types().bits(),
-    )
+    (options.version(), options.flags(), options.types())
 }
 
 /// `len` bytes no compressor can shrink: an xorshift stream seeded by `seed`.
@@ -315,11 +311,36 @@ fn tes5_archives_are_v104_bsas_that_round_trip() {
     );
     let written = write_all(&root, &archives, &rules, true);
 
-    // Directory and file strings (0x3), plus COMPRESSED (0x4) except for the
+    let uncompressed_flags =
+        tes4::ArchiveFlags::DIRECTORY_STRINGS | tes4::ArchiveFlags::FILE_STRINGS;
+    let compressed_flags = uncompressed_flags | tes4::ArchiveFlags::COMPRESSED;
+
+    // Directory and file strings, plus COMPRESSED except for the
     // Incompressible Archive, which is never compressed.
-    assert_eq!(tes4_header(&written[0]), (tes4::Version::v104, 0x7, 0));
-    assert_eq!(tes4_header(&written[1]), (tes4::Version::v104, 0x3, 0));
-    assert_eq!(tes4_header(&written[2]), (tes4::Version::v104, 0x7, 0));
+    assert_eq!(
+        tes4_header(&written[0]),
+        (
+            tes4::Version::v104,
+            compressed_flags,
+            tes4::ArchiveTypes::empty(),
+        )
+    );
+    assert_eq!(
+        tes4_header(&written[1]),
+        (
+            tes4::Version::v104,
+            uncompressed_flags,
+            tes4::ArchiveTypes::empty(),
+        )
+    );
+    assert_eq!(
+        tes4_header(&written[2]),
+        (
+            tes4::Version::v104,
+            compressed_flags,
+            tes4::ArchiveTypes::empty(),
+        )
+    );
 
     // Names are stored lowercase with backslashes.
     assert_eq!(
@@ -339,17 +360,41 @@ fn sse_archives_are_v105_bsas_that_round_trip() {
     let rules = ArchiveRules::get(Game::Sse);
     let written = write_all(&root, &plan(&root, &rules), &rules, true);
     assert_eq!(written.len(), 3);
-    assert_eq!(tes4_header(&written[0]), (tes4::Version::v105, 0x7, 0));
-    assert_eq!(tes4_header(&written[1]), (tes4::Version::v105, 0x3, 0));
-    assert_eq!(tes4_header(&written[2]), (tes4::Version::v105, 0x7, 0));
+    let uncompressed_flags =
+        tes4::ArchiveFlags::DIRECTORY_STRINGS | tes4::ArchiveFlags::FILE_STRINGS;
+    let compressed_flags = uncompressed_flags | tes4::ArchiveFlags::COMPRESSED;
+    assert_eq!(
+        tes4_header(&written[0]),
+        (
+            tes4::Version::v105,
+            compressed_flags,
+            tes4::ArchiveTypes::empty(),
+        )
+    );
+    assert_eq!(
+        tes4_header(&written[1]),
+        (
+            tes4::Version::v105,
+            uncompressed_flags,
+            tes4::ArchiveTypes::empty(),
+        )
+    );
+    assert_eq!(
+        tes4_header(&written[2]),
+        (
+            tes4::Version::v105,
+            compressed_flags,
+            tes4::ArchiveTypes::empty(),
+        )
+    );
     for archive in &written {
         assert_round_trips(archive, &root);
     }
 
     let (bsa, options) = tes4::Archive::read(written[0].as_path()).unwrap();
     assert_eq!(options.version(), tes4::Version::v105);
-    assert_eq!(options.flags().bits(), 0x7);
-    assert_eq!(options.types().bits(), 0);
+    assert_eq!(options.flags(), compressed_flags);
+    assert_eq!(options.types(), tes4::ArchiveTypes::empty());
     assert!(
         bsa.iter()
             .flat_map(|(_, directory)| directory.iter())
@@ -373,8 +418,17 @@ fn uncompressed_bsas_leave_the_compressed_flag_off() {
     let root = mod_root("round_trip_sse_uncompressed");
     let rules = ArchiveRules::get(Game::Sse);
     let written = write_all(&root, &plan(&root, &rules), &rules, false);
+    let uncompressed_flags =
+        tes4::ArchiveFlags::DIRECTORY_STRINGS | tes4::ArchiveFlags::FILE_STRINGS;
     for archive in &written {
-        assert_eq!(tes4_header(archive), (tes4::Version::v105, 0x3, 0));
+        assert_eq!(
+            tes4_header(archive),
+            (
+                tes4::Version::v105,
+                uncompressed_flags,
+                tes4::ArchiveTypes::empty(),
+            )
+        );
         let (bsa, _) = tes4::Archive::read(archive.as_path()).unwrap();
         assert!(
             bsa.iter()

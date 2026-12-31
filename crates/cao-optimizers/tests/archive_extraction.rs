@@ -51,7 +51,6 @@ fn an_sse_apply_extracts_a_bsa_then_backs_up_or_deletes_its_source() {
         let archive = mod_root.join("Mod.bsa");
         write_sse_bsa(
             &archive,
-            true,
             &[
                 ("textures/shared.dds", b"archived texture".to_vec()),
                 ("meshes/armor/cuirass.nif", b"archived mesh".repeat(40)),
@@ -104,7 +103,6 @@ fn an_sse_apply_packs_what_it_extracted_into_an_archive_at_the_sources_name() {
     let archived_mesh = b"archived mesh".repeat(40);
     write_sse_bsa(
         &archive,
-        true,
         &[("meshes/armor/cuirass.nif", archived_mesh.as_slice())],
     );
 
@@ -190,7 +188,6 @@ fn fo4_dx10_cubemaps_in_bc7_bc6h_and_srgb_extract() {
     write_fo4_dx10_ba2(&mod_root.join("Mod - Textures.ba2"), &sources);
     write_fo4_gnrl_ba2(
         &mod_root.join("Mod - Main.ba2"),
-        true,
         &[("scripts/quest.pex", b"compiled script".repeat(20))],
     );
 

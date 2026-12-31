@@ -18,12 +18,12 @@ pub struct BsaEntry {
     pub compressed: bool,
 }
 
-/// Writes an SSE Standard BSA (`v105`, directory and file strings) at `out`
-/// holding `files`, each a game path with its raw bytes.
+/// Writes a compressed SSE Standard BSA (`v105`, directory and file strings) at
+/// `out` holding `files`, each a game path with its raw bytes.
 ///
 /// Entries are read from memory, so no source mappings are held when this
 /// returns.
-pub fn write_sse_bsa(out: &Path, compress: bool, files: &[(&str, impl AsRef<[u8]>)]) {
+pub fn write_sse_bsa(out: &Path, files: &[(&str, impl AsRef<[u8]>)]) {
     let compression = tes4::FileCompressionOptions::builder()
         .version(tes4::Version::v105)
         .build();
@@ -33,18 +33,12 @@ pub fn write_sse_bsa(out: &Path, compress: bool, files: &[(&str, impl AsRef<[u8]
         let (directory, file_name) = normalized.rsplit_once('\\').unwrap_or(("", &normalized));
         let directory_key = tes4::ArchiveKey::from(directory);
         let file_key = tes4::DirectoryKey::from(file_name);
-        let mut file = tes4::File::from_decompressed(bytes.as_ref());
-        if compress {
-            let packed = file.compress(&compression).unwrap();
-            if packed.len() + std::mem::size_of::<u32>() < file.len() {
-                file = packed;
-            }
-        }
+        let file = tes4::File::from_decompressed(bytes.as_ref())
+            .compress(&compression)
+            .unwrap();
         match archive.get_mut(&directory_key) {
             Some(entries) => {
-                if entries.get(&file_key).is_none() {
-                    entries.insert(file_key, file);
-                }
+                entries.insert(file_key, file);
             }
             None => {
                 let entries: tes4::Directory = [(file_key, file)].into_iter().collect();
@@ -52,24 +46,25 @@ pub fn write_sse_bsa(out: &Path, compress: bool, files: &[(&str, impl AsRef<[u8]
             }
         }
     }
-    let mut flags = tes4::ArchiveFlags::DIRECTORY_STRINGS | tes4::ArchiveFlags::FILE_STRINGS;
-    if compress {
-        flags |= tes4::ArchiveFlags::COMPRESSED;
-    }
     let options = tes4::ArchiveOptions::builder()
         .version(tes4::Version::v105)
-        .flags(flags)
+        .flags(
+            tes4::ArchiveFlags::DIRECTORY_STRINGS
+                | tes4::ArchiveFlags::FILE_STRINGS
+                | tes4::ArchiveFlags::COMPRESSED,
+        )
         .types(tes4::ArchiveTypes::empty())
         .build();
     write_file(out, |handle| archive.write(handle, &options).unwrap());
 }
 
-/// Writes an FO4 Main (`GNRL`) BA2 with a name table at `out` holding `files`.
+/// Writes a compressed FO4 Main (`GNRL`) BA2 with a name table at `out` holding
+/// `files`.
 ///
 /// Entries are read from memory, so no source mappings are held when this
 /// returns.
-pub fn write_fo4_gnrl_ba2(out: &Path, compress: bool, files: &[(&str, impl AsRef<[u8]>)]) {
-    write_fo4_ba2(out, fo4::Format::GNRL, compress, files);
+pub fn write_fo4_gnrl_ba2(out: &Path, files: &[(&str, impl AsRef<[u8]>)]) {
+    write_fo4_ba2(out, fo4::Format::GNRL, files);
 }
 
 /// Writes an FO4 Textures (`DX10`) BA2 with a name table, compression, and
@@ -78,35 +73,23 @@ pub fn write_fo4_gnrl_ba2(out: &Path, compress: bool, files: &[(&str, impl AsRef
 /// Entries are read from memory, so no source mappings are held when this
 /// returns.
 pub fn write_fo4_dx10_ba2(out: &Path, files: &[(&str, impl AsRef<[u8]>)]) {
-    write_fo4_ba2(out, fo4::Format::DX10, true, files);
+    write_fo4_ba2(out, fo4::Format::DX10, files);
 }
 
-fn write_fo4_ba2(
-    out: &Path,
-    format: fo4::Format,
-    compress: bool,
-    files: &[(&str, impl AsRef<[u8]>)],
-) {
-    let compression_result = if compress {
-        CompressionResult::Compressed
-    } else {
-        CompressionResult::Decompressed
-    };
+fn write_fo4_ba2(out: &Path, format: fo4::Format, files: &[(&str, impl AsRef<[u8]>)]) {
     let read_options = fo4::FileReadOptions::builder()
         .format(format)
         .compression_format(fo4::CompressionFormat::Zip)
         .compression_level(fo4::CompressionLevel::FO4)
-        .compression_result(compression_result)
+        .compression_result(CompressionResult::Compressed)
         .mip_chunk_width(512)
         .mip_chunk_height(512)
         .build();
     let mut archive = fo4::Archive::new();
     for (game_path, bytes) in files {
         let key = fo4::ArchiveKey::from(game_path.replace('/', "\\"));
-        if archive.get(&key).is_none() {
-            let file = fo4::File::read(ba2::Borrowed(bytes.as_ref()), &read_options).unwrap();
-            archive.insert(key, file);
-        }
+        let file = fo4::File::read(ba2::Borrowed(bytes.as_ref()), &read_options).unwrap();
+        archive.insert(key, file);
     }
     let options = fo4::ArchiveOptions::builder()
         .format(format)

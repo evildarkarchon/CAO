@@ -15,13 +15,13 @@ mod round_trip_tests;
 #[cfg(test)]
 mod tests;
 
+use std::fmt;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use cao_archive_rules::ArchiveData;
 use cao_core::Error;
-use cao_core::run::{ArchiveEntry, ArchiveReader, ArchiveWriter, VolumeProbe};
+use cao_core::run::{ArchiveEntry, ArchiveReader, VolumeProbe};
 
 use self::read::ReadArchive;
 
@@ -99,22 +99,12 @@ impl VolumeProbe for VolumeProbes {
 
 /// The Archive writer over `ba2`.
 ///
-/// Stateless: each [`ArchiveData`] already carries its game's container format,
-/// size cap, and archive type from `cao-archive-rules`.
-pub struct ArchiveFileWriter;
+/// Stateless: each [`cao_archive_rules::ArchiveData`] already carries its
+/// game's container format, size cap, and archive type from
+/// `cao-archive-rules`.
+pub(crate) struct ArchiveFileWriter;
 
-impl ArchiveWriter for ArchiveFileWriter {
-    /// Writes `archive`'s planned files into `out`, reporting `archive_path`
-    /// in any error.
-    fn write(
-        &self,
-        archive: &ArchiveData,
-        compress: bool,
-        root: &Path,
-        archive_path: &Path,
-        out: &mut dyn Write,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(), Error> {
-        write::write_into(compress, archive, root, out, archive_path, cancelled)
-    }
+/// Formats a `ba2` or I/O failure on `path` as [`Error::Archive`].
+fn archive_error(path: &Path, source: impl fmt::Display) -> Error {
+    Error::Archive(format!("`{}`: {source}", path.display()))
 }
