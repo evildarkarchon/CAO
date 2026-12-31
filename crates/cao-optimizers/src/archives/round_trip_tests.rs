@@ -1,5 +1,5 @@
-//! Container round-trip and Windows-1252 Archived Asset name tests across
-//! [`ArchiveFileReader`] and [`ArchiveFileWriter`].
+//! Container round-trip, cancellation, and Windows-1252 Archived Asset name
+//! tests across [`ArchiveFileReader`] and [`ArchiveFileWriter`].
 //!
 //! Container headers, compression flags, and FO4 DX10 mip chunking are
 //! inspected directly with `ba2`; listing and extraction are driven through
@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ba2::prelude::*;
 use ba2::{fo4, tes4};
@@ -474,6 +475,96 @@ fn nothing_is_written_for_an_empty_archive() {
         .write(&empty, true, &dir, &out, &mut written, &|| false)
         .unwrap();
     assert!(written.is_empty());
+}
+
+/// Cancelling before reading stops [`ArchiveFileWriter::write`] before any
+/// source file is opened, returns [`Error::Cancelled`], and writes zero bytes
+/// for both BSA and BA2 containers.
+#[test]
+fn cancelling_before_reading_stops_archive_writing_with_zero_bytes() {
+    for (game, archive_name) in [(Game::Sse, "mod.bsa"), (Game::Fo4, "mod - Main.ba2")] {
+        for compress in [false, true] {
+            let root =
+                scratch_dir(&format!("cancel_before_read_{game:?}_{compress}")).join("Example");
+            let mut data = ArchiveData::new(&ArchiveRules::get(game), ArchiveType::Standard);
+            // A missing source path proves the pre-read check stops before
+            // opening the file (opening it would yield `Error::Archive`).
+            assert!(data.add_file(root.join(r"meshes\unopened.nif"), 64));
+            let planned = root.join(archive_name);
+            let mut written = Vec::new();
+            let calls = AtomicUsize::new(0);
+
+            let error = ArchiveFileWriter
+                .write(&data, compress, &root, &planned, &mut written, &|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+                .unwrap_err();
+
+            assert!(
+                matches!(error, Error::Cancelled),
+                "{game:?} compress={compress}: expected Error::Cancelled, got {error:?}"
+            );
+            assert!(
+                written.is_empty(),
+                "{game:?} compress={compress}: expected 0 bytes written, got {}",
+                written.len()
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{game:?} compress={compress}: expected pre-read cancellation on first check"
+            );
+        }
+    }
+}
+
+/// Cancelling after source reads succeed but before container writing starts
+/// stops [`ArchiveFileWriter::write`] on the post-read check, returns
+/// [`Error::Cancelled`], writes zero bytes, and releases every source mapping
+/// for both BSA and BA2 containers.
+#[test]
+fn cancelling_before_writing_after_reads_succeed_writes_zero_bytes() {
+    for (game, archive_name) in [(Game::Sse, "mod.bsa"), (Game::Fo4, "mod - Main.ba2")] {
+        for compress in [false, true] {
+            let root =
+                scratch_dir(&format!("cancel_before_write_{game:?}_{compress}")).join("Example");
+            let payload = b"NiTriShape ".repeat(100);
+            let source = write_file(&root, r"meshes\asset.nif", &payload);
+            let mut data = ArchiveData::new(&ArchiveRules::get(game), ArchiveType::Standard);
+            assert!(data.add_file(source.clone(), payload.len() as u64));
+            let planned = root.join(archive_name);
+            let mut written = Vec::new();
+            let calls = AtomicUsize::new(0);
+
+            // Call 0 is the pre-read check for the single source (returns false
+            // so reading and optional compression run to completion); call 1 is
+            // the post-read check immediately before writing to `out`.
+            let error = ArchiveFileWriter
+                .write(&data, compress, &root, &planned, &mut written, &|| {
+                    calls.fetch_add(1, Ordering::SeqCst) >= 1
+                })
+                .unwrap_err();
+
+            assert!(
+                matches!(error, Error::Cancelled),
+                "{game:?} compress={compress}: expected Error::Cancelled, got {error:?}"
+            );
+            assert!(
+                written.is_empty(),
+                "{game:?} compress={compress}: expected 0 bytes written, got {}",
+                written.len()
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "{game:?} compress={compress}: expected pre-read pass followed by post-read cancellation"
+            );
+            // Any uncompressed source mapping prepared before cancellation must
+            // be released before `write` returns.
+            std::fs::remove_file(&source).unwrap();
+        }
+    }
 }
 
 /// An Archive written into an output its caller created, as CAO fills a staged

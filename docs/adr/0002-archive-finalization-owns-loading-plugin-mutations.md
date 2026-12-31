@@ -5,3 +5,5 @@ Durable Loading Plugin creation and removal belong in Archive Finalization so pu
 Amended 2026-11-19 (audit FS-4): Archive Finalization no longer removes Dummy Plugins. Turning Dummy Plugins off now means CAO creates and removes no plugin, since a Dummy Plugin an earlier run created may be all that loads an Archive it packed. Creation stays at this boundary.
 
 Amended 2026-12-05: Pure Archive Rules, naming, classification, partitioning, and Dummy Plugin bytes moved out of `cao-archive` into the pure-Rust `cao-archive-rules` crate so `cao-core`, `cao-profiles`, and `cao-gui` use them directly without pulling in `ba2` or C++ dependencies. `cao-archive` now focuses solely on `ba2` container I/O, and Archive Finalization still owns Loading Plugin mutations.
+
+Amended 2026-12-30: Archive container I/O over `ba2` folded into crate-private `cao-optimizers::archives` and `cao-archive` was deleted (see [ADR-0009](0009-optimizers-owns-archive-container-io.md)). Archive Finalization still owns Loading Plugin mutations.

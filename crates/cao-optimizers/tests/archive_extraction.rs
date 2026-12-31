@@ -38,10 +38,9 @@ fn apply_extraction(app: &Path, profile: &str, mod_root: &Path, delete_backup: b
     options
 }
 
-/// Rust-only, through the production wiring: an SSE Apply run extracts an
-/// enabled BSA into the Effective Asset Tree, keeps the Loose Asset that
-/// shadows one entry, then backs the source up as `.bak` or deletes it,
-/// straight after extraction.
+/// Through the production wiring: an SSE Apply run extracts an enabled BSA into
+/// the Effective Asset Tree, keeps the Loose Asset that shadows one entry, then
+/// backs the source up as `.bak` or deletes it straight after extraction.
 #[test]
 fn an_sse_apply_extracts_a_bsa_then_backs_up_or_deletes_its_source() {
     let _serial = serial();
@@ -85,9 +84,9 @@ fn an_sse_apply_extracts_a_bsa_then_backs_up_or_deletes_its_source() {
     }
 }
 
-/// Rust-only, through the production wiring: an SSE Apply run extracts a BSA,
-/// deletes its source, then packs what extraction published, with the Loose
-/// Assets, into a new Archive at the source's own name.
+/// Through the production wiring: an SSE Apply run extracts a BSA, deletes its
+/// source, then packs what extraction published, with the Loose Assets, into a
+/// new Archive at the source's own name.
 ///
 /// Extraction and packing see the same Archive state: the reader that held
 /// the source mapped while extracting had released it, so the source could be
@@ -171,11 +170,11 @@ fn load_dds(path: &Path) -> (TexMetadata, Vec<u8>) {
     (info, image.pixels().to_vec())
 }
 
-/// **Deviation 7:** FO4 DX10 cubemaps in BC7, BC6H and sRGB formats, which
-/// only the DX10 DDS header can describe, extract successfully with every
-/// face intact. A Main BA2 extracts beside the Textures BA2 in the same run.
+/// FO4 DX10 cubemaps in BC7, BC6H and sRGB formats, which only the DX10 DDS
+/// header can describe, extract with every face intact. A Main BA2 extracts
+/// beside the Textures BA2 in the same run.
 #[test]
-fn deviation_7_fo4_dx10_cubemaps_in_bc7_bc6h_and_srgb_extract() {
+fn fo4_dx10_cubemaps_in_bc7_bc6h_and_srgb_extract() {
     let _serial = serial();
     let app = app_dir("extract-fo4-cubemaps");
     let mod_root = app.join("mods").join("Mod");
