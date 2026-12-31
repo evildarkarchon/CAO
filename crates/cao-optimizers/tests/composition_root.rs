@@ -8,7 +8,6 @@ mod common;
 
 use std::path::Path;
 
-use cao_archive::ReadArchive;
 use cao_core::execution::AssetExecutionFailure;
 use cao_core::routing::{
     AssetOperation, PolicyValidationError, ProfileCapabilities, ProfileCapability, RequestedWork,
@@ -522,14 +521,7 @@ fn a_run_under_a_small_archive_limit_splits_its_archives_at_that_limit() {
     assert_eq!(archives, [root.join("Mod.bsa"), root.join("Mod0.bsa")]);
     let packed: Vec<usize> = archives
         .iter()
-        .map(|archive| {
-            ReadArchive::open(archive)
-                .unwrap()
-                .expect("a known Archive format")
-                .archived_assets()
-                .unwrap()
-                .len()
-        })
+        .map(|archive| common::archive::read_bsa_entries(archive).len())
         .collect();
     // 400 + 400 fills the first Archive to 800 bytes; a third would take it
     // past 1000.
