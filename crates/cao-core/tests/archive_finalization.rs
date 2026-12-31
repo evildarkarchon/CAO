@@ -68,7 +68,7 @@ use cao_core::test_support::{
     Observed, RecordingSink, ScriptedToolset,
 };
 use cao_core::{Error, OperationFailure};
-use common::{archives_in, canonical, junction, scratch_dir};
+use common::{PathCleanup, archives_in, canonical, junction, scratch_dir};
 
 /// More bytes than any scenario needs.
 const UNLIMITED: u64 = u64::MAX;
@@ -2932,30 +2932,6 @@ fn finalization_releases_staged_handle_on_writer_cancel_error_and_panic() {
                     "{label}"
                 );
             }
-        }
-    }
-}
-
-/// Removes tracked files/junctions on drop so unpaired-surrogate entries and
-/// junction loops never remain in scratch directories after a test.
-struct PathCleanup(Vec<PathBuf>);
-
-impl PathCleanup {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn track(&mut self, path: PathBuf) -> PathBuf {
-        self.0.push(path.clone());
-        path
-    }
-}
-
-impl Drop for PathCleanup {
-    fn drop(&mut self) {
-        for path in self.0.iter().rev() {
-            let _ = std::fs::remove_file(path);
-            let _ = std::fs::remove_dir(path);
         }
     }
 }

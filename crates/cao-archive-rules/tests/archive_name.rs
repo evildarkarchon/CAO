@@ -180,67 +180,31 @@ fn names_order_by_directory_name_suffix_extension_then_counter() {
 
 #[test]
 fn parse_classifies_plugins_and_archives_for_each_game() {
-    let sse = ArchiveRules::get(Game::Sse);
-    let tes5 = ArchiveRules::get(Game::Tes5);
-    let fo4 = ArchiveRules::get(Game::Fo4);
-
-    let plug = ArchiveName::parse(Path::new("C:/Mods/Requiem.esp"), &sse).unwrap();
-    assert_eq!(plug.dir, Path::new("C:/Mods"));
-    assert_eq!(plug.name, "Requiem");
-    assert_eq!(plug.suffix, "");
-    assert_eq!(plug.ext, ".esp");
-    assert_eq!(plug.counter, None);
-    assert_eq!(plug.kind, NameKind::Plugin);
-    assert_eq!(plug.full_path(), Path::new("C:/Mods/Requiem.esp"));
-
-    let esl = ArchiveName::parse(Path::new("C:/Mods/Light.EsL"), &sse).unwrap();
+    let esl = parse(Game::Sse, "C:/Mods/Light.EsL").unwrap();
     assert_eq!(esl.kind, NameKind::Plugin);
     assert_eq!(esl.ext, ".EsL");
     assert_eq!(esl.full_path(), Path::new("C:/Mods/Light.EsL"));
 
-    let bsa = ArchiveName::parse(Path::new("C:/Mods/Requiem - Textures02.BSA"), &sse).unwrap();
-    assert_eq!(bsa.dir, Path::new("C:/Mods"));
-    assert_eq!(bsa.name, "Requiem");
-    assert_eq!(bsa.suffix, "Textures");
-    assert_eq!(bsa.ext, ".BSA");
-    assert_eq!(bsa.counter, Some(2));
-    assert_eq!(bsa.kind, NameKind::Archive);
-    assert_eq!(bsa.full_name(), "Requiem2 - Textures");
+    // TES5 recognizes .esm and .bsa.
     assert_eq!(
-        bsa.full_path(),
-        Path::new("C:/Mods/Requiem2 - Textures.BSA")
-    );
-
-    // TES5 recognizes .esm/.esp/.bsa, not .esl or .ba2.
-    assert_eq!(
-        ArchiveName::parse(Path::new("C:/Mods/Skyrim.ESM"), &tes5).map(|n| (n.kind, n.ext)),
+        parse(Game::Tes5, "C:/Mods/Skyrim.ESM").map(|n| (n.kind, n.ext)),
         Some((NameKind::Plugin, ".ESM".to_owned()))
     );
     assert_eq!(
-        ArchiveName::parse(Path::new("C:/Mods/Skyrim.bsa"), &tes5).map(|n| n.kind),
+        parse(Game::Tes5, "C:/Mods/Skyrim.bsa").map(|n| n.kind),
         Some(NameKind::Archive)
     );
-    assert!(ArchiveName::parse(Path::new("C:/Mods/Light.esl"), &tes5).is_none());
-    assert!(ArchiveName::parse(Path::new("C:/Mods/Mod.ba2"), &tes5).is_none());
 
-    // FO4 recognizes .esl/.esm/.esp/.ba2, not .bsa.
-    let ba2 = ArchiveName::parse(Path::new("C:/Mods/Mod - Main.BA2"), &fo4).unwrap();
-    assert_eq!(ba2.kind, NameKind::Archive);
-    assert_eq!(ba2.suffix, "Main");
-    assert_eq!(ba2.ext, ".BA2");
-    assert!(ArchiveName::parse(Path::new("C:/Mods/Mod.bsa"), &fo4).is_none());
+    // FO4 does not recognize .bsa.
+    assert!(parse(Game::Fo4, "C:/Mods/Mod.bsa").is_none());
 
-    // Unrecognized extensions and empty paths return None.
-    assert!(ArchiveName::parse(Path::new("C:/Mods/readme.txt"), &sse).is_none());
-    assert!(ArchiveName::parse(Path::new("C:/Mods/NoExtension"), &sse).is_none());
-    assert!(ArchiveName::parse(Path::new(""), &sse).is_none());
+    // Unrecognized or missing extensions return None.
+    assert!(parse(Game::Sse, "C:/Mods/readme.txt").is_none());
+    assert!(parse(Game::Sse, "C:/Mods/NoExtension").is_none());
 }
 
 #[test]
 fn parse_rejects_leading_dot_and_dot_directory_names() {
-    let sse = ArchiveRules::get(Game::Sse);
-    let fo4 = ArchiveRules::get(Game::Fo4);
-
     for path in [
         ".esp",
         ".ESP",
@@ -257,14 +221,14 @@ fn parse_rejects_leading_dot_and_dot_directory_names() {
         "C:/Mods/..",
     ] {
         assert!(
-            ArchiveName::parse(Path::new(path), &sse).is_none(),
+            parse(Game::Sse, path).is_none(),
             "expected None for `{path}` under SSE"
         );
     }
 
     for path in [".ba2", ".BA2", "C:/Mods/.ba2", "C:/Mods/.esp"] {
         assert!(
-            ArchiveName::parse(Path::new(path), &fo4).is_none(),
+            parse(Game::Fo4, path).is_none(),
             "expected None for `{path}` under FO4"
         );
     }

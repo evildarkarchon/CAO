@@ -67,19 +67,15 @@ pub(super) fn scan_mod_root(
         let Some(parsed) = ArchiveName::parse(&path, rules) else {
             continue;
         };
-        let metadata = entry.metadata().map_err(|error| {
+        let inspect_error = |error: std::io::Error| {
             ModRootScanStop::Failed(format!("Cannot inspect `{}`: {error}", path.display()))
-        })?;
+        };
+        let metadata = entry.metadata().map_err(inspect_error)?;
         let is_file = if metadata.is_symlink() || is_reparse_point(&metadata) {
             match std::fs::metadata(&path) {
                 Ok(target) => target.is_file(),
                 Err(error) if error.kind() == ErrorKind::NotFound => false,
-                Err(error) => {
-                    return Err(ModRootScanStop::Failed(format!(
-                        "Cannot inspect `{}`: {error}",
-                        path.display()
-                    )));
-                }
+                Err(error) => return Err(inspect_error(error)),
             }
         } else {
             metadata.is_file()
@@ -112,3 +108,6 @@ pub(super) fn scan_mod_root(
         case_twins,
     })
 }
+
+#[cfg(test)]
+mod tests;

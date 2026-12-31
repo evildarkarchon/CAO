@@ -31,8 +31,9 @@ pub struct PackSource {
 
 /// The files planned into one output Archive.
 ///
-/// A BSA whose game has an [`ArchiveRules::size_cap`] also bounds the most
-/// bytes its written file can take, and never plans past the cap.
+/// A BSA whose game has an [`ArchiveRules::size_cap`] also counts the most
+/// bytes its written file can take ([`CappedLayout`]), and never plans past
+/// the cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveData {
     size: u64,
