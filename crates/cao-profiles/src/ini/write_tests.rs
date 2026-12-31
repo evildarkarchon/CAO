@@ -115,7 +115,7 @@ fn the_tes5_profile_reads_as_tes5() {
     assert_eq!(ini.value("BSA/bsaGame").to_i32(), 3);
     assert!(ini.value("BSA/bsaEnabled").to_bool());
     assert_eq!(
-        ini.value("BSA/maxBsaUncompressedSize").to_qstring(),
+        ini.value("BSA/maxBsaUncompressedSize").to_text(),
         "2104533975.04"
     );
     assert_eq!(ini.value("Meshes/meshesFileVersion").to_i32(), 335675399);
@@ -399,7 +399,7 @@ fn awkward_string_values_round_trip_as_ascii() {
             "{label}: format error on reload"
         );
         assert_eq!(
-            reloaded.value("S/k").to_qstring(),
+            reloaded.value("S/k").to_text(),
             input,
             "{label}: string value did not round-trip"
         );
@@ -600,7 +600,7 @@ fn awkward_section_and_key_names_round_trip() {
         );
         assert_eq!(reloaded.entries.len(), 1, "{label}: expected one entry");
         assert_eq!(reloaded.entries[0].key, full_key, "{label}: key spelling");
-        assert_eq!(reloaded.value(full_key).to_qstring(), "ok", "{label}");
+        assert_eq!(reloaded.value(full_key).to_text(), "ok", "{label}");
         assert_eq!(
             reloaded.to_bytes(),
             bytes,
@@ -628,10 +628,10 @@ fn general_root_and_escaped_general_section_stay_distinct() {
 
     let reloaded = IniFile::parse(&bytes);
     assert_eq!(reloaded.format_error(), None);
-    assert_eq!(reloaded.value("foo").to_qstring(), "root");
-    assert_eq!(reloaded.value("General/foo").to_qstring(), "group");
-    assert_eq!(reloaded.value("%General/foo").to_qstring(), "percent");
-    assert_eq!(reloaded.value("general/bar").to_qstring(), "lower");
-    assert_eq!(reloaded.value("General/bar").to_qstring(), "lower");
+    assert_eq!(reloaded.value("foo").to_text(), "root");
+    assert_eq!(reloaded.value("General/foo").to_text(), "group");
+    assert_eq!(reloaded.value("%General/foo").to_text(), "percent");
+    assert_eq!(reloaded.value("general/bar").to_text(), "lower");
+    assert_eq!(reloaded.value("General/bar").to_text(), "lower");
     assert!(reloaded.get("bar").is_none());
 }

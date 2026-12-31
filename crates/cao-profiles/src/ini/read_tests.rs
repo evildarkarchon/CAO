@@ -9,8 +9,9 @@ fn keys(ini: &IniFile) -> Vec<&str> {
 }
 
 #[test]
-fn deviation_12_a_scalar_where_a_list_is_expected_reads_as_one_element() {
-    // Qt reads a hand-edited `texturesUnwantedFormats=85` as an empty list.
+fn a_scalar_where_a_list_is_expected_reads_as_one_element() {
+    // A plain scalar (written for one-element lists or hand-edited) reads as a
+    // one-element list.
     let ini = IniFile::parse(b"[Textures]\r\ntexturesUnwantedFormats=85\r\n");
 
     assert_eq!(
@@ -20,7 +21,7 @@ fn deviation_12_a_scalar_where_a_list_is_expected_reads_as_one_element() {
 }
 
 #[test]
-fn deviation_12_does_not_turn_an_empty_value_into_a_list() {
+fn an_empty_scalar_reads_as_an_empty_list() {
     let ini = IniFile::parse(b"[Textures]\r\ntexturesUnwantedFormats=\r\n");
 
     assert_eq!(
@@ -30,9 +31,9 @@ fn deviation_12_does_not_turn_an_empty_value_into_a_list() {
 }
 
 #[test]
-fn deviation_13_a_hash_line_is_a_comment() {
-    // In Qt, `# note` is a line without `=` and sets FormatError, so run setup fails;
-    // `#bsaGame=3` is a key named `#bsaGame`.
+fn a_hash_line_is_a_comment() {
+    // A leading `#` starts a comment (even when the line holds quotes or `=`),
+    // so hand-edited `#` comments neither trigger a format error nor shadow keys.
     let ini = IniFile::parse(
         b"# note: tuned for my setup\r\n[BSA]\r\n  # indented \"quote\r\n#bsaGame=3\r\nbsaGame=4\r\n",
     );
@@ -43,7 +44,7 @@ fn deviation_13_a_hash_line_is_a_comment() {
 }
 
 #[test]
-fn deviation_13_any_other_line_without_equals_is_still_a_format_error() {
+fn any_non_comment_line_without_equals_is_a_format_error() {
     let ini = IniFile::parse(b"[BSA]\r\nbsaGame=4\r\njust some words\r\nbsaEnabled=true\r\n");
 
     assert_eq!(
@@ -59,22 +60,22 @@ fn deviation_13_any_other_line_without_equals_is_still_a_format_error() {
 }
 
 #[test]
-fn deviation_14_utf8_without_a_bom_decodes_as_utf8() {
-    // Qt reads these bytes as Latin-1: `userPath` would come out as `CafÃ©`.
+fn utf8_without_a_bom_decodes_as_utf8() {
+    // Valid whole-file UTF-8 without a BOM decodes as UTF-8.
     let ini = IniFile::parse("userPath=D:/Café\r\n".as_bytes());
 
-    assert_eq!(ini.value("userPath").to_qstring(), "D:/Café");
+    assert_eq!(ini.value("userPath").to_text(), "D:/Café");
 }
 
 #[test]
-fn deviation_14_invalid_utf8_without_a_bom_decodes_as_latin1() {
+fn invalid_utf8_without_a_bom_decodes_as_latin1() {
     let ini = IniFile::parse(b"userPath=D:/Caf\xe9\r\n");
 
-    assert_eq!(ini.value("userPath").to_qstring(), "D:/Café");
+    assert_eq!(ini.value("userPath").to_text(), "D:/Café");
 }
 
 #[test]
-fn deviation_14_leaves_the_writer_ascii() {
+fn utf8_values_still_serialize_as_ascii() {
     let mut ini = IniFile::parse("userPath=D:/Café\r\n".as_bytes());
     ini.set("other", "x");
 
@@ -86,15 +87,15 @@ fn deviation_14_leaves_the_writer_ascii() {
 
 #[test]
 fn a_utf8_bom_is_skipped_and_selects_utf8() {
-    // Qt 5.15 leaves the BOM bytes in its root section: it reports FormatError for
-    // this file and reads a header-less first key as `ï»¿profile`.
+    // A leading UTF-8 BOM is skipped and selects UTF-8 decoding, so a
+    // header-less first key reads cleanly without a format error or BOM prefix.
     let ini = IniFile::parse(
         b"\xef\xbb\xbfprofile=SSE\r\nuserPath=D:/Caf\xc3\xa9\r\n[BSA]\r\nbsaGame=4\r\n",
     );
 
     assert_eq!(ini.format_error(), None);
-    assert_eq!(ini.value("profile").to_qstring(), "SSE");
-    assert_eq!(ini.value("userPath").to_qstring(), "D:/Café");
+    assert_eq!(ini.value("profile").to_text(), "SSE");
+    assert_eq!(ini.value("userPath").to_text(), "D:/Café");
     assert_eq!(ini.value("BSA/bsaGame").to_i32(), 4);
 }
 
@@ -129,7 +130,7 @@ fn the_first_format_error_is_the_one_reported() {
 }
 
 #[test]
-fn a_missing_key_reads_as_qts_invalid_variant() {
+fn a_missing_key_reads_as_invalid() {
     let ini = IniFile::parse(b"[BSA]\r\nbsaGame=4\r\n");
     let missing = ini.value("BSA/bsaEnabled");
 
@@ -138,7 +139,7 @@ fn a_missing_key_reads_as_qts_invalid_variant() {
     assert!(!missing.to_bool());
     assert_eq!(missing.to_i32(), 0);
     assert_eq!(missing.to_u32(), 0);
-    assert_eq!(missing.to_qstring(), "");
+    assert_eq!(missing.to_text(), "");
     assert_eq!(missing.list_entries(), Some(Vec::new()));
 }
 
@@ -170,14 +171,14 @@ fn the_last_duplicate_wins_but_keeps_the_first_place() {
 }
 
 #[test]
-fn qvariant_conversions_are_lenient() {
+fn value_conversions_are_lenient() {
     let ini = IniFile::parse(
         b"[T]\r\nyes=True\r\nno=FALSE\r\nword=no\r\nnum= 12 \r\nneg=-3\r\nbad=12abc\r\nbig=4294967296\r\nlist=1, x, 3\r\n",
     );
 
     assert!(ini.value("T/yes").to_bool());
     assert!(!ini.value("T/no").to_bool());
-    // QVariant's toBool is false only for "", "0" and "false".
+    // `to_bool` is false only for "", "0", and "false" (in any case).
     assert!(ini.value("T/word").to_bool());
     assert_eq!(ini.value("T/num").to_i32(), 12);
     assert_eq!(ini.value("T/neg").to_i32(), -3);
@@ -190,7 +191,7 @@ fn qvariant_conversions_are_lenient() {
         ini.value("T/list").list_entries(),
         Some(vec![Value::from("1"), Value::from("x"), Value::from("3")])
     );
-    assert_eq!(ini.value("T/list").to_qstring(), "");
+    assert_eq!(ini.value("T/list").to_text(), "");
 }
 
 #[test]
@@ -375,19 +376,15 @@ fn golden_key_and_section_escapes_and_malformed_percent_fallback() {
         let ini = IniFile::parse(raw);
         assert_eq!(ini.format_error(), None, "{label}: unexpected format error");
         assert_eq!(keys(&ini), [expected_key], "{label}: stored key");
-        assert_eq!(
-            ini.value(expected_key).to_qstring(),
-            expected_value,
-            "{label}"
-        );
+        assert_eq!(ini.value(expected_key).to_text(), expected_value, "{label}");
     }
 
     // Sections differing only in case merge under the first spelling seen.
     let merged = IniFile::parse(b"[BSA]\r\na=1\r\n[bsa]\r\nb=2\r\n");
     assert_eq!(merged.format_error(), None);
     assert_eq!(keys(&merged), ["BSA/a", "BSA/b"]);
-    assert_eq!(merged.value("BSA/a").to_qstring(), "1");
-    assert_eq!(merged.value("BSA/b").to_qstring(), "2");
+    assert_eq!(merged.value("BSA/a").to_text(), "1");
+    assert_eq!(merged.value("BSA/b").to_text(), "2");
 }
 
 #[test]
@@ -438,9 +435,9 @@ fn golden_backslash_newline_continuations_and_multiline_quoted_values() {
     for &(label, raw, expected) in cases {
         let ini = IniFile::parse(raw);
         assert_eq!(ini.format_error(), None, "{label}: unexpected format error");
-        assert_eq!(ini.value("S/k").to_qstring(), expected, "{label}");
+        assert_eq!(ini.value("S/k").to_text(), expected, "{label}");
         assert_eq!(
-            ini.value("S/next").to_qstring(),
+            ini.value("S/next").to_text(),
             "ok",
             "{label}: following key should parse cleanly"
         );
@@ -450,7 +447,7 @@ fn golden_backslash_newline_continuations_and_multiline_quoted_values() {
     // multi-line quoted value still reports its 1-based physical line.
     let eof_cont = IniFile::parse(b"[S]\r\nk=abc\\\r\n");
     assert_eq!(eof_cont.format_error(), None);
-    assert_eq!(eof_cont.value("S/k").to_qstring(), "abc");
+    assert_eq!(eof_cont.value("S/k").to_text(), "abc");
 
     let after_multiline = IniFile::parse(b"[S]\r\nk=\"line1\r\nline2\r\nline3\"\r\nbad line\r\n");
     assert_eq!(
@@ -461,7 +458,7 @@ fn golden_backslash_newline_continuations_and_multiline_quoted_values() {
         })
     );
     assert_eq!(
-        after_multiline.value("S/k").to_qstring(),
+        after_multiline.value("S/k").to_text(),
         "line1\r\nline2\r\nline3"
     );
 }
@@ -522,7 +519,7 @@ fn golden_octal_hex_and_simple_value_escapes() {
     for &(label, raw, expected) in cases {
         let ini = IniFile::parse(raw);
         assert_eq!(ini.format_error(), None, "{label}: unexpected format error");
-        assert_eq!(ini.value("S/k").to_qstring(), expected, "{label}");
+        assert_eq!(ini.value("S/k").to_text(), expected, "{label}");
     }
 }
 
@@ -606,7 +603,7 @@ fn golden_at_encodings_and_escaped_at_prefixes() {
         assert_eq!(ini.format_error(), None, "{label}: unexpected format error");
         assert_eq!(ini.value("S/k"), expected, "{label}");
         if *label == "at_string_with_nul" {
-            assert_eq!(ini.value("S/k").to_qstring(), "a\0b");
+            assert_eq!(ini.value("S/k").to_text(), "a\0b");
         }
         if *label == "legacy_at_variant_list" {
             assert_eq!(

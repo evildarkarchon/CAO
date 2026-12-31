@@ -165,8 +165,8 @@ fn the_shipped_sse_settings_load_into_the_options_model() {
             bsa_extract: false,
             bsa_create: false,
             bsa_delete_backup: false,
-            // Not in the shipped file. C++ reads a missing key as `false`, not as its
-            // member default `true`, and the port keeps that.
+            // Not in the shipped file: when `settings.ini` exists, a missing bool key
+            // reads as `false` rather than `Options::default()`'s `true`.
             bsa_merge_incompressible: false,
             bsa_merge_textures: false,
             bsa_create_dummies: true,
@@ -191,7 +191,7 @@ fn the_shipped_sse_settings_load_into_the_options_model() {
 
 #[test]
 fn a_first_load_without_settings_ini_has_the_default_options() {
-    // C++ keeps its member defaults only when the file does not exist at all.
+    // `Options::default()` applies only when `settings.ini` does not exist at all.
     let app_dir = common::scratch_dir("options-without-settings-ini");
     let options = Profiles::new(&app_dir)
         .open("Bare")
@@ -206,8 +206,8 @@ fn a_first_load_without_settings_ini_has_the_default_options() {
 
 #[test]
 fn switching_to_a_profile_without_settings_ini_keeps_the_current_options() {
-    // C++ read settings.ini into the GUI's one live OptionsCAO and returned early
-    // when the file was missing, so the previous profile's options carried over.
+    // When `settings.ini` is missing, `load_options` returns `current` unchanged so
+    // the active options carry over across profile switches.
     let app_dir = common::scratch_dir("options-switch-without-settings-ini");
     let current = Options {
         dry_run: true,
@@ -226,8 +226,9 @@ fn switching_to_a_profile_without_settings_ini_keeps_the_current_options() {
 
 #[test]
 fn an_empty_user_path_keeps_the_current_one_when_switching_profiles() {
-    // Every shipped settings.ini has `userPath=`, so in C++ the selected folder
-    // follows the user from one profile to the next. Every other key is replaced.
+    // Every shipped `settings.ini` has `userPath=`; an empty `userPath` keeps the
+    // currently selected folder across profile switches while every other key is
+    // replaced.
     let current = Options {
         user_path: "D:/Mods".to_owned(),
         dry_run: true,
@@ -263,9 +264,9 @@ fn a_saved_user_path_replaces_the_current_one() {
 
 #[test]
 fn saving_an_unchanged_profile_ini_rewrites_the_shipped_bytes_but_the_fractional_byte() {
-    // C++ writes the same keys back; `animationFormat` is dead data that neither
-    // build reads or writes, and it stays (deviation 10). The maximum Archive
-    // size is whole bytes, so its fraction is the one change.
+    // Unknown keys in the file, such as `animationFormat`, survive saves unchanged.
+    // The maximum Archive size is written as whole bytes, so dropping the shipped
+    // fractional part is the only change.
     for (name, shipped_size, saved_size) in [
         (
             "FO4",
@@ -303,7 +304,7 @@ fn saving_an_unchanged_profile_ini_rewrites_the_shipped_bytes_but_the_fractional
 }
 
 #[test]
-fn saving_options_writes_what_qt_writes_and_keeps_dead_keys() {
+fn saving_options_writes_known_keys_and_keeps_unknown_keys() {
     // Appends the two keys the shipped file lacks to the end of `[BSA]`, and
     // leaves `bBsaLeastBSA` and `bBsaProcessContent`, which nothing reads,
     // where they were.
@@ -442,7 +443,7 @@ fn a_format_error_makes_the_profile_unreadable() {
         append_line(&profile, bad_line);
 
         let error = profile.load_settings().unwrap_err();
-        let expected_path = profile.directory().join("profile.ini");
+        let expected_path = profile_ini(&profile);
         assert!(
             matches!(
                 &error,
@@ -466,8 +467,8 @@ fn a_format_error_makes_the_profile_unreadable() {
 fn an_unreadable_ini_reports_a_read_error() {
     let app_dir = common::scratch_dir("ini-read-error");
     let profile = Profiles::new(&app_dir).open("Broken");
-    let profile_ini = profile.directory().join("profile.ini");
-    std::fs::create_dir_all(&profile_ini).unwrap();
+    let expected_path = profile_ini(&profile);
+    std::fs::create_dir_all(&expected_path).unwrap();
 
     let error = profile.load_settings().unwrap_err();
 
@@ -475,7 +476,7 @@ fn an_unreadable_ini_reports_a_read_error() {
         matches!(
             &error,
             ProfileError::Read { path, source }
-                if *path == profile_ini && std::error::Error::source(&error).is_some() && !source.to_string().is_empty()
+                if *path == expected_path && std::error::Error::source(&error).is_some() && !source.to_string().is_empty()
         ),
         "{error:?}"
     );
@@ -492,23 +493,23 @@ fn an_unreadable_ini_reports_a_read_error() {
 fn an_unwritable_ini_reports_a_write_error() {
     let app_dir = common::copy_of_shipped("ini-write-error");
     let profile = Profiles::new(&app_dir).open("SSE");
-    let settings_ini = profile.directory().join("settings.ini");
-    let original_permissions = std::fs::metadata(&settings_ini).unwrap().permissions();
+    let expected_path = settings_ini(&profile);
+    let original_permissions = std::fs::metadata(&expected_path).unwrap().permissions();
     let mut readonly = original_permissions.clone();
     readonly.set_readonly(true);
-    std::fs::set_permissions(&settings_ini, readonly).unwrap();
+    std::fs::set_permissions(&expected_path, readonly).unwrap();
 
     let result = profile.save_options(&Options::default());
 
     // Restore original permissions before asserting so scratch cleanup always succeeds.
-    std::fs::set_permissions(&settings_ini, original_permissions).unwrap();
+    std::fs::set_permissions(&expected_path, original_permissions).unwrap();
 
     let error = result.unwrap_err();
     assert!(
         matches!(
             &error,
             ProfileError::Write { path, .. }
-                if *path == settings_ini && std::error::Error::source(&error).is_some()
+                if *path == expected_path && std::error::Error::source(&error).is_some()
         ),
         "{error:?}"
     );
@@ -680,9 +681,8 @@ fn the_shipped_common_ini_loads_into_the_common_settings_model() {
 
 #[test]
 fn a_missing_common_ini_is_dark_shows_tutorials_and_is_a_first_start() {
-    // C++ reads `showTutorial` with an explicit default of `true`, and the port is
-    // dark by default (spec #476), so a missing `bDarkMode` reads as `true`; every
-    // other key reads as `false` or empty.
+    // Missing `bDarkMode` and `showTutorial` keys default to `true`; every other
+    // key reads as `false` or empty.
     let app_dir = common::scratch_dir("common-missing");
 
     assert_eq!(

@@ -154,7 +154,7 @@ impl Options {
     pub(crate) fn read(ini: &IniFile, current: &Self) -> Self {
         let flag = |key| ini.value(key).to_bool();
         let number = |key| ini.value(key).to_u32();
-        let user_path = ini.value("userPath").to_qstring();
+        let user_path = ini.value("userPath").to_text();
         Self {
             dry_run: flag("bDryRun"),
             debug_log: flag("bDebugLog"),

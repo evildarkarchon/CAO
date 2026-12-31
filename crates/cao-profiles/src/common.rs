@@ -25,7 +25,7 @@ impl CommonSettings {
     /// Reads the model from `common.ini`. A missing file reads like an empty one.
     pub(crate) fn read(ini: &IniFile) -> Self {
         Self {
-            profile: ini.value("profile").to_qstring(),
+            profile: ini.value("profile").to_text(),
             show_advanced_settings: ini.value("bShowAdvancedSettings").to_bool(),
             // Dark by default: a missing key reads as `true`, while an explicit
             // `false` is still honoured.

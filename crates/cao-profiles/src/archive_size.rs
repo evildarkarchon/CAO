@@ -77,7 +77,7 @@ impl ArchiveSize {
         if matches!(value, Value::Invalid) {
             return Ok(Self::NOT_GIVEN);
         }
-        let text = value.to_qstring();
+        let text = value.to_text();
         let text = text.trim();
         let unsupported = || ProfileError::unsupported_value(key, value, ACCEPTED);
         let (bytes, written) = match split_unit(text) {

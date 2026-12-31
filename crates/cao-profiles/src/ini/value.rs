@@ -22,7 +22,7 @@ pub(crate) enum Value {
 }
 
 /// What a missing key reads as.
-pub(crate) static INVALID: Value = Value::Invalid;
+pub(super) static INVALID: Value = Value::Invalid;
 
 /// `QDataStream` type ids (Qt_4_0) that a one-element list can hold.
 const TYPE_INT: u32 = 2;
@@ -54,7 +54,7 @@ impl Value {
 
     /// A string scalar as is (including `@String(…)`), or `""` for lists and other
     /// non-string values.
-    pub(crate) fn to_qstring(&self) -> String {
+    pub(crate) fn to_text(&self) -> String {
         self.as_str().unwrap_or_default().to_owned()
     }
 
@@ -114,7 +114,7 @@ impl Value {
 
     /// The text after `key=` that a file holds for this value, escaped as CAO
     /// writes it, such as `85, 86` or `@Variant(\0\0\0\t…)`. A message quoting
-    /// a rejected value uses it, since [`Value::to_qstring`] gives `""` for a
+    /// a rejected value uses it, since [`Value::to_text`] gives `""` for a
     /// list or an encoded value.
     pub(crate) fn to_written(&self) -> String {
         super::write::value_text(self)
