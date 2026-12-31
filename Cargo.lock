@@ -668,18 +668,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cao-archive"
-version = "0.1.0"
-dependencies = [
- "ba2",
- "cao-archive-rules",
- "directxtex",
- "embed-resource",
- "rayon",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "cao-archive-rules"
 version = "0.1.0"
 dependencies = [
@@ -741,7 +729,6 @@ name = "cao-optimizers"
 version = "0.1.0"
 dependencies = [
  "ba2",
- "cao-archive",
  "cao-archive-rules",
  "cao-core",
  "cao-profiles",
@@ -751,6 +738,7 @@ dependencies = [
  "flate2",
  "log",
  "nifly-sys",
+ "rayon",
  "thiserror 2.0.21",
  "windows",
 ]

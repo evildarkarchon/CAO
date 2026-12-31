@@ -1,29 +1,49 @@
-//! Writing Archives from a Mod Root and reading them back, for each game.
+//! Container round-trip and Windows-1252 Archived Asset name tests across
+//! [`ArchiveFileReader`] and [`ArchiveFileWriter`].
 //!
-//! Headers are checked by reading the output with `ba2` directly; contents through
-//! [`ReadArchive`], against the source files.
+//! Container headers, compression flags, and FO4 DX10 mip chunking are
+//! inspected directly with `ba2`; listing and extraction are driven through
+//! [`ArchiveFileReader`] against the source files.
 
-mod common;
-
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use ba2::prelude::*;
-use cao_archive::{
-    ArchiveError, ArchiveFormat, ArchiveHeader, Fo4Container, ReadArchive, write_archive,
-};
+use ba2::{fo4, tes4};
 use cao_archive_rules::{
-    ArchiveData, ArchiveRules, ArchiveType, ArchiveVersion, Game, MergeSettings, PackSource,
-    SplitArchives,
+    ArchiveData, ArchiveRules, ArchiveType, Game, MergeSettings, PackSource, SplitArchives,
 };
+use cao_core::Error;
+use cao_core::run::{ArchiveReader, ArchiveWriter};
 use directxtex::{CP_FLAGS_NONE, DDS_FLAGS_NONE, DXGI_FORMAT_BC1_UNORM, ScratchImage};
+
+use super::{ArchiveFileReader, ArchiveFileWriter};
+use crate::test_support::{scratch_dir, write};
 
 const MESH: &str = r"meshes\Armor\Cuirass.nif";
 const SCRIPT: &str = r"scripts\source\Quest.psc";
 const SOUND: &str = r"sound\Hit.wav";
 const TEXTURE: &str = r"textures\Armor\Cuirass.dds";
 
-/// A 1024x1024 BC1 texture with a full mip chain: large enough that FO4 splits it
-/// into three DX10 chunks at the 512x512 pitch.
+/// "café.dds" as Windows-1252 stores it: 0xE9 alone is not UTF-8.
+const WINDOWS_1252_FILE: &[u8] = b"caf\xE9.dds";
+/// "Rüstung" as Windows-1252 stores it, for a TES4 directory.
+const WINDOWS_1252_DIRECTORY: &[u8] = b"textures\\r\xFCstung";
+
+/// A fresh output path in this test's scratch directory.
+fn archive_output(name: &str) -> PathBuf {
+    scratch_dir(name).join(format!("{name}.archive"))
+}
+
+/// Writes `bytes` at `root/relative` and returns the written file's path.
+fn write_file(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
+    write(root, relative, bytes);
+    root.join(relative)
+}
+
+/// A 1024x1024 BC1 texture with a full mip chain: large enough that FO4 splits
+/// it into three DX10 chunks at the 512x512 pitch.
 fn texture_bytes() -> Vec<u8> {
     let mut scratch = ScratchImage::default();
     scratch
@@ -35,14 +55,14 @@ fn texture_bytes() -> Vec<u8> {
     scratch.save_dds(DDS_FLAGS_NONE).unwrap().buffer().to_vec()
 }
 
-/// A Mod Root holding one Standard, one Incompressible and one Texture file.
+/// A Mod Root holding Standard, Incompressible and Texture files.
 fn mod_root(name: &str) -> PathBuf {
-    let root = common::scratch_dir(name).join("Example");
+    let root = scratch_dir(name).join("Example");
     // Repetitive bytes, so compression visibly shrinks them.
-    common::write(&root, MESH, &b"NiTriShape ".repeat(500));
-    common::write(&root, SCRIPT, &b"pex script ".repeat(50));
-    common::write(&root, SOUND, &b"RIFF wave ".repeat(300));
-    common::write(&root, TEXTURE, &texture_bytes());
+    write(&root, MESH, &b"NiTriShape ".repeat(500));
+    write(&root, SCRIPT, &b"pex script ".repeat(50));
+    write(&root, SOUND, &b"RIFF wave ".repeat(300));
+    write(&root, TEXTURE, &texture_bytes());
     root
 }
 
@@ -61,6 +81,16 @@ fn plan(root: &Path, rules: &ArchiveRules) -> Vec<ArchiveData> {
         .merge(MergeSettings::default())
 }
 
+/// Writes one planned Archive to `out` through [`ArchiveFileWriter`], flushing
+/// and closing the file handle before returning.
+fn write_archive_to_file(compress: bool, archive: &ArchiveData, root: &Path, out: &Path) {
+    let mut handle = BufWriter::new(File::create(out).unwrap());
+    ArchiveFileWriter
+        .write(archive, compress, root, out, &mut handle, &|| false)
+        .unwrap();
+    handle.flush().unwrap();
+}
+
 /// Writes each planned Archive next to `root` and returns the written paths.
 fn write_all(
     root: &Path,
@@ -73,24 +103,27 @@ fn write_all(
         .enumerate()
         .map(|(index, archive)| {
             let out = root.with_file_name(format!("Example{index}{}", rules.extension));
-            write_archive(compress, archive, root, &out).unwrap();
+            write_archive_to_file(compress, archive, root, &out);
             out
         })
         .collect()
 }
 
-/// Asserts every entry of `archive` extracts to the bytes of the matching file
-/// under `root`, and returns the entry names sorted (entries come in hash order).
+/// Asserts every entry of `archive` extracts through [`ArchiveFileReader`] to
+/// the bytes of the matching file under `root`, and returns the entry names
+/// sorted (entries come in hash order).
 fn assert_round_trips(archive: &Path, root: &Path) -> Vec<String> {
-    let read = ReadArchive::open(archive)
-        .unwrap()
-        .expect("a known archive format");
-    let entries = read.archived_assets().unwrap();
+    let is_dx10 =
+        fo4::Archive::read(archive).is_ok_and(|(_, options)| options.format() == fo4::Format::DX10);
+    let reader = ArchiveFileReader::default();
+    let entries = reader.list_entries(archive).unwrap();
     for entry in &entries {
         let mut extracted = Vec::new();
-        read.extract(&entry.name, &mut extracted).unwrap();
+        reader
+            .extract_entry(archive, &entry.name, &mut extracted)
+            .unwrap();
         let source = std::fs::read(root.join(&entry.name)).unwrap();
-        if entry.name.ends_with(".dds") && read.version() == Some(ArchiveVersion::Fo4Dx) {
+        if entry.name.ends_with(".dds") && is_dx10 {
             // DX10 rebuilds the DDS header, so compare what the texture decodes to.
             assert_same_texture(&extracted, &source);
         } else {
@@ -101,6 +134,7 @@ fn assert_round_trips(archive: &Path, root: &Path) -> Vec<String> {
             );
         }
     }
+    reader.release();
     let mut names: Vec<_> = entries.into_iter().map(|entry| entry.name).collect();
     names.sort();
     names
@@ -120,10 +154,14 @@ fn assert_same_texture(actual: &[u8], expected: &[u8]) {
     );
 }
 
-/// The version and flags of a TES4 archive, read with `ba2` itself.
-fn tes4_header(path: &Path) -> (ba2::tes4::Version, u32) {
-    let (_, options) = ba2::tes4::Archive::read(path).unwrap();
-    (options.version(), options.flags().bits())
+/// The version, flags, and archive types of a TES4 archive, read with `ba2`.
+fn tes4_header(path: &Path) -> (tes4::Version, u32, u16) {
+    let (_, options) = tes4::Archive::read(path).unwrap();
+    (
+        options.version(),
+        options.flags().bits(),
+        options.types().bits(),
+    )
 }
 
 /// `len` bytes no compressor can shrink: an xorshift stream seeded by `seed`.
@@ -143,25 +181,25 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 /// names in several folders, mostly noise that compression only grows, plus
 /// some repetitive files compression shrinks. Returns the root and its sources.
 fn crowded_mod_root(name: &str) -> (PathBuf, Vec<PackSource>) {
-    let root = common::scratch_dir(name).join("Example");
+    let root = scratch_dir(name).join("Example");
     let mut relatives = Vec::new();
     for folder in 0..4 {
         for file in 0..12 {
             let relative = format!(
                 r"meshes\Long Folder Name Number {folder}\Long File Name Number {file}.nif"
             );
-            common::write(&root, &relative, &noise(folder * 100 + file, 150));
+            write(&root, &relative, &noise(folder * 100 + file, 150));
             relatives.push(relative);
         }
     }
     for file in 0..6 {
         let relative = format!(r"meshes\Repetitive\Repetitive File {file}.nif");
-        common::write(&root, &relative, &b"NiTriShape ".repeat(40));
+        write(&root, &relative, &b"NiTriShape ".repeat(40));
         relatives.push(relative);
     }
     for file in 0..8 {
         let relative = format!(r"sound\Long Sound Folder\Long Sound File {file}.wav");
-        common::write(&root, &relative, &noise(1000 + file, 150));
+        write(&root, &relative, &noise(1000 + file, 150));
         relatives.push(relative);
     }
     let sources = relatives
@@ -218,10 +256,9 @@ fn a_compressed_bsa_stores_a_file_compression_would_grow_as_it_is() {
     // The per-file toggle keeps noise uncompressed in a compressed Archive, so
     // no file takes more room than its source; repetitive files still shrink.
     for game in [Game::Tes5, Game::Sse] {
-        let root = common::scratch_dir(&format!("compress_or_store_{game:?}")).join("Example");
-        let noisy = common::write(&root, r"meshes\Noise.nif", &noise(7, 4096));
-        let repetitive =
-            common::write(&root, r"meshes\Repetitive.nif", &b"NiTriShape ".repeat(400));
+        let root = scratch_dir(&format!("compress_or_store_{game:?}")).join("Example");
+        let noisy = write_file(&root, r"meshes\Noise.nif", &noise(7, 4096));
+        let repetitive = write_file(&root, r"meshes\Repetitive.nif", &b"NiTriShape ".repeat(400));
         let sources = [noisy, repetitive]
             .into_iter()
             .map(|path| {
@@ -237,7 +274,7 @@ fn a_compressed_bsa_stores_a_file_compression_would_grow_as_it_is() {
             panic!("{game:?}: one Archive");
         };
 
-        let (archive, options) = ba2::tes4::Archive::read(out.as_path()).unwrap();
+        let (archive, options) = tes4::Archive::read(out.as_path()).unwrap();
         assert!(options.flags().compressed(), "{game:?}");
         let mut stored: Vec<(String, bool)> = archive
             .iter()
@@ -256,6 +293,7 @@ fn a_compressed_bsa_stores_a_file_compression_would_grow_as_it_is() {
             ],
             "{game:?}"
         );
+        drop(archive);
         assert_round_trips(out, &root);
     }
 }
@@ -278,9 +316,9 @@ fn tes5_archives_are_v104_bsas_that_round_trip() {
 
     // Directory and file strings (0x3), plus COMPRESSED (0x4) except for the
     // Incompressible Archive, which is never compressed.
-    assert_eq!(tes4_header(&written[0]), (ba2::tes4::Version::v104, 0x7));
-    assert_eq!(tes4_header(&written[1]), (ba2::tes4::Version::v104, 0x3));
-    assert_eq!(tes4_header(&written[2]), (ba2::tes4::Version::v104, 0x7));
+    assert_eq!(tes4_header(&written[0]), (tes4::Version::v104, 0x7, 0));
+    assert_eq!(tes4_header(&written[1]), (tes4::Version::v104, 0x3, 0));
+    assert_eq!(tes4_header(&written[2]), (tes4::Version::v104, 0x7, 0));
 
     // Names are stored lowercase with backslashes.
     assert_eq!(
@@ -300,34 +338,33 @@ fn sse_archives_are_v105_bsas_that_round_trip() {
     let rules = ArchiveRules::get(Game::Sse);
     let written = write_all(&root, &plan(&root, &rules), &rules, true);
     assert_eq!(written.len(), 3);
-    assert_eq!(tes4_header(&written[0]), (ba2::tes4::Version::v105, 0x7));
-    assert_eq!(tes4_header(&written[1]), (ba2::tes4::Version::v105, 0x3));
-    assert_eq!(tes4_header(&written[2]), (ba2::tes4::Version::v105, 0x7));
+    assert_eq!(tes4_header(&written[0]), (tes4::Version::v105, 0x7, 0));
+    assert_eq!(tes4_header(&written[1]), (tes4::Version::v105, 0x3, 0));
+    assert_eq!(tes4_header(&written[2]), (tes4::Version::v105, 0x7, 0));
     for archive in &written {
         assert_round_trips(archive, &root);
     }
 
-    let read = ReadArchive::open(&written[0]).unwrap().unwrap();
-    assert_eq!(read.version(), Some(ArchiveVersion::Sse));
-    assert_eq!(
-        read.header(),
-        ArchiveHeader {
-            format: ArchiveFormat::Tes4,
-            version: 105,
-            flags: 0x7,
-            types: 0,
-            container: None,
-            name_table: true,
-        }
+    let (bsa, options) = tes4::Archive::read(written[0].as_path()).unwrap();
+    assert_eq!(options.version(), tes4::Version::v105);
+    assert_eq!(options.flags().bits(), 0x7);
+    assert_eq!(options.types().bits(), 0);
+    assert!(
+        bsa.iter()
+            .flat_map(|(_, directory)| directory.iter())
+            .all(|(_, file)| file.is_compressed())
     );
-    let entries = read.archived_assets().unwrap();
-    assert!(entries.iter().all(|entry| entry.compressed));
+    drop(bsa);
+
     // Inventory sizes are the decompressed sizes.
+    let entries = ArchiveFileReader::default()
+        .list_entries(&written[0])
+        .unwrap();
     let mesh = entries
         .iter()
         .find(|entry| entry.name == r"meshes\armor\cuirass.nif")
         .unwrap();
-    assert_eq!(mesh.size, 11 * 500);
+    assert_eq!(mesh.decompressed_size, 11 * 500);
 }
 
 #[test]
@@ -336,14 +373,14 @@ fn uncompressed_bsas_leave_the_compressed_flag_off() {
     let rules = ArchiveRules::get(Game::Sse);
     let written = write_all(&root, &plan(&root, &rules), &rules, false);
     for archive in &written {
-        assert_eq!(tes4_header(archive), (ba2::tes4::Version::v105, 0x3));
-        let read = ReadArchive::open(archive).unwrap().unwrap();
+        assert_eq!(tes4_header(archive), (tes4::Version::v105, 0x3, 0));
+        let (bsa, _) = tes4::Archive::read(archive.as_path()).unwrap();
         assert!(
-            read.archived_assets()
-                .unwrap()
-                .iter()
-                .all(|entry| !entry.compressed)
+            bsa.iter()
+                .flat_map(|(_, directory)| directory.iter())
+                .all(|(_, file)| !file.is_compressed())
         );
+        drop(bsa);
         assert_round_trips(archive, &root);
     }
 }
@@ -358,30 +395,14 @@ fn fo4_archives_are_gnrl_and_dx10_ba2s_with_name_tables_that_round_trip() {
     let formats: Vec<_> = written
         .iter()
         .map(|path| {
-            let (_, options) = ba2::fo4::Archive::read(path.as_path()).unwrap();
+            let (_, options) = fo4::Archive::read(path.as_path()).unwrap();
             assert!(options.strings(), "{} has no name table", path.display());
-            assert_eq!(options.version(), ba2::fo4::Version::v1);
+            assert_eq!(options.version(), fo4::Version::v1);
             options.format()
         })
         .collect();
-    use ba2::fo4::Format::{DX10, GNRL};
+    use fo4::Format::{DX10, GNRL};
     assert_eq!(formats, [GNRL, GNRL, DX10]);
-
-    // `header` reports the same facts `ba2` read.
-    let containers: Vec<_> = written
-        .iter()
-        .map(|path| {
-            let header = ReadArchive::open(path).unwrap().unwrap().header();
-            assert_eq!(
-                (header.format, header.version, header.flags, header.types),
-                (ArchiveFormat::Fo4, 1, 0, 0)
-            );
-            assert!(header.name_table);
-            header.container
-        })
-        .collect();
-    use Fo4Container::{Dx10, General};
-    assert_eq!(containers, [Some(General), Some(General), Some(Dx10)]);
 
     // FO4 names are kept as written, so they come back with backslashes.
     assert_eq!(
@@ -402,60 +423,61 @@ fn an_fo4_dx10_textures_ba2_is_always_compressed() {
     // Compression off: GNRL Archives stay uncompressed, DX10 does not.
     let written = write_all(&root, &plan(&root, &rules), &rules, false);
 
-    let main = ReadArchive::open(&written[0]).unwrap().unwrap();
-    assert_eq!(main.version(), Some(ArchiveVersion::Fo4));
+    let (main, main_options) = fo4::Archive::read(written[0].as_path()).unwrap();
+    assert_eq!(main_options.format(), fo4::Format::GNRL);
+    assert!(!main.is_empty());
     assert!(
-        main.archived_assets()
-            .unwrap()
-            .iter()
-            .all(|entry| !entry.compressed)
+        main.iter()
+            .flat_map(|(_, file)| file.iter())
+            .all(|chunk| !chunk.is_compressed())
     );
-
-    let textures = ReadArchive::open(&written[2]).unwrap().unwrap();
-    assert_eq!(textures.version(), Some(ArchiveVersion::Fo4Dx));
-    let entries = textures.archived_assets().unwrap();
-    assert_eq!(entries.len(), 1);
-    assert!(entries[0].compressed);
-    // 1024x1024 BC1 mips 0 and 1 each fill a 512x512 chunk; the rest share one.
-    assert_eq!(entries[0].chunks, 3);
-    assert_eq!(entries[0].mip_ranges, [0..=0, 1..=1, 2..=10]);
     assert!(
-        main.archived_assets()
-            .unwrap()
-            .iter()
-            .all(|entry| entry.mip_ranges.is_empty()),
+        main.iter()
+            .flat_map(|(_, file)| file.iter())
+            .all(|chunk| chunk.mips.is_none()),
         "GNRL chunks carry no mips"
     );
+    drop(main);
+
+    let (textures, texture_options) = fo4::Archive::read(written[2].as_path()).unwrap();
+    assert_eq!(texture_options.format(), fo4::Format::DX10);
+    assert_eq!(textures.len(), 1);
+    let (_, texture_file) = textures.iter().next().unwrap();
+    // 1024x1024 BC1 mips 0 and 1 each fill a 512x512 chunk; the rest share one.
+    assert_eq!(texture_file.len(), 3);
+    assert!(texture_file.iter().all(|chunk| chunk.is_compressed()));
+    let mip_ranges: Vec<_> = texture_file
+        .iter()
+        .filter_map(|chunk| chunk.mips.clone())
+        .collect();
+    assert_eq!(mip_ranges, [0..=0, 1..=1, 2..=10]);
+    drop(textures);
+
     // Inventory counts the pixel data plus a 148-byte DDS header; the source
     // has a 128-byte legacy header.
+    let entries = ArchiveFileReader::default()
+        .list_entries(&written[2])
+        .unwrap();
+    assert_eq!(entries.len(), 1);
     let source_len = std::fs::metadata(root.join(TEXTURE)).unwrap().len();
-    assert_eq!(entries[0].size, source_len - 128 + 148);
+    assert_eq!(entries[0].decompressed_size, source_len - 128 + 148);
     assert_round_trips(&written[2], &root);
 }
 
 #[test]
 fn nothing_is_written_for_an_empty_archive() {
-    let dir = common::scratch_dir("round_trip_empty");
+    let dir = scratch_dir("round_trip_empty");
     let empty = ArchiveData::new(&ArchiveRules::get(Game::Sse), ArchiveType::Standard);
     let out = dir.join("Empty.bsa");
-    write_archive(true, &empty, &dir, &out).unwrap();
-    assert!(!out.exists());
-}
-
-#[test]
-fn an_existing_output_is_never_overwritten() {
-    let root = mod_root("round_trip_existing_output");
-    let rules = ArchiveRules::get(Game::Sse);
-    let archives = plan(&root, &rules);
-    let out = root.with_file_name("Example.bsa");
-    std::fs::write(&out, b"keep me").unwrap();
-    let error = write_archive(true, &archives[0], &root, &out).unwrap_err();
-    assert!(matches!(error, ArchiveError::Io { .. }), "{error:?}");
-    assert_eq!(std::fs::read(&out).unwrap(), b"keep me");
+    let mut written = Vec::new();
+    ArchiveFileWriter
+        .write(&empty, true, &dir, &out, &mut written, &|| false)
+        .unwrap();
+    assert!(written.is_empty());
 }
 
 /// An Archive written into an output its caller created, as CAO fills a staged
-/// file, is the same Archive `write_archive` writes, and its sources are
+/// file, round-trips through [`ArchiveFileReader`], and its sources are
 /// released when the call returns.
 #[test]
 fn an_archive_written_into_an_open_output_round_trips() {
@@ -463,8 +485,9 @@ fn an_archive_written_into_an_open_output_round_trips() {
     let rules = ArchiveRules::get(Game::Sse);
     let archives = plan(&root, &rules);
     let out = root.with_file_name("Staged.bsa");
-    let mut file = std::fs::File::create_new(&out).unwrap();
-    cao_archive::write_archive_into(false, &archives[0], &root, &mut file, &out, &|| false)
+    let mut file = File::create_new(&out).unwrap();
+    ArchiveFileWriter
+        .write(&archives[0], false, &root, &out, &mut file, &|| false)
         .unwrap();
     drop(file);
     assert_eq!(
@@ -477,61 +500,112 @@ fn an_archive_written_into_an_open_output_round_trips() {
 }
 
 #[test]
-fn write_archive_into_accepts_a_dyn_write_and_names_out_path_in_errors() {
-    let root = mod_root("round_trip_into_dyn_write");
-    let rules = ArchiveRules::get(Game::Sse);
-    let archives = plan(&root, &rules);
-    let out = root.with_file_name("Logical.bsa");
+fn unknown_magic_is_not_an_archive() {
+    let dir = scratch_dir("round_trip_unknown_magic");
+    let path = write_file(&dir, "Fake.bsa", b"not an archive at all");
 
-    let mut buffer = Vec::new();
-    let writer: &mut dyn std::io::Write = &mut buffer;
-    cao_archive::write_archive_into(false, &archives[0], &root, writer, &out, &|| false).unwrap();
-    std::fs::write(&out, &buffer).unwrap();
-    assert_eq!(
-        assert_round_trips(&out, &root).len(),
-        archives[0].files().len()
-    );
-
-    struct FailingWriter;
-    impl std::io::Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("simulated disk full"))
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut failing = FailingWriter;
-    let failing_writer: &mut dyn std::io::Write = &mut failing;
-    let error =
-        cao_archive::write_archive_into(false, &archives[0], &root, failing_writer, &out, &|| {
-            false
-        })
+    let error = ArchiveFileReader::default()
+        .list_entries(&path)
         .unwrap_err();
     assert!(
-        matches!(&error, ArchiveError::Tes4 { path, .. } if *path == out),
+        matches!(&error, Error::Archive(detail) if detail == "Unrecognized Archive format."),
         "{error:?}"
     );
 }
 
 #[test]
-fn unknown_magic_is_not_an_archive() {
-    let dir = common::scratch_dir("round_trip_unknown_magic");
-    let path = common::write(&dir, "Fake.bsa", b"not an archive at all");
-    assert!(ReadArchive::open(&path).unwrap().is_none());
-}
-
-#[test]
 fn sources_can_be_deleted_once_written() {
     // Uncompressed files are memory-mapped from their sources while writing;
-    // every mapping must be gone when `write_archive` returns (Windows refuses to
-    // delete a mapped file).
+    // every mapping must be gone when `ArchiveFileWriter::write` returns
+    // (Windows refuses to delete a mapped file).
     let root = mod_root("round_trip_sources_released");
     let rules = ArchiveRules::get(Game::Sse);
     write_all(&root, &plan(&root, &rules), &rules, false);
     for relative in [MESH, SCRIPT, SOUND, TEXTURE] {
         std::fs::remove_file(root.join(relative)).unwrap();
     }
+}
+
+/// A BSA whose directory and file names are both Windows-1252, beside one
+/// that is plain ASCII, lists both and extracts each by its listed name.
+#[test]
+fn a_windows_1252_bsa_name_is_listed_and_extracted() {
+    let path = archive_output("bsa-windows-1252");
+    let accented: tes4::Directory = [(
+        tes4::DirectoryKey::from(WINDOWS_1252_FILE),
+        tes4::File::from_decompressed(b"accented bytes".as_slice()),
+    )]
+    .into_iter()
+    .collect();
+    let plain: tes4::Directory = [(
+        tes4::DirectoryKey::from("plain.dds"),
+        tes4::File::from_decompressed(b"plain bytes".as_slice()),
+    )]
+    .into_iter()
+    .collect();
+    let archive: tes4::Archive = [
+        (tes4::ArchiveKey::from(WINDOWS_1252_DIRECTORY), accented),
+        (tes4::ArchiveKey::from("textures"), plain),
+    ]
+    .into_iter()
+    .collect();
+    let options = tes4::ArchiveOptions::builder()
+        .version(tes4::Version::v105)
+        .flags(tes4::ArchiveFlags::DIRECTORY_STRINGS | tes4::ArchiveFlags::FILE_STRINGS)
+        .build();
+    let mut handle = File::create(&path).unwrap();
+    archive.write(&mut handle, &options).unwrap();
+    drop(handle);
+
+    let reader = ArchiveFileReader::default();
+    let mut names: Vec<String> = reader
+        .list_entries(&path)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    names.sort();
+
+    assert_eq!(names, [r"textures\plain.dds", r"textures\rüstung\café.dds"]);
+    for (name, bytes) in [
+        (r"textures\rüstung\café.dds", b"accented bytes".as_slice()),
+        (r"textures\plain.dds", b"plain bytes".as_slice()),
+    ] {
+        let mut extracted = Vec::new();
+        reader.extract_entry(&path, name, &mut extracted).unwrap();
+        assert_eq!(extracted, bytes, "{name}");
+    }
+    reader.release();
+}
+
+/// A BA2 name is one string, decoded the same way.
+#[test]
+fn a_windows_1252_ba2_name_is_listed_and_extracted() {
+    let path = archive_output("ba2-windows-1252");
+    let mut name = b"textures\\".to_vec();
+    name.extend_from_slice(WINDOWS_1252_FILE);
+    let file: fo4::File = [fo4::Chunk::from_decompressed(b"general bytes".as_slice())]
+        .into_iter()
+        .collect();
+    let archive: fo4::Archive = [(fo4::ArchiveKey::from(name), file)].into_iter().collect();
+    let options = fo4::ArchiveOptions::builder()
+        .format(fo4::Format::GNRL)
+        .version(fo4::Version::v1)
+        .strings(true)
+        .build();
+    let mut handle = File::create(&path).unwrap();
+    archive.write(&mut handle, &options).unwrap();
+    drop(handle);
+
+    let reader = ArchiveFileReader::default();
+    let entries = reader.list_entries(&path).unwrap();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, r"textures\café.dds");
+    let mut extracted = Vec::new();
+    reader
+        .extract_entry(&path, &entries[0].name, &mut extracted)
+        .unwrap();
+    assert_eq!(extracted, b"general bytes");
+    reader.release();
 }

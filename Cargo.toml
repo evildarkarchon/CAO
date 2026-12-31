@@ -37,7 +37,6 @@ unsafe_code = "forbid"
 # them with `dep.workspace = true` and add their own features.
 [workspace.dependencies]
 # Workspace members other members depend on.
-cao-archive = { path = "crates/cao-archive" }
 cao-archive-rules = { path = "crates/cao-archive-rules" }
 cao-core = { path = "crates/cao-core" }
 cao-gui-ui = { path = "crates/cao-gui-ui" }

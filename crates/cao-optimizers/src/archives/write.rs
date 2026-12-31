@@ -1,20 +1,18 @@
 //! Writing one planned Archive with `ba2`, setting explicitly every header
 //! and compression option CAO requires.
 
-use std::fs::File as FsFile;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use ba2::prelude::*;
 use ba2::{CompressionResult, fo4, tes4};
+use cao_archive_rules::{ArchiveData, ArchiveType, ArchiveVersion};
+use cao_core::Error;
 use rayon::prelude::*;
 
-use cao_archive_rules::{ArchiveData, ArchiveType, ArchiveVersion};
-
-use crate::error::ArchiveError;
-
-/// Writes `data`'s files, which live under the Mod Root `root`, as a new Archive
-/// at `out_path`.
+/// Writes `data`'s files, which live under the Mod Root `root`, into `out`, an
+/// output its caller already created and owns, such as a file CAO staged under
+/// Temporary Ownership. `out_path` only names the output in errors.
 ///
 /// Nothing is written for an Archive with no files. Otherwise:
 ///
@@ -24,86 +22,46 @@ use crate::error::ArchiveError;
 /// - Each file is keyed by its path relative to `root`, with backslashes; `ba2`
 ///   stores names lowercase.
 /// - TES5 and SSE write BSA v104 and v105 with directory and file strings, plus
-///   `COMPRESSED` when compressed, and no archive types. FO4 writes BTDX v1 `GNRL`
-///   or `DX10` with a name table, zlib at FO4's level, and DX10 mips chunked at
-///   512x512 (`ba2`'s defaults would write no name table).
+///   `COMPRESSED` when compressed, and no archive types. FO4 writes BTDX v1
+///   `GNRL` or `DX10` with a name table, zlib at FO4's level, and DX10 mips
+///   chunked at 512x512 (`ba2`'s defaults would write no name table).
 /// - Files are read and compressed in parallel.
 ///
-/// Every file is read and compressed into memory before the first byte is
-/// written, so peak memory is about the stored size of the whole Archive,
-/// with every source mapped at once: for a BSA at most its game's Archive
-/// Size Cap ([`cao_archive_rules::ArchiveRules::size_cap`], 2 GiB), and for a
-/// BA2, which has no cap, up to its Archive Limit
+/// Every file is read and compressed into memory before the first byte reaches
+/// `out`, and every source mapping is released before this returns. Peak memory
+/// is about the stored size of the whole Archive, with every source mapped at
+/// once: for a BSA at most its game's Archive Size Cap
+/// ([`cao_archive_rules::ArchiveRules::size_cap`], 2 GiB), and for a BA2,
+/// which has no cap, up to its Archive Limit
 /// ([`cao_archive_rules::ArchiveRules::archive_limit`]) or more for a single
 /// file past it.
 ///
-/// The output is created new, never overwriting an existing file. On any error
-/// after creating it, the partial output is removed. Every source mapping is
-/// released before this returns, so the sources can be deleted straight away.
+/// `cancelled` is asked before each file is read, from the threads that read
+/// them, and once more before anything is written. Once it answers yes, no
+/// further file is read and nothing is written (audit BE-8), so a cancel waits
+/// only for the files already being read, never for the whole Archive.
 ///
 /// # Errors
 ///
-/// - [`ArchiveError::Io`] when `out_path` exists or cannot be written.
-/// - [`ArchiveError::OutsideRoot`] or [`ArchiveError::NonUnicodeName`] when a file
-///   has no usable key.
-/// - [`ArchiveError::Tes4`] or [`ArchiveError::Fo4`] when a file cannot be read
-///   or compressed (for example, a DDS that DirectXTex cannot load), or the
-///   Archive cannot be written.
-/// - [`ArchiveError::ArchiveTooLarge`] when a BSA would not fit its 32-bit
-///   sizes and offsets. BA2s have 64-bit offsets and no such limit.
-/// - [`ArchiveError::ArchiveOverSizeCap`] when a BSA would pass its game's size
-///   cap, which planning never lets happen; see [`check_size_cap`]. Nothing is
-///   written.
-pub fn write_archive(
+/// - [`Error::Cancelled`] when `cancelled` answered yes; `out` is then
+///   untouched.
+/// - [`Error::Archive`] when a source has no usable key, cannot be read or
+///   compressed, a BSA would overflow 32-bit sizes/offsets or exceed its
+///   game's Archive Size Cap, or writing to `out` fails.
+pub(super) fn write_into(
     compress: bool,
     data: &ArchiveData,
     root: &Path,
-    out_path: &Path,
-) -> Result<(), ArchiveError> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    let prepared = prepare(compress, data, root, out_path, &|| false)?;
-    write_new_file(out_path, |out| prepared.write(out, out_path))
-}
-
-/// Writes `data`'s files as [`write_archive`] does, but into `out`, an output
-/// its caller already created and owns, such as a file CAO staged under
-/// Temporary Ownership. `out_path` only names the output in errors.
-///
-/// Every file is read and compressed before the first byte reaches `out`, and
-/// every source mapping is released before this returns; memory is bounded as
-/// [`write_archive`] describes. Nothing is written for an Archive with no
-/// files. On an error, `out` may hold a partial Archive; removing it is the
-/// caller's.
-///
-/// `cancelled` is asked before each file is read, from the threads that
-/// read them, and once more before anything is written. Once it answers yes,
-/// no further file is read and nothing is written (audit BE-8), so a cancel
-/// waits only for the files already being read, never for the whole Archive.
-///
-/// # Errors
-///
-/// As [`write_archive`], except that `out` is never created here, and a write
-/// to it fails as [`ArchiveError::Tes4`] or [`ArchiveError::Fo4`].
-/// [`ArchiveError::Cancelled`] when `cancelled` answered yes; `out` is then
-/// untouched.
-pub fn write_archive_into<W: Write + ?Sized>(
-    compress: bool,
-    data: &ArchiveData,
-    root: &Path,
-    out: &mut W,
+    out: &mut dyn Write,
     out_path: &Path,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(), ArchiveError> {
+) -> Result<(), Error> {
     if data.is_empty() {
         return Ok(());
     }
-    let prepared = prepare(compress, data, root, out_path, cancelled)?;
+    let prepared = prepare(compress, data, root, cancelled)?;
     if cancelled() {
-        return Err(ArchiveError::Cancelled {
-            path: out_path.to_path_buf(),
-        });
+        return Err(Error::Cancelled);
     }
     prepared.write(out, out_path)
 }
@@ -117,28 +75,14 @@ enum PreparedArchive {
 
 impl PreparedArchive {
     /// Writes the Archive to `out`; `out_path` names it in errors.
-    fn write<W: Write + ?Sized>(
-        &self,
-        mut out: &mut W,
-        out_path: &Path,
-    ) -> Result<(), ArchiveError> {
+    fn write(&self, mut out: &mut dyn Write, out_path: &Path) -> Result<(), Error> {
         match self {
-            Self::Tes4(archive, options, cap) => {
-                if let Some(cap) = *cap {
-                    check_size_cap(archive, options, cap, out_path)?;
-                }
-                tes4_write(archive, options, out, out_path)
-            }
+            Self::Tes4(archive, options, cap) => tes4_write(archive, options, *cap, out, out_path),
             // BA2 data offsets are 64-bit, so a BA2 past 4 GiB is valid; any
             // `ba2` error is reported as it is.
-            Self::Fo4(archive, options) => {
-                archive
-                    .write(&mut out, options)
-                    .map_err(|source| ArchiveError::Fo4 {
-                        path: out_path.to_path_buf(),
-                        source,
-                    })
-            }
+            Self::Fo4(archive, options) => archive
+                .write(&mut out, options)
+                .map_err(|source| Error::Archive(format!("`{}`: {source}", out_path.display()))),
         }
     }
 }
@@ -147,21 +91,17 @@ impl PreparedArchive {
 /// and builds the Archive with every option set explicitly.
 ///
 /// `cancelled` is asked before each file is read; a yes stops the read as
-/// [`ArchiveError::Cancelled`] for `out_path`. Rayon's collection into a
-/// `Result` stops handing out files once one fails, so the files still
-/// unread are skipped.
+/// [`Error::Cancelled`]. Rayon's collection into a `Result` stops handing out
+/// files once one fails, so the files still unread are skipped.
 fn prepare(
     compress: bool,
     data: &ArchiveData,
     root: &Path,
-    out_path: &Path,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<PreparedArchive, ArchiveError> {
+) -> Result<PreparedArchive, Error> {
     let check = || {
         if cancelled() {
-            Err(ArchiveError::Cancelled {
-                path: out_path.to_path_buf(),
-            })
+            Err(Error::Cancelled)
         } else {
             Ok(())
         }
@@ -178,7 +118,7 @@ fn prepare(
         .files()
         .iter()
         .map(|path| Ok((archive_key(path, root)?, path.as_path())))
-        .collect::<Result<Vec<_>, ArchiveError>>()?;
+        .collect::<Result<Vec<_>, Error>>()?;
 
     match version {
         ArchiveVersion::Tes5 | ArchiveVersion::Sse => {
@@ -200,10 +140,8 @@ fn prepare(
                 .into_par_iter()
                 .map(|(key, path)| {
                     check()?;
-                    let tes4_error = |source| ArchiveError::Tes4 {
-                        path: path.to_path_buf(),
-                        source,
-                    };
+                    let tes4_error =
+                        |source| Error::Archive(format!("`{}`: {source}", path.display()));
                     let file = tes4::File::read(path, &read_options).map_err(tes4_error)?;
                     let file = if compressed {
                         smaller_stored(file, &compression).map_err(tes4_error)?
@@ -212,7 +150,7 @@ fn prepare(
                     };
                     Ok((key, file))
                 })
-                .collect::<Result<Vec<_>, ArchiveError>>()?;
+                .collect::<Result<Vec<_>, Error>>()?;
             let mut flags =
                 tes4::ArchiveFlags::DIRECTORY_STRINGS | tes4::ArchiveFlags::FILE_STRINGS;
             if compressed {
@@ -249,10 +187,7 @@ fn prepare(
                     check()?;
                     fo4::File::read(path, &read_options)
                         .map(|file| (key, file))
-                        .map_err(|source| ArchiveError::Fo4 {
-                            path: path.to_path_buf(),
-                            source,
-                        })
+                        .map_err(|source| Error::Archive(format!("`{}`: {source}", path.display())))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut archive = fo4::Archive::new();
@@ -299,18 +234,17 @@ fn smaller_stored(
 
 /// The name a source is stored under: its path relative to `root`, with
 /// backslashes.
-fn archive_key(path: &Path, root: &Path) -> Result<String, ArchiveError> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| ArchiveError::OutsideRoot {
-            path: path.to_path_buf(),
-            root: root.to_path_buf(),
-        })?;
-    let relative = relative
-        .to_str()
-        .ok_or_else(|| ArchiveError::NonUnicodeName {
-            path: path.to_path_buf(),
-        })?;
+fn archive_key(path: &Path, root: &Path) -> Result<String, Error> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        Error::Archive(format!(
+            "`{}` is not inside `{}`",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let relative = relative.to_str().ok_or_else(|| {
+        Error::Archive(format!("`{}` is not a valid Unicode name", path.display()))
+    })?;
     Ok(relative.replace('/', "\\"))
 }
 
@@ -338,32 +272,63 @@ fn tes4_archive(files: Vec<(String, tes4::File<'static>)>) -> tes4::Archive<'sta
     archive
 }
 
-/// Writes a TES4 archive to `out`; `out_path` names it in errors.
+/// Writes a TES4 archive to `out`, validating 32-bit layout limits and any
+/// game Archive Size Cap before the first byte reaches `out`; `out_path` names
+/// it in errors.
 ///
-/// `ba2` keeps every TES4 offset in a `u32` and reports `IntegralOverflow`
-/// past 4 GiB (or `IntegralTruncation` for a file of 1 GiB or more, whose size
-/// bits would collide with the entry flags). Both become
-/// [`ArchiveError::ArchiveTooLarge`]. `ba2` writes every file entry before any
-/// file data, so the overflow is found before any data is written.
+/// `ba2` writes the BSA header and directory records into its stream before
+/// encountering a 32-bit file-size truncation (1 GiB+) or data-offset overflow
+/// (>4 GiB). Measuring the archive into a [`ByteCounter`] first checks both
+/// 32-bit limits and any `cap` without copying data and guarantees zero bytes
+/// reach `out` when either check fails.
 fn tes4_write<W: Write + ?Sized>(
+    archive: &tes4::Archive<'_>,
+    options: &tes4::ArchiveOptions,
+    cap: Option<u64>,
+    out: &mut W,
+    out_path: &Path,
+) -> Result<(), Error> {
+    match cap {
+        Some(cap) => check_size_cap(archive, options, cap, out_path)?,
+        None => {
+            measure_tes4(archive, options, out_path)?;
+        }
+    }
+    tes4_write_raw(archive, options, out, out_path)
+}
+
+/// Streams a TES4 archive directly to `out`, mapping 32-bit BSA overflow and
+/// truncation to the too-large error wording and other `ba2` errors to
+/// [`Error::Archive`].
+fn tes4_write_raw<W: Write + ?Sized>(
     archive: &tes4::Archive<'_>,
     options: &tes4::ArchiveOptions,
     mut out: &mut W,
     out_path: &Path,
-) -> Result<(), ArchiveError> {
+) -> Result<(), Error> {
     archive
         .write(&mut out, options)
         .map_err(|source| match source {
-            tes4::Error::IntegralOverflow | tes4::Error::IntegralTruncation => {
-                ArchiveError::ArchiveTooLarge {
-                    path: out_path.to_path_buf(),
-                }
-            }
-            source => ArchiveError::Tes4 {
-                path: out_path.to_path_buf(),
-                source,
-            },
+            tes4::Error::IntegralOverflow | tes4::Error::IntegralTruncation => Error::Archive(
+                format!(
+                    "`{}` would be too large for a BSA, which cannot exceed 4 GiB or hold a file of 1 GiB or more",
+                    out_path.display()
+                ),
+            ),
+            source => Error::Archive(format!("`{}`: {source}", out_path.display())),
         })
+}
+
+/// Measures the exact byte length a TES4 archive writes to, rejecting archives
+/// that overflow 32-bit BSA sizes or offsets.
+fn measure_tes4(
+    archive: &tes4::Archive<'_>,
+    options: &tes4::ArchiveOptions,
+    out_path: &Path,
+) -> Result<u64, Error> {
+    let mut counter = ByteCounter(0);
+    tes4_write_raw(archive, options, &mut counter, out_path)?;
+    Ok(counter.0)
 }
 
 /// Refuses a BSA that would take more than `cap` bytes, before any byte reaches
@@ -379,15 +344,13 @@ fn check_size_cap(
     options: &tes4::ArchiveOptions,
     cap: u64,
     out_path: &Path,
-) -> Result<(), ArchiveError> {
-    let mut counter = ByteCounter(0);
-    tes4_write(archive, options, &mut counter, out_path)?;
-    if counter.0 > cap {
-        return Err(ArchiveError::ArchiveOverSizeCap {
-            path: out_path.to_path_buf(),
-            size: counter.0,
-            cap,
-        });
+) -> Result<(), Error> {
+    let size = measure_tes4(archive, options, out_path)?;
+    if size > cap {
+        return Err(Error::Archive(format!(
+            "`{}` would be {size} bytes, past the {cap}-byte limit its game can load",
+            out_path.display(),
+        )));
     }
     Ok(())
 }
@@ -406,51 +369,9 @@ impl Write for ByteCounter {
     }
 }
 
-/// Writes a TES4 archive to a new file at `out_path`, as [`write_archive`]
-/// does after reading its files.
-#[cfg(test)]
-fn write_tes4(
-    archive: &tes4::Archive<'_>,
-    options: &tes4::ArchiveOptions,
-    out_path: &Path,
-) -> Result<(), ArchiveError> {
-    write_new_file(out_path, |out| tes4_write(archive, options, out, out_path))
-}
-
-/// Creates `out_path`, failing if it exists, and fills it with `write`. On any
-/// error the partial file is removed: this call created it, so it is ours.
-fn write_new_file(
-    out_path: &Path,
-    write: impl FnOnce(&mut BufWriter<FsFile>) -> Result<(), ArchiveError>,
-) -> Result<(), ArchiveError> {
-    let io_error = |source| ArchiveError::Io {
-        path: out_path.to_path_buf(),
-        source,
-    };
-    let mut out = BufWriter::new(FsFile::create_new(out_path).map_err(io_error)?);
-    let result = write(&mut out).and_then(|()| out.flush().map_err(io_error));
-    // Close the handle before any removal below.
-    drop(out);
-    if result.is_err() {
-        // The write error is the one worth reporting; a failed removal leaves a
-        // partial file the caller's staging cleanup still owns.
-        let _ = std::fs::remove_file(out_path);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    /// A fresh output path in the temp directory, unique to this test process.
-    fn scratch_output(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("cao-archive-{}-{name}", std::process::id()));
-        // A missing file is the expected case.
-        let _ = std::fs::remove_file(&path);
-        path
-    }
 
     /// 64 MiB: 65 of these pass 4 GiB, 63 do not.
     const BLOCK: usize = 64 << 20;
@@ -477,15 +398,21 @@ mod tests {
         (archive, options)
     }
 
-    /// Asserts writing `archive` to a new file fails as too large and leaves no file.
+    /// Asserts writing `archive` fails as too large, names the logical output
+    /// path, and writes zero bytes before failing.
     fn assert_too_large(archive: &tes4::Archive<'_>, options: &tes4::ArchiveOptions, name: &str) {
-        let out = scratch_output(name);
-        let error = write_tes4(archive, options, &out).unwrap_err();
+        let out = Path::new(name);
+        let mut counter = ByteCounter(0);
+        let error = tes4_write(archive, options, None, &mut counter, out).unwrap_err();
         assert!(
-            matches!(&error, ArchiveError::ArchiveTooLarge { path } if *path == out),
+            matches!(
+                &error,
+                Error::Archive(detail)
+                    if detail.contains(name) && detail.contains("too large for a BSA")
+            ),
             "{error:?}"
         );
-        assert!(!out.exists());
+        assert_eq!(counter.0, 0);
     }
 
     /// The size-cap check measures exactly the bytes the BSA is written as, and
@@ -494,33 +421,32 @@ mod tests {
     fn the_size_cap_check_refuses_a_bsa_one_byte_past_its_cap() {
         let block = vec![7u8; 100];
         let (archive, options) = borrowed_bsa(&block, 3);
-        let out = scratch_output("size-cap.bsa");
-        write_tes4(&archive, &options, &out).unwrap();
-        let written = std::fs::metadata(&out).unwrap().len();
-        // A file removed by the test's end is the expected case.
-        let _ = std::fs::remove_file(&out);
+        let out = Path::new("size-cap.bsa");
+        let mut bytes = Vec::new();
+        tes4_write(&archive, &options, None, &mut bytes, out).unwrap();
+        let written = bytes.len() as u64;
 
-        check_size_cap(&archive, &options, written, &out).unwrap();
-        let error = check_size_cap(&archive, &options, written - 1, &out).unwrap_err();
+        check_size_cap(&archive, &options, written, out).unwrap();
+        let error = check_size_cap(&archive, &options, written - 1, out).unwrap_err();
+        let expected = format!(
+            "`{}` would be {written} bytes, past the {}-byte limit its game can load",
+            out.display(),
+            written - 1
+        );
         assert!(
-            matches!(
-                &error,
-                ArchiveError::ArchiveOverSizeCap { path, size, cap }
-                    if *path == out && *size == written && *cap == written - 1
-            ),
+            matches!(&error, Error::Archive(detail) if detail == &expected),
             "{error:?}"
         );
     }
 
-    /// **Deviation 8:** a BSA that would pass 4 GiB fails with an error and leaves
-    /// no file, where C++ wrote a corrupt one. Driven with borrowed in-memory files,
-    /// since `ba2` fails before writing any data: 65 views of one 64 MiB buffer
-    /// make 4160 MiB.
+    /// A BSA that would pass 4 GiB exceeds 32-bit BSA offsets, so writing fails
+    /// with an error and writes nothing. Driven with borrowed in-memory files:
+    /// 65 views of one 64 MiB buffer make 4160 MiB.
     #[test]
-    fn deviation_8_a_bsa_over_4_gib_is_an_error_and_leaves_no_file() {
+    fn a_bsa_over_4_gib_is_an_error_and_writes_nothing() {
         let block = vec![0u8; BLOCK];
         let (archive, options) = borrowed_bsa(&block, 65);
-        assert_too_large(&archive, &options, "deviation-8.bsa");
+        assert_too_large(&archive, &options, "over-4-gib.bsa");
     }
 
     /// The same files, two fewer, fit: the error is the 4 GiB limit, not the files.
@@ -532,12 +458,12 @@ mod tests {
         archive.write(&mut std::io::sink(), &options).unwrap();
     }
 
-    /// **Deviation 8:** one file of 1 GiB would set the size's flag bits, which
-    /// `rsm-bsa` also wrapped silently.
+    /// One file of 1 GiB would collide with a BSA entry's flag bits, so writing
+    /// fails with an error and writes nothing.
     #[test]
-    fn deviation_8_a_bsa_file_of_1_gib_is_an_error() {
+    fn a_bsa_file_of_1_gib_is_an_error() {
         let block = vec![0u8; 1 << 30];
         let (archive, options) = borrowed_bsa(&block, 1);
-        assert_too_large(&archive, &options, "deviation-8-file.bsa");
+        assert_too_large(&archive, &options, "over-1-gib-file.bsa");
     }
 }
